@@ -1,0 +1,234 @@
+# dataflow.py
+"""Data-flow edges: what moves between functions and modules, not just who calls whom.
+
+A call graph says `login` calls `query`. That is control flow. What a reader
+actually needs is the value story: `login` reads DATABASE_URL from `config`,
+accepts a `Credentials`, returns a `Session`, raises `AuthError`, and mutates
+`cache.tokens`. Those are the edges built here.
+
+  READS    function → module   a value defined elsewhere is read     (detail: value name)
+  MUTATES  function → module   a value defined elsewhere is written  (detail: value name)
+  ACCEPTS  function → class    an in-repo type flows in via a parameter
+  RETURNS  function → class    an in-repo type flows out
+  RAISES   function → class    an in-repo exception type escapes
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Iterable, Optional
+
+from .model import AttrWrite, Edge, FunctionDef, ParsedFile, VariableRef
+from .resolve import SymbolTable, canonicalize_fqn
+
+# Identifier-ish pieces of a type annotation: Optional[User], list[User],
+# Promise<User>, User | None, dict[str, Session].
+_TYPE_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+# Typing constructs and primitives that are never repo classes.
+_TYPE_NOISE = frozenset({
+    "Optional", "Union", "List", "list", "Dict", "dict", "Set", "set", "Tuple",
+    "tuple", "Sequence", "Iterable", "Iterator", "Mapping", "Any", "None",
+    "int", "str", "float", "bool", "bytes", "object", "type", "Callable",
+    "Awaitable", "Coroutine", "Type", "Literal", "Final", "ClassVar", "Self",
+    "Promise", "Array", "Record", "Partial", "Readonly", "void", "number",
+    "string", "boolean", "any", "unknown", "never", "null", "undefined",
+})
+
+
+def extract_type_names(annotation: Optional[str]) -> list[str]:
+    """Pull candidate type names out of an annotation string."""
+    if not annotation:
+        return []
+    names = []
+    for token in _TYPE_TOKEN.findall(annotation):
+        if token in _TYPE_NOISE:
+            continue
+        base = token.split(".")[-1]
+        if base and base[0].isupper() or "." in token:
+            names.append(token)
+    return names
+
+
+def resolve_type_name(
+    name: str,
+    module_fqn: str,
+    table: SymbolTable,
+    reexport_map: dict[str, str],
+    known_fqns: set[str],
+) -> Optional[str]:
+    """Resolve a type name to a node id, or None if it is not in the repo."""
+    head, _, tail = name.partition(".")
+    resolved = table.resolve(head)
+    candidate = (f"{resolved}.{tail}" if tail else resolved) if resolved else f"{module_fqn}.{name}"
+    candidate = canonicalize_fqn(candidate, reexport_map)
+    return candidate if candidate in known_fqns else None
+
+
+def resolve_call_via_param_type(
+    callee_expr: str,
+    func: FunctionDef,
+    module_fqn: str,
+    table: SymbolTable,
+    reexport_map: dict[str, str],
+    known_fqns: set[str],
+) -> Optional[str]:
+    """Resolve `store.upsert(...)` when `store` is an annotated parameter.
+
+    Without this, every call made through a parameter looks external, which is
+    most calls in code that passes objects around — and it makes "who calls this
+    method?" answer nothing for exactly the methods people care about.
+    """
+    head, _, tail = callee_expr.partition(".")
+    if not tail or head in ("self", "cls"):
+        return None
+    annotation = func.param_types.get(head)
+    if not annotation:
+        return None
+    for type_name in extract_type_names(annotation):
+        owner = resolve_type_name(type_name, module_fqn, table, reexport_map, known_fqns)
+        if owner and f"{owner}.{tail}" in known_fqns:
+            return f"{owner}.{tail}"
+    return None
+
+
+def build_dataflow_edges(
+    pf: ParsedFile,
+    module_fqn: str,
+    table: SymbolTable,
+    known_fqns: set[str],
+    known_modules: set[str],
+    reexport_map: dict[str, str],
+    function_ids: dict[str, str],
+) -> list[Edge]:
+    """Build data-flow edges for one parsed file.
+
+    Args:
+        pf:            the parsed file
+        module_fqn:    this file's module FQN
+        table:         its symbol table (local name → absolute FQN)
+        known_fqns:    every node id known so far (repo-wide)
+        known_modules: module FQNs known so far
+        function_ids:  {function qualname: node id} for this file
+    """
+    edges: list[Edge] = []
+
+    edges.extend(_value_edges(pf.variable_refs, "READS", pf, table,
+                              known_modules, known_fqns, function_ids))
+    edges.extend(_value_edges(pf.attr_writes, "MUTATES", pf, table,
+                              known_modules, known_fqns, function_ids))
+    edges.extend(_type_edges(pf, module_fqn, table, known_fqns, reexport_map, function_ids))
+    return edges
+
+
+def _value_edges(
+    refs: Iterable[VariableRef | AttrWrite],
+    kind: str,
+    pf: ParsedFile,
+    table: SymbolTable,
+    known_modules: set[str],
+    known_fqns: set[str],
+    function_ids: dict[str, str],
+) -> list[Edge]:
+    """READS / MUTATES edges from raw name references.
+
+    Only references that resolve to something *outside this module* survive; a
+    function reading its own module's constant is not a flow across the map.
+    """
+    seen: dict[tuple[str, str, str], Edge] = {}
+
+    for ref in refs:
+        qualname = getattr(ref, "user_qualname", None) or getattr(ref, "writer_qualname", "")
+        src_id = function_ids.get(qualname)
+        if src_id is None:
+            continue
+
+        raw = getattr(ref, "name", None) or getattr(ref, "target", "")
+        head, _, tail = raw.partition(".")
+        resolved_head = table.resolve(head)
+        if resolved_head is None:
+            continue
+
+        # `config.DEBUG` where config is an imported module → module + value name.
+        if tail and resolved_head in known_modules:
+            target, value_name = resolved_head, tail
+        # `from config import DEBUG` then bare `DEBUG` → owning module + value name.
+        elif not tail and resolved_head not in known_fqns:
+            owner, _, value_name = resolved_head.rpartition(".")
+            if owner not in known_modules:
+                continue
+            target = owner
+        # A direct reference to a known class/function is a call-graph concern.
+        else:
+            continue
+
+        if target == table.module_fqn or not value_name:
+            continue
+
+        key = (src_id, target, value_name)
+        if key in seen:
+            seen[key].count += 1
+            continue
+        seen[key] = Edge(
+            src=src_id, dst=target, kind=kind, file_path=pf.file_path,
+            line=ref.line, detail=value_name, resolved=True,
+        )
+
+    return _merge_by_key(seen.values())
+
+
+def _type_edges(
+    pf: ParsedFile,
+    module_fqn: str,
+    table: SymbolTable,
+    known_fqns: set[str],
+    reexport_map: dict[str, str],
+    function_ids: dict[str, str],
+) -> list[Edge]:
+    """ACCEPTS / RETURNS / RAISES edges from annotations and raise statements."""
+    edges: list[Edge] = []
+
+    def resolve_type(name: str) -> Optional[str]:
+        return resolve_type_name(name, module_fqn, table, reexport_map, known_fqns)
+
+    for func in pf.functions:
+        src_id = function_ids.get(func.qualname)
+        if src_id is None:
+            continue
+
+        for param, annotation in func.param_types.items():
+            for type_name in extract_type_names(annotation):
+                target = resolve_type(type_name)
+                if target and target != src_id:
+                    edges.append(Edge(src=src_id, dst=target, kind="ACCEPTS",
+                                      file_path=pf.file_path, line=func.start_line,
+                                      detail=param))
+
+        for type_name in extract_type_names(func.return_annotation):
+            target = resolve_type(type_name)
+            if target and target != src_id:
+                edges.append(Edge(src=src_id, dst=target, kind="RETURNS",
+                                  file_path=pf.file_path, line=func.start_line))
+
+        for exc in func.raises:
+            target = resolve_type(exc)
+            if target and target != src_id:
+                edges.append(Edge(src=src_id, dst=target, kind="RAISES",
+                                  file_path=pf.file_path, line=func.start_line,
+                                  detail=exc))
+
+    return _merge_by_key({(e.src, e.dst, e.kind): e for e in edges}.values())
+
+
+def _merge_by_key(edges: Iterable[Edge]) -> list[Edge]:
+    """Collapse duplicate (src, dst, kind) edges, summing their counts."""
+    merged: dict[tuple[str, str, str], Edge] = {}
+    for edge in edges:
+        existing = merged.get(edge.key)
+        if existing is None:
+            merged[edge.key] = edge
+        else:
+            existing.count += edge.count
+            if edge.detail and edge.detail not in (existing.detail or ""):
+                existing.detail = f"{existing.detail}, {edge.detail}" if existing.detail else edge.detail
+    return list(merged.values())

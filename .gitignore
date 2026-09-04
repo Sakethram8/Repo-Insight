@@ -172,3 +172,6 @@ cython_debug/
 *.sqlite
 data/
 logs/
+
+# Repo-Insight index (regenerate with: repo-insight index)
+.repo-insight/

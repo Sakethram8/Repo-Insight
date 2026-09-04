@@ -7,7 +7,8 @@ Uses the real Tree-Sitter parser against fixture files — no mocks.
 from pathlib import Path
 import tempfile
 import pytest
-from parser import parse_file, parse_directory, FunctionDef, ClassDef, ImportRef, CallEdge
+from repo_insight.parse import parse_file, parse_directory
+from repo_insight.model import FunctionDef, ClassDef, ImportRef, CallEdge
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -284,12 +285,15 @@ class TestEdgeCases:
         finally:
             tmp_path.unlink()
 
-    def test_nonexistent_file_raises_oserror(self):
-        with pytest.raises(OSError):
-            parse_file(Path("/nonexistent/file.py"), Path("/nonexistent"))
+    def test_unreadable_file_records_parse_error(self):
+        # An unreadable file must not abort a whole-repo index run: the file
+        # comes back empty with the reason attached.
+        result = parse_file(Path("/nonexistent/file.py"), Path("/nonexistent"))
+        assert result.parse_error is not None
+        assert result.functions == []
 
-    def test_non_python_file_raises_valueerror(self):
-        with pytest.raises(ValueError, match="Unsupported file extension"):
+    def test_unsupported_extension_raises_valueerror(self):
+        with pytest.raises(ValueError, match="unsupported extension"):
             parse_file(Path("/some/file.txt"), Path("/some"))
 
 

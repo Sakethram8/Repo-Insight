@@ -4,77 +4,71 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "repo-insight"
-version = "0.2.0"
-description = "Graph-driven code analysis and surgical change engine for Python repositories"
+version = "0.3.0"
+description = "Graph-RAG code map: a summarized knowledge graph of a codebase, served to coding agents over MCP"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "Sakethram", email = "sakethram8@gmail.com" }]
-keywords = ["code-analysis", "graph", "refactoring", "llm", "mcp"]
+authors = [{ name = "Sakethram" }]
+keywords = ["graph-rag", "code-analysis", "mcp", "knowledge-graph", "coding-agent"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
-# Core runtime deps — always required
+# Core runtime — deliberately small so the tool stays portable.
+# Storage is stdlib sqlite3; search is numpy. No server, no GPU, no torch.
 dependencies = [
-    "tree-sitter==0.23.2",
-    "tree-sitter-python==0.23.6",
-    "falkordb>=1.0.3",
-    "openai>=1.50.0",
-    "numpy>=2.2.5",
-    "python-dotenv>=1.0.0",
-    "watchdog>=4.0.0",
+    "tree-sitter>=0.23.2",
+    "tree-sitter-python>=0.23.6",
+    "numpy>=1.24",
     "mcp>=1.0.0",
-    "rich>=13.7.1",
-    "jedi>=0.19.0",
-    "requests>=2.31.0",
 ]
 
 [project.optional-dependencies]
-# Local sentence-transformers embedding (Tier 1)
-local-embed = [
-    "sentence-transformers>=3.0.1",
+js = [
+    "tree-sitter-javascript>=0.23.1",
+    "tree-sitter-typescript>=0.23.2",
 ]
-# Streamlit UI
-ui = [
-    "streamlit>=1.35.0",
-    "streamlit-agraph>=0.0.45",
-    "pandas>=2.0.0",
+# ONNX embeddings — ~150 MB, no torch
+embed = [
+    "fastembed>=0.4.0",
 ]
-# Development / testing
+# LLM-generated summaries at index time
+llm = [
+    "anthropic>=0.40.0",
+]
 dev = [
     "pytest>=8.2.0",
     "pytest-mock>=3.14.0",
-    "pytest-cov>=5.0.0",
 ]
-# All optional deps
-all = [
-    "repo-insight[local-embed,ui,dev]",
-]
+all = ["repo-insight[js,embed,llm]"]
 
 [project.scripts]
-# CLI entry points — installed as shell commands after `pip install`
-repo-insight       = "demo_cli:main"
-repo-insight-mcp   = "mcp_server:main"
+repo-insight = "repo_insight.cli:main"
 
-# Flat layout — all modules live in the root directory, not a subdirectory package.
-# py-modules lists every top-level .py file that should be importable after install.
-[tool.setuptools]
-py-modules = [
-    "agent", "app", "apply_changes", "change_engine", "config",
-    "demo_cli", "embedder", "fingerprinting", "git_tools", "graph_health",
-    "graph_index", "ingest", "mcp_server", "parser", "resolver",
-    "run_swebench", "sandbox", "scoring", "tools", "watcher",
-]
+[project.urls]
+Repository = "https://github.com/Sakethram8/Repo-Insight"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+repo_insight = ["store/*.sql", "viewer/*.html", "viewer/*.js", "viewer/*.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
 addopts = "-q --tb=short"
+markers = [
+    "slow: tests that index a whole repository",
+    "llm: tests that require a configured LLM backend",
+]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py310"

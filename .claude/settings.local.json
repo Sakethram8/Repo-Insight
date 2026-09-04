@@ -3,5 +3,9 @@
     "allow": [
       "Bash(python -c ' *)"
     ]
-  }
+  },
+  "enabledMcpjsonServers": [
+    "repo-insight"
+  ],
+  "enableAllProjectMcpServers": true
 }

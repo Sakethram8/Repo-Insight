@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Repo-Insight map</title>
+<style>
+  :root {
+    --bg: #ffffff; --panel: #f7f8fa; --border: #e2e5ea; --text: #1a1d23;
+    --muted: #6b7280; --accent: #4f46e5; --hover: #eef0f4;
+    --calls: #4f46e5; --imports: #94a3b8; --contains: #cbd5e1; --reads: #0d9488;
+    --mutates: #d97706; --returns: #7c3aed; --accepts: #2563eb; --raises: #dc2626;
+    --inherits: #db2777; --module: #64748b; --class: #7c3aed; --function: #2563eb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --panel: #161a21; --border: #262c36; --text: #e6e9ef;
+      --muted: #8b95a5; --accent: #818cf8; --hover: #1d222b;
+      --calls: #818cf8; --imports: #475569; --contains: #334155; --reads: #2dd4bf;
+      --mutates: #fbbf24; --returns: #a78bfa; --accepts: #60a5fa; --raises: #f87171;
+      --inherits: #f472b6; --module: #94a3b8; --class: #a78bfa; --function: #60a5fa;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; background: var(--bg); color: var(--text);
+    font: 13px/1.5 ui-sans-serif, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+  #stage { position: relative; flex: 1; min-width: 0; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+
+  #side {
+    width: 340px; flex: none; border-left: 1px solid var(--border);
+    background: var(--panel); display: flex; flex-direction: column; overflow: hidden;
+  }
+  #head { padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }
+  #head h1 { margin: 0 0 2px; font-size: 15px; font-weight: 650; }
+  #head .sub { color: var(--muted); font-size: 11.5px; }
+  #search {
+    width: 100%; margin-top: 10px; padding: 7px 9px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    font: inherit; outline: none;
+  }
+  #search:focus { border-color: var(--accent); }
+  #body { flex: 1; overflow-y: auto; padding: 12px 16px 24px; }
+
+  .section { margin-bottom: 16px; }
+  .section h2 {
+    margin: 0 0 7px; font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--muted); font-weight: 600;
+  }
+  .fqn { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
+  .sig {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    color: var(--muted); word-break: break-all; margin-top: 3px;
+  }
+  .summary { margin: 8px 0; font-size: 13px; }
+  .meta { color: var(--muted); font-size: 11.5px; }
+  .tag {
+    display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px;
+    border: 1px solid var(--border); color: var(--muted); margin-right: 4px;
+  }
+  .rel { display: block; width: 100%; text-align: left; padding: 5px 7px; margin-bottom: 3px;
+    border: none; border-radius: 6px; background: transparent; color: var(--text);
+    font: inherit; cursor: pointer; }
+  .rel:hover { background: var(--hover); }
+  .rel .k { font-size: 10px; font-weight: 600; letter-spacing: .04em; }
+  .rel .n { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; word-break: break-all; }
+  .rel .w { color: var(--muted); font-size: 11px; font-style: italic; }
+  .hit { padding: 6px 7px; border-radius: 6px; cursor: pointer; }
+  .hit:hover { background: var(--hover); }
+  .hit .n { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; }
+  .hit .s { color: var(--muted); font-size: 11px; }
+  .empty { color: var(--muted); font-size: 12px; }
+
+  #filters { padding: 10px 16px; border-top: 1px solid var(--border); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; margin: 0 4px 4px 0;
+    border: 1px solid var(--border); border-radius: 20px; font-size: 10.5px;
+    cursor: pointer; user-select: none; background: var(--bg);
+  }
+  .chip.off { opacity: .38; }
+  .chip .dot { width: 7px; height: 7px; border-radius: 50%; }
+  #tip {
+    position: absolute; pointer-events: none; padding: 6px 9px; border-radius: 7px;
+    background: var(--panel); border: 1px solid var(--border); max-width: 320px;
+    font-size: 11.5px; opacity: 0; transition: opacity .08s; box-shadow: 0 4px 14px rgba(0,0,0,.16);
+  }
+  #tip .t { font-family: ui-monospace, Menlo, monospace; font-weight: 600; }
+  #tip .d { color: var(--muted); margin-top: 2px; }
+  #hint {
+    position: absolute; left: 12px; bottom: 10px; color: var(--muted); font-size: 11px;
+    background: var(--panel); border: 1px solid var(--border); padding: 4px 9px; border-radius: 6px;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div id="tip"></div>
+  <div id="hint">drag to pan · scroll to zoom · click a node · / to search</div>
+</div>
+
+<aside id="side">
+  <div id="head">
+    <h1 id="title">repository</h1>
+    <div class="sub" id="sub"></div>
+    <input id="search" placeholder="Search functions, classes, summaries…" autocomplete="off">
+  </div>
+  <div id="body"></div>
+  <div id="filters"></div>
+</aside>
+
+<script>
+const DATA = /*__GRAPH_DATA__*/;
+
+const EDGE_STYLE = {
+  CALLS:    {c: "--calls",    label: "calls"},
+  IMPORTS:  {c: "--imports",  label: "imports"},
+  CONTAINS: {c: "--contains", label: "contains"},
+  READS:    {c: "--reads",    label: "reads"},
+  MUTATES:  {c: "--mutates",  label: "mutates"},
+  RETURNS:  {c: "--returns",  label: "returns"},
+  ACCEPTS:  {c: "--accepts",  label: "accepts"},
+  RAISES:   {c: "--raises",   label: "raises"},
+  INHERITS: {c: "--inherits", label: "inherits"},
+};
+const KIND_COLOR = {module: "--module", class: "--class", function: "--function"};
+
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const byId = new Map(DATA.nodes.map(n => [n.id, n]));
+const outgoing = new Map(), incoming = new Map();
+for (const e of DATA.edges) {
+  if (!outgoing.has(e.s)) outgoing.set(e.s, []);
+  if (!incoming.has(e.t)) incoming.set(e.t, []);
+  outgoing.get(e.s).push(e);
+  incoming.get(e.t).push(e);
+}
+
+const enabled = new Set(Object.keys(EDGE_STYLE));
+enabled.delete("CONTAINS");
+let showTests = false;
+let selected = null, hovered = null;
+
+const canvas = document.getElementById("cv");
+const ctx = canvas.getContext("2d");
+const stage = document.getElementById("stage");
+const tip = document.getElementById("tip");
+let view = {x: 0, y: 0, k: 1};
+
+function radius(node) {
+  if (node.k === "module") return 7;
+  return 2.6 + Math.min(Math.sqrt(node.in || 0) * 1.7, 9);
+}
+function visible(node) { return showTests || !node.t; }
+
+function resize() {
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = stage.clientWidth * ratio;
+  canvas.height = stage.clientHeight * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  draw();
+}
+
+function fit() {
+  const shown = DATA.nodes.filter(visible);
+  if (!shown.length) return;
+  const xs = shown.map(n => n.x), ys = shown.map(n => n.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const w = stage.clientWidth, h = stage.clientHeight;
+  view.k = Math.min(w / (maxX - minX + 180), h / (maxY - minY + 180), 2.2);
+  view.x = w / 2 - ((minX + maxX) / 2) * view.k;
+  view.y = h / 2 - ((minY + maxY) / 2) * view.k;
+  draw();
+}
+
+function neighborhood(id) {
+  const set = new Set([id]);
+  for (const e of outgoing.get(id) || []) if (enabled.has(e.k)) set.add(e.t);
+  for (const e of incoming.get(id) || []) if (enabled.has(e.k)) set.add(e.s);
+  return set;
+}
+
+function draw() {
+  const w = stage.clientWidth, h = stage.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+  ctx.save();
+  ctx.translate(view.x, view.y);
+  ctx.scale(view.k, view.k);
+
+  const focus = selected ? neighborhood(selected) : null;
+
+  for (const e of DATA.edges) {
+    if (!enabled.has(e.k)) continue;
+    const a = byId.get(e.s), b = byId.get(e.t);
+    if (!a || !b || !visible(a) || !visible(b)) continue;
+    const inFocus = !focus || (focus.has(e.s) && focus.has(e.t));
+    if (focus && !inFocus) continue;
+    ctx.strokeStyle = css(EDGE_STYLE[e.k].c);
+    ctx.globalAlpha = focus ? 0.85 : (e.k === "CALLS" ? 0.3 : 0.18);
+    ctx.lineWidth = (focus ? 1.5 : 0.7) / view.k;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  for (const n of DATA.nodes) {
+    if (!visible(n)) continue;
+    const dim = focus && !focus.has(n.id);
+    ctx.globalAlpha = dim ? 0.12 : 1;
+    ctx.fillStyle = css(KIND_COLOR[n.k] || "--function");
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, radius(n), 0, Math.PI * 2);
+    ctx.fill();
+    if (n.id === selected) {
+      ctx.strokeStyle = css("--text");
+      ctx.lineWidth = 2 / view.k;
+      ctx.stroke();
+    } else if (!n.s && !dim) {
+      // hollow ring marks a node with no summary yet
+      ctx.strokeStyle = css("--bg");
+      ctx.lineWidth = 1.2 / view.k;
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  const showLabels = view.k > 0.55;
+  ctx.font = `${Math.min(12 / view.k, 13)}px ui-sans-serif, system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  for (const n of DATA.nodes) {
+    if (!visible(n)) continue;
+    const isModule = n.k === "module";
+    if (!isModule && (!showLabels || (n.in < 2 && n.id !== selected && n.id !== hovered))) continue;
+    if (isModule && view.k < 0.25) continue;
+    const dim = focus && !focus.has(n.id);
+    ctx.globalAlpha = dim ? 0.15 : (isModule ? 0.95 : 0.75);
+    ctx.fillStyle = css(isModule ? "--muted" : "--text");
+    ctx.fillText(isModule ? n.id : n.n, n.x, n.y - radius(n) - 3 / view.k);
+  }
+  ctx.restore();
+}
+
+function nodeAt(px, py) {
+  const x = (px - view.x) / view.k, y = (py - view.y) / view.k;
+  let best = null, bestDist = Infinity;
+  for (const n of DATA.nodes) {
+    if (!visible(n)) continue;
+    const dx = n.x - x, dy = n.y - y;
+    const d = dx * dx + dy * dy;
+    const hit = Math.pow(radius(n) + 5 / view.k, 2);
+    if (d < hit && d < bestDist) { best = n; bestDist = d; }
+  }
+  return best;
+}
+
+// -- interaction -------------------------------------------------------------
+let dragging = false, moved = false, last = null;
+canvas.addEventListener("mousedown", e => {
+  dragging = true; moved = false; last = [e.clientX, e.clientY];
+  canvas.classList.add("dragging");
+});
+window.addEventListener("mouseup", () => { dragging = false; canvas.classList.remove("dragging"); });
+window.addEventListener("mousemove", e => {
+  if (dragging) {
+    const dx = e.clientX - last[0], dy = e.clientY - last[1];
+    if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+    view.x += dx; view.y += dy;
+    last = [e.clientX, e.clientY];
+    draw();
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  if (e.clientX < rect.left || e.clientX > rect.right) return;
+  const node = nodeAt(e.clientX - rect.left, e.clientY - rect.top);
+  if (node?.id !== hovered) { hovered = node?.id || null; draw(); }
+  if (node) {
+    tip.innerHTML = `<div class="t">${esc(node.n)}</div>` +
+      `<div class="d">${esc(node.s || node.m)}</div>`;
+    tip.style.left = Math.min(e.clientX - rect.left + 14, rect.width - 330) + "px";
+    tip.style.top = (e.clientY - rect.top + 14) + "px";
+    tip.style.opacity = 1;
+  } else {
+    tip.style.opacity = 0;
+  }
+});
+canvas.addEventListener("click", e => {
+  if (moved) return;
+  const rect = canvas.getBoundingClientRect();
+  const node = nodeAt(e.clientX - rect.left, e.clientY - rect.top);
+  select(node ? node.id : null);
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const factor = Math.exp(-e.deltaY * 0.0016);
+  const next = Math.max(0.05, Math.min(view.k * factor, 14));
+  view.x = mx - (mx - view.x) * (next / view.k);
+  view.y = my - (my - view.y) * (next / view.k);
+  view.k = next;
+  draw();
+}, {passive: false});
+
+// -- side panel --------------------------------------------------------------
+const bodyEl = document.getElementById("body");
+const searchEl = document.getElementById("search");
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function select(id, recenter) {
+  selected = id;
+  if (id && recenter) {
+    const n = byId.get(id);
+    if (n) {
+      view.k = Math.max(view.k, 1.6);
+      view.x = stage.clientWidth / 2 - n.x * view.k;
+      view.y = stage.clientHeight / 2 - n.y * view.k;
+    }
+  }
+  renderPanel();
+  draw();
+}
+
+function relRow(edge, dir) {
+  const otherId = dir === "out" ? edge.t : edge.s;
+  const other = byId.get(otherId);
+  const style = EDGE_STYLE[edge.k];
+  const arrow = dir === "out" ? "→" : "←";
+  const detail = edge.d ? ` <span class="w">[${esc(edge.d)}]</span>` : "";
+  const flows = edge.w ? `<div class="w">${esc(edge.w)}</div>` : "";
+  return `<button class="rel" data-go="${esc(otherId)}">
+    <span class="k" style="color:${css(style.c)}">${style.label} ${arrow}</span>
+    <span class="n">${esc(other ? other.n : otherId)}</span>${detail}
+    ${flows}</button>`;
+}
+
+function renderPanel() {
+  if (!selected) { renderOverview(); return; }
+  const n = byId.get(selected);
+  if (!n) { renderOverview(); return; }
+
+  const outs = (outgoing.get(n.id) || []).filter(e => enabled.has(e.k));
+  const ins = (incoming.get(n.id) || []).filter(e => enabled.has(e.k));
+  const flow = outs.filter(e => ["READS", "MUTATES", "RETURNS", "ACCEPTS", "RAISES"].includes(e.k));
+  const calls = outs.filter(e => e.k === "CALLS");
+  const structural = outs.filter(e => !flow.includes(e) && !calls.includes(e));
+
+  bodyEl.innerHTML = `
+    <div class="section">
+      <div class="fqn">${esc(n.id)}</div>
+      <div class="sig">${esc(n.sig)}</div>
+      <div class="summary">${n.s ? esc(n.s) : '<span class="empty">no summary yet — run repo-insight summarize</span>'}</div>
+      <div class="meta">
+        <span class="tag">${n.k}</span>${n.t ? '<span class="tag">test</span>' : ""}
+        ${n.ss ? `<span class="tag">${esc(n.ss)}</span>` : ""}
+        ${esc(n.f)}:${n.l}
+      </div>
+      <div class="meta">${n.in} callers · ${n.out} callees</div>
+    </div>
+    ${section("data flow", flow.map(e => relRow(e, "out")))}
+    ${section("calls", calls.map(e => relRow(e, "out")))}
+    ${section("called by", ins.filter(e => e.k === "CALLS").map(e => relRow(e, "in")))}
+    ${section("structure", structural.map(e => relRow(e, "out")))}
+    ${section("referenced by", ins.filter(e => e.k !== "CALLS").map(e => relRow(e, "in")))}
+    <button class="rel" data-go="">← back to overview</button>
+  `;
+  bindGo();
+}
+
+function section(title, rows) {
+  if (!rows.length) return "";
+  return `<div class="section"><h2>${title}</h2>${rows.join("")}</div>`;
+}
+
+function renderOverview(query) {
+  const q = (query || "").trim().toLowerCase();
+  if (q) {
+    const hits = DATA.nodes
+      .filter(n => visible(n) && (n.id.toLowerCase().includes(q) || n.s.toLowerCase().includes(q)))
+      .sort((a, b) => (b.in - a.in) || a.id.length - b.id.length)
+      .slice(0, 40);
+    bodyEl.innerHTML = hits.length
+      ? `<div class="section"><h2>${hits.length} matches</h2>` + hits.map(n =>
+          `<div class="hit" data-go="${esc(n.id)}"><div class="n">${esc(n.id)}</div>
+           <div class="s">${esc(n.s || n.f)}</div></div>`).join("") + "</div>"
+      : `<p class="empty">nothing matches “${esc(q)}”</p>`;
+    bindGo();
+    return;
+  }
+
+  const top = DATA.nodes.filter(n => n.k !== "module" && visible(n))
+    .sort((a, b) => b.in - a.in).slice(0, 18);
+  const s = DATA.stats;
+  bodyEl.innerHTML = `
+    <div class="section">
+      <h2>overview</h2>
+      <div class="meta">${s.files} files · ${s.nodes_total} nodes · ${s.edges_total} edges</div>
+      <div class="meta">${s.summarized} node summaries · ${s.summarized_edges} edge summaries</div>
+      ${s.nodes_shown < s.nodes_total
+        ? `<div class="meta">showing the ${s.nodes_shown} most connected</div>` : ""}
+    </div>
+    <div class="section"><h2>most depended on</h2>
+      ${top.map(n => `<div class="hit" data-go="${esc(n.id)}">
+        <div class="n">${esc(n.n)} <span class="s">· ${n.in} callers</span></div>
+        <div class="s">${esc(n.s || n.m)}</div></div>`).join("")}
+    </div>`;
+  bindGo();
+}
+
+function bindGo() {
+  bodyEl.querySelectorAll("[data-go]").forEach(el => {
+    el.addEventListener("click", () => {
+      const id = el.getAttribute("data-go");
+      if (!id) { select(null); searchEl.value = ""; return; }
+      searchEl.value = "";
+      select(id, true);
+    });
+  });
+}
+
+// -- filters -----------------------------------------------------------------
+const filtersEl = document.getElementById("filters");
+function renderFilters() {
+  filtersEl.innerHTML = Object.entries(EDGE_STYLE).map(([kind, style]) =>
+    `<span class="chip${enabled.has(kind) ? "" : " off"}" data-kind="${kind}">
+       <span class="dot" style="background:${css(style.c)}"></span>${style.label}</span>`
+  ).join("") +
+  `<span class="chip${showTests ? "" : " off"}" data-tests="1">tests</span>`;
+
+  filtersEl.querySelectorAll("[data-kind]").forEach(el =>
+    el.addEventListener("click", () => {
+      const kind = el.getAttribute("data-kind");
+      enabled.has(kind) ? enabled.delete(kind) : enabled.add(kind);
+      renderFilters(); renderPanel(); draw();
+    }));
+  filtersEl.querySelector("[data-tests]").addEventListener("click", () => {
+    showTests = !showTests;
+    renderFilters(); draw();
+  });
+}
+
+searchEl.addEventListener("input", () => { selected = null; renderOverview(searchEl.value); draw(); });
+searchEl.addEventListener("keydown", e => {
+  if (e.key === "Enter") { const first = bodyEl.querySelector("[data-go]"); if (first) first.click(); }
+  if (e.key === "Escape") { searchEl.value = ""; searchEl.blur(); select(null); }
+});
+window.addEventListener("keydown", e => {
+  if (e.key === "/" && document.activeElement !== searchEl) { e.preventDefault(); searchEl.focus(); }
+  if (e.key === "Escape") select(null);
+});
+window.addEventListener("resize", resize);
+
+document.getElementById("title").textContent = DATA.repo;
+document.getElementById("sub").textContent =
+  `${DATA.stats.nodes_shown} of ${DATA.stats.nodes_total} nodes · ${DATA.stats.edges_shown} edges`;
+renderFilters();
+renderOverview();
+resize();
+fit();
+</script>
+</body>
+</html>

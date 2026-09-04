@@ -1,254 +1,227 @@
-<div align="center">
-  <a href="https://git.io/typing-svg">
-    <img src="https://readme-typing-svg.demolab.com?font=DM+Sans&weight=800&size=36&pause=1000&color=6366F1&center=true&width=800&height=70&lines=REPO-INSIGHT;GRAPH-DRIVEN+CODE+INTELLIGENCE;IBM+BOB+MCP+SERVER" alt="Repo-Insight">
-  </a>
+# Repo-Insight
 
-  <p>
-    <strong>A code knowledge graph MCP server that gives IBM Bob surgical precision over any Python repository.</strong><br/>
-    Bob's native tools search files with a flashlight. Repo-Insight gives Bob the map.
-  </p>
+A Graph-RAG map of a codebase: every function, class and module, the relationships
+between them, and a one-line summary of what each one does and what flows across
+each edge. Built for coding agents to query over MCP, and for people to read in a
+browser.
 
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Quick%20Start-3%20commands-6366f1?style=for-the-badge" /></a>
-  <a href="#benchmark"><img src="https://img.shields.io/badge/SWE--bench%20Lite-21.7%25%20baseline-22c55e?style=for-the-badge" /></a>
-  <a href="#tools"><img src="https://img.shields.io/badge/MCP%20Tools-22-f59e0b?style=for-the-badge" /></a>
-</div>
+A call graph tells you `login` calls `query`. This tells you *login authenticates
+a user and returns them*, that it *reads DATABASE_URL from config*, *returns a
+User*, *raises AuthError*, and that changing it puts `api.handler` and one test at
+risk.
 
----
-
-## What it does
-
-Repo-Insight parses a Python repository into a **FalkorDB property graph** — every function, class, call edge, inheritance, and import relationship. It then exposes that graph as an **MCP server** that IBM Bob can call during any coding session.
-
-When Bob needs to fix a bug, instead of searching thousands of files:
-
-1. Bob calls `run_failing_tests_and_localize` → gets the **exact failing function** from the stack trace
-2. Bob calls `get_coverage_guided_blast_radius` → gets **only the callers that the failing test actually touches**
-3. Bob calls `get_issue_context` with a GitHub URL → hybrid-scored candidates with **call chain paths**
-4. Bob writes the fix and verifies — guided by structure, not guesswork
-
-**SWE-bench Lite baseline: 21.7%** (no test execution, one-shot, beating SWE-agent + GPT-4 at 18%). With Bob's iterative loop and our graph intelligence, we target **55–62%**, approaching KGCompass (58.3%, SOTA graph system).
-
----
-
-## Quick Start
-
-```bash
-# 1. Start FalkorDB
-docker compose -f docker-compose.local.yml up -d
-
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. Configure Bob
-cp .Bob/mcp.json ~/.Bob/mcp.json   # or point Bob to this repo's .Bob/mcp.json
+```
+repo → tree-sitter → resolved graph → summaries → SQLite
+                                                    ├── MCP server  (agents)
+                                                    ├── CLI         (you, in a terminal)
+                                                    └── HTML map    (you, in a browser)
 ```
 
-Bob will now have access to all 19 Repo-Insight tools. Start by ingesting your repo:
-
-> "Ingest the repository at /path/to/my/project"
-
-Bob calls `ingest_repository` and the graph is ready in seconds.
+**No infrastructure.** Storage is a single SQLite file inside the repo. No Docker,
+no daemon, no vector database, no GPU. Search, the graph, the MCP server and the
+browser map all work offline with no API keys; embeddings and LLM summaries are
+optional upgrades.
 
 ---
 
-## Bob Setup
+## Install
 
-Add `.Bob/mcp.json` to your project (already included):
+```bash
+pip install -e .              # core: index, graph, search, MCP, browser map
+pip install -e '.[js]'        # + JavaScript / TypeScript
+pip install -e '.[embed]'     # + semantic search (ONNX, ~150 MB, no torch)
+pip install -e '.[llm]'       # + LLM-written summaries
+pip install -e '.[all]'
+```
+
+Python 3.10+.
+
+## Quick start
+
+```bash
+repo-insight index .                    # build the map
+repo-insight search "where are sessions validated"
+repo-insight show app.auth.login        # summary, signature, every relationship
+repo-insight ui .                       # interactive map in your browser
+```
+
+Point a coding agent at it:
+
+```bash
+repo-insight install-mcp .              # prints the config for Claude Code / Codex
+repo-insight serve .                    # MCP over stdio
+```
+
+## Use it from a coding agent
+
+`install-mcp` writes a standard MCP stdio entry. For Claude Code, save it as
+`.mcp.json` in the project root:
 
 ```json
 {
   "mcpServers": {
     "repo-insight": {
       "command": "python",
-      "args": ["mcp_server.py"],
-      "env": {
-        "FALKORDB_HOST": "localhost",
-        "FALKORDB_PORT": "6379",
-        "GRAPH_NAME": "repo_insight"
-      }
+      "args": ["-m", "repo_insight.mcp", "--repo", "."]
     }
   }
 }
 ```
 
-No GPU required. No external LLM API. Bob is the intelligence — Repo-Insight is the structure.
+Fourteen tools, chosen so an agent rarely needs two calls where one would do:
 
----
-
-## Tool Reference
-
-### Graph Setup
-| Tool | Description |
+| Tool | Answers |
 |---|---|
-| `ingest_repository(repo_path)` | Parse a repo and build its code graph. Call first. |
-| `get_graph_summary()` | See what's currently in the graph (functions, edges, modules). |
+| `search_code` | "where is X handled?" — hybrid semantic + keyword, returns summaries |
+| `get_node` | everything about one symbol, including every relationship and what flows across it |
+| `get_source` | the code, by name — no file or line numbers needed |
+| `who_calls` | blast radius with call chains: what breaks if this changes |
+| `what_it_calls` | dependency radius: what this actually does underneath |
+| `data_flow` | values read, written, accepted, returned, raised — and who consumes the output |
+| `path_between` | how does the request reach the database? |
+| `module_map` | architecture: modules, their summaries, their dependencies |
+| `explain_change` | pre-edit briefing: what it does, what breaks, which tests cover it, risk |
+| `find_tests` | which tests exercise this, directly or transitively |
+| `diff_impact` | what the current diff touches — precise to changed line ranges |
+| `index_status` | what's indexed, how much is summarized |
+| `reindex` | refresh after edits (incremental) |
+| `store_summary` | agent writes back what it learnt; cached for every future session |
 
-### Dynamic Fault Localization ✦ Novel
-| Tool | Description |
+## What's in the graph
+
+**Nodes**: modules, classes, functions and methods. FQNs match what you would
+actually import — a `src/` layout yields `pkg.mod.fn`, not `src.pkg.mod.fn`.
+
+**Edges**:
+
+| Kind | Meaning |
 |---|---|
-| `run_failing_tests_and_localize(repo_path, test_ids)` | Run failing tests → parse stack trace → map to graph FQNs. Deterministic, ground-truth seeds. |
-| `get_coverage_guided_blast_radius(repo_path, test_ids, fqn)` | Intersect static blast radius with dynamic test coverage. Eliminates ~60% of irrelevant callers. |
-| `get_issue_context(github_url)` | Fetch a GitHub issue → hybrid-scored candidate functions with call chain paths. |
+| `CALLS` | control flow |
+| `IMPORTS` | module → module |
+| `INHERITS` | class → base class |
+| `CONTAINS` | module → class → method |
+| `READS` | a function reads a value owned by another module |
+| `MUTATES` | a function writes a value owned by another module |
+| `ACCEPTS` | an in-repo type flows in through a parameter |
+| `RETURNS` | an in-repo type flows out |
+| `RAISES` | an in-repo exception escapes |
 
-### Call Graph Analysis
-| Tool | Description |
-|---|---|
-| `get_blast_radius(fqn)` | All functions that transitively call `fqn` (upstream). What breaks if this changes? |
-| `get_impact_radius(fqn)` | All functions transitively called by `fqn` (downstream). |
-| `get_callers(fqn)` | Direct callers only. |
-| `get_callees(fqn)` | Direct callees only. |
-| `get_cross_module_callers(fqn)` | Only callers in other modules — the ones that break on interface change. |
+The last five are the data-flow layer — what a call graph alone cannot tell you.
 
-### Code Retrieval
-| Tool | Description |
-|---|---|
-| `get_source_code(fqn)` | Get the source of any function or class by FQN. |
-| `get_function_context(fqn)` | Location, summary, module for a function. |
-| `get_file_interface(file_path)` | All public function signatures in a file. |
+## Summaries
 
-### Architecture
-| Tool | Description |
-|---|---|
-| `semantic_search(query)` | Find functions/classes by natural language. Hybrid cosine + name-token scoring. |
-| `get_macro_architecture()` | Module-level dependency graph. |
-| `get_class_architecture(module_name)` | Class-level relationships within a module. |
-| `get_module_readers(module_name)` | Functions in other modules that READ values from this module. |
+Three sources, cheapest first. Each is cached against the node's **body hash**, so
+a summary is paid for once per version of a function and survives every re-index
+until that function actually changes.
 
-### Fingerprint Intelligence ✦ New
-| Tool | Description |
-|---|---|
-| `get_function_fingerprints(fqns)` | Compact structured representation of N functions in ~600 tokens (vs ~9,400 for full source). Includes signature, behavior label, calls, raises, caller count. |
-| `get_function_skeletons(fqns)` | AST-stripped code skeleton (~38% of source tokens). Preserves conditions, returns, raises — strips noise. Use to generate behavior labels cheaply. |
-| `store_behavior_labels(labels)` | Cache Bob-generated behavior labels permanently in FalkorDB. First call costs ~100 tokens; every subsequent call is free. |
-
-### Change Impact
-| Tool | Description |
-|---|---|
-| `analyze_git_diff(ref)` | Find all callers that break due to interface changes in a git commit. |
-| `analyze_edit_impact(file_path, changed_signatures)` | Given changed function signatures, find at-risk external callers. |
-
----
-
-## Token Efficiency: Fingerprints vs Full Source
-
-The fingerprint system lets Bob understand 15× more functions for the same token budget:
-
-| Approach | Tokens | Functions understood |
-|---|---|---|
-| Full source (no tools) | ~9,400 | 20 |
-| Fingerprints (Tier 0) | ~600 | 20 |
-| Fingerprints + skeletons | ~1,360 | 20 |
-| **At 2,300 tokens, Bob can cover** | **2,300** | **~80 functions** |
-
-**How Bob uses fingerprints:**
-```
-1. get_blast_radius(fqn)              → 20 functions affected
-2. get_function_fingerprints(fqns)    → understand all 20 in 600 tokens
-3. [for undocumented complex ones]
-   get_function_skeletons(fqns)       → 38%-token skeleton per function
-   [Bob generates 1-line behavior label from skeleton]
-   store_behavior_labels(labels)      → cached forever in FalkorDB
-4. get_source_code([2-3 key fqns])   → read full source only for what matters
-```
-
-After a few sessions, 80%+ of blast-radius functions have cached labels — subsequent calls are free.
-
----
-
-## Demo: Fix a Django Bug with Bob
-
-```
-User: "Fix Django issue #15234 — QuerySet filter crashes with Q objects"
-
-Bob → get_issue_context("https://github.com/django/django/issues/15234")
-   ← Top 10 candidate functions with hybrid scores + call chains
-
-Bob → run_failing_tests_and_localize("./django", ["tests/queries/test_q.py::QTests::test_filter"])
-   ← seeds: [{"fqn": "django.db.models.sql.query.Query.build_filter", "in_graph": true}]
-
-Bob → get_coverage_guided_blast_radius("./django", ["tests/queries/test_q.py::..."], "django.db.models.sql.query.Query.build_filter")
-   ← 8 affected callers (down from 47 in static blast radius)
-
-Bob reads those 8 files, writes the fix, runs tests → resolved.
-```
-
----
-
-## How the Graph Works
-
-Repo-Insight uses **tree-sitter** to parse Python AST and writes to **FalkorDB** with these edge types:
-
-| Edge | Meaning |
-|---|---|
-| `CALLS` | Function A calls Function B |
-| `INHERITS_FROM` | Class A inherits from Class B |
-| `IMPORTS` | Module A imports Module B |
-| `READS` | Function A reads a named value from Module B |
-| `DEFINED_IN` | Function/Class belongs to Module |
-
-The **GraphIndex** caches the full graph in memory for sub-millisecond BFS traversal. Every blast radius result now includes the **call chain path** (KGCompass-inspired):
-
-```json
-{
-  "fqn": "django.views.generic.list.BaseListView.get",
-  "distance": 2,
-  "path": "build_filter → get_queryset → get"
-}
-```
-
----
-
-## Benchmark
-
-| System | SWE-bench Lite | Model |
-|---|---|---|
-| Claude Opus 4.6 | 62.7% | Claude Opus 4.6 |
-| KGCompass | 58.3% | Claude-4 Sonnet |
-| MiniMax M2.5 | 56.3% | MiniMax 230B |
-| Agentless-1.5 | 50.8% | GPT-4o |
-| **Repo-Insight v1** | **21.7%** | Qwen3.6-35BA3B |
-| **Repo-Insight + Bob (target)** | **55–62%** | IBM Bob |
-| SWE-agent + GPT-4 | 18.0% | GPT-4 |
-
-Our **novel additions** vs KGCompass and RepoGraph:
-- **Stack trace guided localization** — run the failing test first, use the traceback as ground-truth seeds
-- **Coverage-guided blast radius** — intersect static call graph with dynamic execution coverage
-- **Path-enriched responses** — every blast radius result includes the call chain, not just a node list
-
----
-
-## Infrastructure
-
-```
-Developer machine / droplet
-├── IBM Bob IDE           ← orchestrates everything (the agent)
-│   └── calls MCP tools ──────────────────────────────────┐
-├── Repo-Insight          ← MCP server (this repo)        │
-│   ├── mcp_server.py     ← stdio transport               ◀┘
-│   └── ingest.py         ← tree-sitter → FalkorDB
-└── FalkorDB              ← Docker container, port 6379
-    └── stores graph, fingerprints, embeddings (persistent)
-```
-
-No GPU required. Embeddings use `all-MiniLM-L6-v2` via sentence-transformers (CPU).
-
-For persistent graphs: use [FalkorDB Cloud](https://app.falkordb.com) (free tier available) and set `FALKORDB_HOST` accordingly.
-
----
-
-## Environment Variables
+1. **Docstrings** — free, applied automatically during indexing.
+2. **LLM** — a batched pass over code skeletons (implementation stripped, control
+   flow kept), writing node summaries and descriptions of what flows across the
+   significant edges.
+3. **Agent write-back** — an agent that just read the code calls `store_summary`,
+   and every later session gets it for free.
 
 ```bash
-# Required
-FALKORDB_HOST=localhost
-FALKORDB_PORT=6379
-GRAPH_NAME=repo_insight
-
-# Optional — leave unset for local CPU embeddings
-EMBED_BASE_URL=http://your-embedding-server:30001
-
-# Optional — GitHub token for higher API rate limits in get_issue_context
-GITHUB_TOKEN=ghp_...
+repo-insight summarize . --dry-run       # what it would cost, before spending
+repo-insight summarize .
+repo-insight summarize . --model claude-haiku-4-5    # far cheaper for a large repo
 ```
 
-Copy `.env.example` to `.env` and fill in values.
+The default model is `claude-opus-5`. For bulk summarization of a big repository
+a smaller model is usually the right call — `--dry-run` prints the estimate so
+that's your decision, not a silent default.
+
+Local models work too, and nothing leaves your machine:
+
+```bash
+export REPO_INSIGHT_SUMMARY_URL=http://localhost:11434/v1   # Ollama, LM Studio, vLLM…
+export REPO_INSIGHT_SUMMARY_MODEL=qwen2.5-coder
+```
+
+## Search
+
+Hybrid retrieval, fused with reciprocal rank fusion:
+
+- **vector** — exact cosine over an in-memory float32 matrix. Exact, not
+  approximate: at repo scale (10k–50k symbols) a matmul takes single-digit
+  milliseconds and loses no recall, with no index to rebuild on every edit.
+- **lexical** — SQLite FTS5 BM25 over names, docstrings and summaries.
+- **graph** — a nudge toward well-connected symbols.
+
+Without an embedding backend, search degrades to BM25 and says so. With one:
+
+```bash
+pip install 'repo-insight[embed]'                     # ONNX bge-small, no torch
+# or reuse a local server you already run:
+export REPO_INSIGHT_EMBED_URL=http://localhost:11434/v1
+```
+
+## The browser map
+
+```bash
+repo-insight ui .
+```
+
+One self-contained HTML file — no server, no CDN, nothing fetched. Functions are
+clustered inside their module, sized by how many callers they have. Click a node
+for its summary and every relationship; toggle edge kinds; `/` to search. Layout
+is computed at build time, so it opens instantly and stays smooth.
+
+## CLI
+
+```bash
+repo-insight index [path] [--rebuild] [--no-embed] [--summarize]
+repo-insight summarize [path] [--model M] [--limit N] [--dry-run] [--rewrite-docstrings]
+repo-insight search QUERY [-k N] [--kind function|class|module]
+repo-insight show FQN [--source]
+repo-insight flow FQN
+repo-insight map [MODULE]
+repo-insight impact [REF]
+repo-insight ui [path] [--out FILE]
+repo-insight status [path]
+repo-insight serve [path]
+repo-insight install-mcp [path]
+```
+
+`-C PATH` sets the repository for any command.
+
+## Re-indexing is incremental
+
+Files are diffed by content hash; unchanged files are never reparsed. Summaries
+and embeddings survive, including for untouched functions in a file you edited.
+An agent can call `reindex` after every edit cheaply.
+
+## Configuration
+
+Everything optional. See `.env.example`.
+
+| Variable | Purpose |
+|---|---|
+| `REPO_INSIGHT_EMBED_BACKEND` | `auto` (default), `fastembed`, `remote`, `none` |
+| `REPO_INSIGHT_EMBED_URL` / `_MODEL` / `_KEY` | OpenAI-compatible embeddings endpoint |
+| `REPO_INSIGHT_SUMMARY_BACKEND` | `auto` (default), `anthropic`, `openai`, `none` |
+| `REPO_INSIGHT_SUMMARY_MODEL` | default `claude-opus-5` |
+| `REPO_INSIGHT_SUMMARY_URL` / `_KEY` | OpenAI-compatible chat endpoint for local models |
+| `ANTHROPIC_API_KEY` | enables the Anthropic summary backend |
+
+## Limits worth knowing
+
+- **Languages**: Python, JavaScript, TypeScript. Python resolution is the most
+  complete (star imports, re-exports, aliases); JS/TS resolves relative specifiers
+  and `require`, but not path aliases from `tsconfig.json`.
+- **Dynamic dispatch**: calls through variables, registries or `getattr` are not
+  resolved. Unresolvable calls are kept as external references rather than guessed.
+- **Type edges** come from annotations. Unannotated code yields no `ACCEPTS` or
+  `RETURNS` edges.
+- **Summaries are generated text.** They are a map legend, not a specification;
+  `get_source` is one call away.
+
+## Development
+
+```bash
+pytest                      # 260 tests, ~3s, no network or services required
+```
+
+## License
+
+MIT
