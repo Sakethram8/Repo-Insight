@@ -238,6 +238,39 @@ The harness also gained `prepare --instance ID`, `prepare --summaries local` (th
 written-summaries ablation) and `run --arm NAME`, and runs no longer inherit the
 `CLAUDE*` environment of a session they are started from.
 
+## Stage 0 shakedown (11 October 2026)
+
+10 SWE-bench Verified tasks, 10 projects, rung 0, one repeat, free summaries
+only: 20 runs of Claude Code with `claude-opus-5`, $3.40 in total. Full report in
+`benchmarks/results/2026-10-11-shakedown-1.md`.
+
+| | with the map | without |
+|---|---:|---:|
+| gold file named | 100% | 90% |
+| gold functions named | 68% | 62% |
+| turns | 5.4 | 5.5 |
+| tokens read per run | 62.7k | 47.9k |
+| cost per run | $0.19 | $0.15 |
+
+None of the differences is clear at 10 tasks. Two gates failed, and what they say
+matters more than the numbers:
+
+- **The agent used the map in 6 of 10 runs**, against a gate of 8. On these tasks
+  Grep found the answer in two to five turns, and the plain arm already scored
+  90%: the tasks are too easy for Opus 5, or it knows them. A map cannot help
+  where there is nothing left to find.
+- **The map costs about 3,700 tokens a turn** before it is used: the first-turn
+  context is 10.1k to 14.1k tokens against 6.4k to 10.4k without it. That is why
+  the map arm read more tokens and cost more at the same turn count.
+- The one refused tool call was the agent guessing a wrong absolute path outside
+  its checkout; `--restricted` blocked it and the agent corrected itself. That is
+  the sandbox working, not a harness fault.
+
+What it means for Stage 1: run it on harder tasks (SWE-bench Verified's "1-4
+hours" and "15 min - 1 hour" bands, or post-cutoff tasks), shrink the tool
+descriptions, and use the budget rungs, where an agent with fewer turns has less
+room to find things by grep.
+
 ## Decisions needed before Stage 0
 
 1. The fixed opponent: Claude Code with `claude-opus-5`, or something else?
