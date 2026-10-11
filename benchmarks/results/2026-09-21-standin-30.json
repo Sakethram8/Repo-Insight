@@ -1,0 +1,371 @@
+{
+  "run_dir": "/home/saketh/.cache/repo-insight/bench/runs/standin-30-c",
+  "stage": "localisation",
+  "agent": [
+    "standin"
+  ],
+  "tasks": 30,
+  "repeats": 1,
+  "runs": 60,
+  "status": {
+    "ok": 60
+  },
+  "spent_usd": 0.0,
+  "shakedown": [
+    {
+      "check": "every planned run finished",
+      "passed": true,
+      "detail": "60 of 60 scored, 0 failed outside the agent"
+    },
+    {
+      "check": "the map's tools reached the agent",
+      "passed": true,
+      "detail": "30 of 30 map runs"
+    },
+    {
+      "check": "the agent used the map",
+      "passed": true,
+      "detail": "30 of 30 map runs called it"
+    },
+    {
+      "check": "the control arm had no map",
+      "passed": true,
+      "detail": "0 control runs saw it"
+    },
+    {
+      "check": "no tool call was refused",
+      "passed": true,
+      "detail": "0 refusals"
+    },
+    {
+      "check": "answers were parsable",
+      "passed": true,
+      "detail": "60 of 60 runs gave one"
+    }
+  ],
+  "arms": {
+    "r0-plain": {
+      "function_recall": 0.0,
+      "all_found": 0.6666666666666666,
+      "hit1": 0.5,
+      "output_tokens": 0.0,
+      "wall_seconds": 2.0366666666666666,
+      "answered": 1.0,
+      "tool_calls": 5.866666666666666,
+      "recall": 0.7,
+      "first_gold_seen": 1.3461538461538463,
+      "precision": 0.15333333333333335,
+      "cost_usd": 0.0,
+      "turns": 6.866666666666666,
+      "input_tokens": 0.0
+    },
+    "r0-map": {
+      "function_recall": 0.18,
+      "all_found": 0.7666666666666667,
+      "hit1": 0.43333333333333335,
+      "output_tokens": 0.0,
+      "wall_seconds": 2.13,
+      "answered": 1.0,
+      "tool_calls": 5.866666666666666,
+      "recall": 0.8,
+      "first_gold_seen": 1.6206896551724137,
+      "precision": 0.17333333333333334,
+      "cost_usd": 0.0,
+      "turns": 6.866666666666666,
+      "input_tokens": 0.0
+    }
+  },
+  "map_tools": {
+    "mcp__repo-insight__search_code": 176
+  },
+  "comparisons": [
+    {
+      "title": "rung 0: with the map \u2212 without",
+      "measures": {
+        "recall": {
+          "tasks": 30,
+          "difference": 0.1,
+          "low": -0.05,
+          "high": 0.25,
+          "clear": false
+        },
+        "all_found": {
+          "tasks": 30,
+          "difference": 0.1,
+          "low": -0.03333333333333333,
+          "high": 0.23333333333333334,
+          "clear": false
+        },
+        "hit1": {
+          "tasks": 30,
+          "difference": -0.06666666666666667,
+          "low": -0.3,
+          "high": 0.16666666666666666,
+          "clear": false
+        },
+        "precision": {
+          "tasks": 30,
+          "difference": 0.02,
+          "low": -0.013333333333333334,
+          "high": 0.05333333333333334,
+          "clear": false
+        },
+        "function_recall": {
+          "tasks": 30,
+          "difference": 0.18,
+          "low": 0.06333333333333334,
+          "high": 0.31333333333333335,
+          "clear": true
+        },
+        "answered": {
+          "tasks": 30,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "turns": {
+          "tasks": 30,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "tool_calls": {
+          "tasks": 30,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "input_tokens": {
+          "tasks": 30,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "output_tokens": {
+          "tasks": 30,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "cost_usd": {
+          "tasks": 30,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "wall_seconds": {
+          "tasks": 30,
+          "difference": 0.09333333333333327,
+          "low": -0.4800000000000001,
+          "high": 0.57,
+          "clear": false
+        },
+        "first_gold_seen": {
+          "tasks": 26,
+          "difference": -0.07692307692307693,
+          "low": -0.46153846153846156,
+          "high": 0.3076923076923077,
+          "clear": false
+        }
+      }
+    },
+    {
+      "title": "rung 0, issue names a gold file (12 tasks)",
+      "measures": {
+        "recall": {
+          "tasks": 12,
+          "difference": 0.08333333333333333,
+          "low": 0.0,
+          "high": 0.25,
+          "clear": false
+        },
+        "all_found": {
+          "tasks": 12,
+          "difference": 0.08333333333333333,
+          "low": 0.0,
+          "high": 0.25,
+          "clear": false
+        },
+        "hit1": {
+          "tasks": 12,
+          "difference": 0.0,
+          "low": -0.4166666666666667,
+          "high": 0.4166666666666667,
+          "clear": false
+        },
+        "precision": {
+          "tasks": 12,
+          "difference": 0.016666666666666666,
+          "low": 0.0,
+          "high": 0.05,
+          "clear": false
+        },
+        "function_recall": {
+          "tasks": 12,
+          "difference": 0.2916666666666667,
+          "low": 0.08333333333333333,
+          "high": 0.5416666666666666,
+          "clear": true
+        },
+        "answered": {
+          "tasks": 12,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "turns": {
+          "tasks": 12,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "tool_calls": {
+          "tasks": 12,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "input_tokens": {
+          "tasks": 12,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "output_tokens": {
+          "tasks": 12,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "cost_usd": {
+          "tasks": 12,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "wall_seconds": {
+          "tasks": 12,
+          "difference": -0.06666666666666675,
+          "low": -1.0166666666666668,
+          "high": 0.7416666666666666,
+          "clear": false
+        },
+        "first_gold_seen": {
+          "tasks": 11,
+          "difference": 0.09090909090909091,
+          "low": -0.36363636363636365,
+          "high": 0.7272727272727273,
+          "clear": false
+        }
+      }
+    },
+    {
+      "title": "rung 0, issue does not (18 tasks)",
+      "measures": {
+        "recall": {
+          "tasks": 18,
+          "difference": 0.1111111111111111,
+          "low": -0.1111111111111111,
+          "high": 0.3333333333333333,
+          "clear": false
+        },
+        "all_found": {
+          "tasks": 18,
+          "difference": 0.1111111111111111,
+          "low": -0.1111111111111111,
+          "high": 0.3333333333333333,
+          "clear": false
+        },
+        "hit1": {
+          "tasks": 18,
+          "difference": -0.1111111111111111,
+          "low": -0.3888888888888889,
+          "high": 0.16666666666666666,
+          "clear": false
+        },
+        "precision": {
+          "tasks": 18,
+          "difference": 0.022222222222222223,
+          "low": -0.03333333333333333,
+          "high": 0.07777777777777778,
+          "clear": false
+        },
+        "function_recall": {
+          "tasks": 18,
+          "difference": 0.10555555555555556,
+          "low": 0.0,
+          "high": 0.24444444444444444,
+          "clear": false
+        },
+        "answered": {
+          "tasks": 18,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "turns": {
+          "tasks": 18,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "tool_calls": {
+          "tasks": 18,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "input_tokens": {
+          "tasks": 18,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "output_tokens": {
+          "tasks": 18,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "cost_usd": {
+          "tasks": 18,
+          "difference": 0.0,
+          "low": 0.0,
+          "high": 0.0,
+          "clear": false
+        },
+        "wall_seconds": {
+          "tasks": 18,
+          "difference": 0.19999999999999993,
+          "low": -0.5277777777777779,
+          "high": 0.7388888888888888,
+          "clear": false
+        },
+        "first_gold_seen": {
+          "tasks": 15,
+          "difference": -0.2,
+          "low": -0.7333333333333333,
+          "high": 0.26666666666666666,
+          "clear": false
+        }
+      }
+    }
+  ]
+}

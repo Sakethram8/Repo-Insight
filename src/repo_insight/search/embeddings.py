@@ -151,8 +151,9 @@ def embedding_text(node: Node) -> str:
     elif node.docstring:
         parts.append(node.docstring.strip().split("\n\n")[0][:300])
     if node.qualname and node.qualname != node.name:
-        parts.append(node.qualname.replace(".", " "))
-    parts.append(node.module.replace(".", " "))
+        parts.append(node.qualname.replace(".", " ").replace("/", " "))
+    if node.module:
+        parts.append(node.module.replace(".", " "))
     if node.params:
         parts.append("params " + " ".join(node.params[:8]))
     if node.return_type:

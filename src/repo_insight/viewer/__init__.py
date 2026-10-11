@@ -3,8 +3,11 @@
 
 The layout is computed here rather than in the browser. Two reasons: a force
 simulation over thousands of nodes is what makes web graph views crawl, and a
-module-clustered layout reads far better than a hairball — functions sit inside
-their module's disc, so the picture matches how people think about the code.
+nested layout reads far better than a hairball. It follows the containment tree
+bottom-up: functions sit in their module's disc, and each folder packs its
+modules and subfolders into a disc of its own, placing the most connected
+neighbours side by side. Discs never overlap, and the same repo always draws the
+same way. Zoomed out, the page shows only folders and the dependencies between them.
 
 Output is one self-contained HTML file: no server, no CDN, no build step.
 """
@@ -18,7 +21,6 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
 
 from ..store import GraphStore
 
@@ -30,8 +32,11 @@ _PLACEHOLDER = "/*__GRAPH_DATA__*/"
 # Edge kinds worth drawing, in draw order (later kinds paint on top).
 _VISIBLE_EDGE_KINDS = (
     "IMPORTS", "CONTAINS", "CALLS", "READS", "MUTATES", "RETURNS", "ACCEPTS",
-    "RAISES", "INHERITS",
+    "RAISES", "INHERITS", "DEPENDS_ON",
 )
+FOLDER_PADDING = 26.0   # space between a folder's contents and its drawn edge
+GAP = 14.0              # space between neighbouring discs inside a folder
+ROOT = "<repo>"
 
 
 def build_viewer(store: GraphStore, output_path: str | Path, *,
@@ -42,11 +47,21 @@ def build_viewer(store: GraphStore, output_path: str | Path, *,
     if _PLACEHOLDER not in html:
         raise RuntimeError("viewer template is missing its data placeholder")
 
-    data = json.dumps(payload, separators=(",", ":"), default=str)
+    data = _script_safe(json.dumps(payload, separators=(",", ":"), default=str))
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(html.replace(_PLACEHOLDER, data), encoding="utf-8")
     return output_path
+
+
+def _script_safe(data: str) -> str:
+    """JSON that cannot end the <script> it sits in, whatever the repository says.
+
+    `</script>` in a docstring would otherwise close the tag and run what follows.
+    These escapes are still valid JSON and decode to the original characters.
+    """
+    return (data.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
 
 
 def build_payload(store: GraphStore, *, max_nodes: int = 2500,
@@ -61,12 +76,14 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
         and edge.src != edge.dst
     ]
 
-    positions = _layout(kept, edges)
+    folders = [node for node in kept if node.kind == "directory"]
+    positions, radii = _layout(kept, edges)
+    tests_only = _tests_only(kept)
     stats = store.stats()
 
     node_payload = []
     for node in kept:
-        x, y = positions[node.id]
+        (x, y), r = positions[node.id], radii.get(node.id, 0.0)
         node_payload.append({
             "id": node.id,
             "n": node.name,
@@ -76,19 +93,25 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
             "l": node.start_line,
             "s": node.summary or "",
             "ss": node.summary_source or "",
+            **({"fl": node.flow_summary} if node.flow_summary else {}),
             "sig": node.signature() if node.kind == "function" else node.name,
             "in": node.fan_in,
             "out": node.fan_out,
-            "t": 1 if node.is_test else 0,
+            "t": 1 if tests_only.get(node.id, node.is_test) else 0,
             "lang": node.language,
+            "p": node.parent or "",
+            "d": node.depth,
             "x": round(x, 1),
             "y": round(y, 1),
+            **({"r": round(r, 1), "c": node.child_count} if node.kind == "directory" else {}),
         })
 
     edge_payload = [
         {
             "s": edge.src, "t": edge.dst, "k": edge.kind,
             "d": edge.detail or "", "w": edge.summary or "",
+            **({"n": edge.count} if edge.kind == "DEPENDS_ON" else {}),
+            **({"c": 1} if edge.conditional else {}),
         }
         for edge in edges
     ]
@@ -100,6 +123,7 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
         "modules": sorted({node.module for node in kept if node.module}),
         "stats": {
             "files": stats["files"],
+            "directories": len(folders),
             "nodes_total": stats["nodes"],
             "nodes_shown": len(node_payload),
             "edges_total": stats["edges"],
@@ -113,88 +137,205 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
 
 
 def _select_nodes(store: GraphStore, max_nodes: int) -> list:
-    """Keep every module, then the most connected classes and functions."""
-    modules = list(store.iter_nodes(kind="module"))
-    others = [n for n in store.iter_nodes() if n.kind != "module"]
+    """Keep every folder and module, then the most connected classes and functions."""
+    structure = list(store.iter_nodes(kind="directory")) + list(store.iter_nodes(kind="module"))
+    others = [n for n in store.iter_nodes() if n.kind in ("class", "function")]
     others.sort(key=lambda n: (-(n.fan_in * 2 + n.fan_out), n.is_test, n.id))
-    budget = max(max_nodes - len(modules), 0)
-    return modules + others[:budget]
+    budget = max(max_nodes - len(structure), 0)
+    return structure + others[:budget]
 
 
-def _layout(nodes: list, edges: list) -> dict[str, tuple[float, float]]:
-    """Module-clustered layout: modules laid out by their dependencies, then
-    each module's members arranged inside its own disc."""
-    members: dict[str, list] = defaultdict(list)
+def _layout(nodes: list, edges: list) -> tuple[dict[str, tuple[float, float]], dict[str, float]]:
+    """Positions for every node, and the radius of each folder and module disc."""
+    by_id = {node.id: node for node in nodes}
+    members: dict[str, list] = defaultdict(list)          # module → its classes and functions
+    children: dict[str, list[str]] = defaultdict(list)    # folder or root → folders and modules
     for node in nodes:
-        members[node.module or node.id].append(node)
+        if node.kind in ("class", "function"):
+            members[node.module].append(node)
+        elif node.kind in ("module", "directory"):
+            parent = node.parent if node.parent in by_id else ROOT
+            children[parent].append(node.id)
 
-    module_ids = sorted(members)
-    index = {module: i for i, module in enumerate(module_ids)}
+    radii: dict[str, float] = {}
+    for node in nodes:
+        if node.kind == "module":
+            radii[node.id] = 12.0 * math.sqrt(max(len(members[node.id]) + 1, 1)) + 6.0
 
-    weights = np.zeros((len(module_ids), len(module_ids)), dtype=np.float32)
-    node_module = {node.id: (node.module or node.id) for node in nodes}
-    for edge in edges:
-        src = index.get(node_module.get(edge.src, ""))
-        dst = index.get(node_module.get(edge.dst, ""))
-        if src is None or dst is None or src == dst:
-            continue
-        weights[src, dst] += 1.0
-        weights[dst, src] += 1.0
+    weights = _sibling_weights(nodes, edges, by_id)
 
-    centers = _force_layout(weights, sizes=np.array(
-        [max(len(members[m]), 1) for m in module_ids], dtype=np.float32))
+    offsets: dict[str, tuple[float, float]] = {}          # child → centre relative to its container
+
+    def pack(container: str) -> float:
+        kids = sorted(children.get(container, []))
+        for kid in kids:
+            if kid not in radii:
+                radii[kid] = pack(kid)
+        placed = _pack_discs(kids, radii, weights.get(container, {}))
+        offsets.update(placed)
+        if not placed:
+            return FOLDER_PADDING
+        return max(math.hypot(x, y) + radii[kid] for kid, (x, y) in placed.items()) + FOLDER_PADDING
+
+    pack(ROOT)
 
     positions: dict[str, tuple[float, float]] = {}
-    for i, module in enumerate(module_ids):
-        group = sorted(members[module], key=lambda n: (n.kind != "module", -n.fan_in, n.id))
-        radius = 12.0 * math.sqrt(len(group))
-        cx, cy = float(centers[i, 0]), float(centers[i, 1])
-        for j, node in enumerate(group):
-            if node.kind == "module":
-                positions[node.id] = (cx, cy)
-                continue
+
+    def place(container: str, cx: float, cy: float) -> None:
+        for kid in children.get(container, []):
+            dx, dy = offsets[kid]
+            positions[kid] = (cx + dx, cy + dy)
+            place(kid, cx + dx, cy + dy)
+
+    place(ROOT, 0.0, 0.0)
+
+    for module_id, group in members.items():
+        if module_id not in positions:
+            continue
+        cx, cy = positions[module_id]
+        radius = radii[module_id] - 6.0
+        group.sort(key=lambda n: (-n.fan_in, n.id))
+        for j, node in enumerate(group, start=1):
             # Phyllotaxis: even spacing without clumping, and stable across runs.
             angle = j * 2.399963229728653
-            distance = radius * math.sqrt((j + 0.5) / max(len(group), 1))
-            positions[node.id] = (cx + distance * math.cos(angle),
-                                  cy + distance * math.sin(angle))
-    return positions
+            distance = radius * math.sqrt((j + 0.5) / (len(group) + 1))
+            positions[node.id] = (cx + distance * math.cos(angle), cy + distance * math.sin(angle))
+
+    for node in nodes:
+        positions.setdefault(node.id, (0.0, 0.0))
+    return positions, {k: v for k, v in radii.items() if by_id.get(k) and by_id[k].kind == "directory"}
 
 
-def _force_layout(weights: np.ndarray, sizes: np.ndarray, iterations: int = 400,
-                  seed: int = 7) -> np.ndarray:
-    """Small vectorized spring layout over the module graph.
+def _sibling_weights(nodes: list, edges: list, by_id: dict) -> dict[str, dict[tuple[str, str], float]]:
+    """For each container, how strongly each pair of its children is connected."""
+    container_of = {node.id: (node.parent if node.parent in by_id else ROOT)
+                    for node in nodes if node.kind in ("module", "directory")}
+    module_of = {node.id: node.module for node in nodes if node.kind in ("class", "function")}
 
-    Module counts are in the hundreds, so the O(n²) form is fine and gives a
-    deterministic result — the same repo always draws the same way.
+    def chain(node_id: str) -> list[str]:
+        path = []
+        while node_id in container_of:
+            path.append(node_id)
+            node_id = container_of[node_id]
+        return [ROOT] + path[::-1]
+
+    weights: dict[str, dict[tuple[str, str], float]] = defaultdict(lambda: defaultdict(float))
+    for edge in edges:
+        if edge.kind in ("CONTAINS", "DEPENDS_ON"):
+            continue
+        a = chain(module_of.get(edge.src, edge.src))
+        b = chain(module_of.get(edge.dst, edge.dst))
+        split = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
+        if split is None or split == 0:
+            continue
+        key = tuple(sorted((a[split], b[split])))
+        weights[a[split - 1]][key] += edge.count
+    return weights
+
+
+def _pack_discs(ids: list[str], radii: dict[str, float],
+                weights: dict[tuple[str, str], float]) -> dict[str, tuple[float, float]]:
+    """Place discs around the origin without overlap, neighbours by connection.
+
+    Greedy: the best-connected disc goes in the middle; each next one is the disc
+    most connected to those already placed, set down touching one of them at the
+    free spot closest to its connections (or to the middle, if it has none).
     """
-    count = weights.shape[0]
-    if count == 0:
-        return np.zeros((0, 2), dtype=np.float32)
-    if count == 1:
-        return np.zeros((1, 2), dtype=np.float32)
+    if not ids:
+        return {}
+    link: dict[str, dict[str, float]] = defaultdict(dict)
+    for (a, b), w in weights.items():
+        link[a][b] = link[a].get(b, 0.0) + w
+        link[b][a] = link[b].get(a, 0.0) + w
 
-    rng = np.random.default_rng(seed)
-    positions = rng.normal(scale=200.0, size=(count, 2)).astype(np.float32)
-    scale = 90.0 + 26.0 * np.sqrt(sizes)
-    temperature = 320.0
+    remaining = set(ids)
+    first = min(ids, key=lambda i: (-sum(link[i].values()), -radii[i], i))
+    placed: dict[str, tuple[float, float]] = {first: (0.0, 0.0)}
+    remaining.discard(first)
+    # How strongly each unplaced disc is tied to the placed ones, kept up to date
+    # as discs go down instead of re-summed each time.
+    pull: dict[str, float] = defaultdict(float)
+    for other, w in link[first].items():
+        pull[other] += w
 
-    for step in range(iterations):
-        delta = positions[:, None, :] - positions[None, :, :]
-        distance = np.sqrt((delta ** 2).sum(-1)) + 1e-3
-        np.fill_diagonal(distance, np.inf)
+    # Overlap checks only look at nearby grid cells.
+    cell = 2 * max(radii[i] for i in ids) + GAP
+    grid: dict[tuple[int, int], list[str]] = defaultdict(list)
+    key = lambda x, y: (math.floor(x / cell), math.floor(y / cell))
+    grid[key(0.0, 0.0)].append(first)
+    frontier = {first}
 
-        repulsion = (delta / distance[..., None] ** 2) * (scale[:, None, None] * 260.0)
-        attraction = -delta * (weights[..., None] * 0.0055)
-        force = (repulsion + attraction).sum(axis=1)
+    def free(x: float, y: float, r: float) -> bool:
+        gx, gy = key(x, y)
+        for cx in (gx - 1, gx, gx + 1):
+            for cy in (gy - 1, gy, gy + 1):
+                for other in grid.get((cx, cy), ()):
+                    px, py = placed[other]
+                    if math.hypot(x - px, y - py) < radii[other] + r + GAP - 1e-6:
+                        return False
+        return True
 
-        force -= positions * 0.012                      # keep the drawing bounded
-        magnitude = np.linalg.norm(force, axis=1, keepdims=True) + 1e-6
-        positions += (force / magnitude) * np.minimum(magnitude, temperature)
-        temperature *= 0.985
+    while remaining:
+        best = max(remaining, key=lambda i: (pull[i], radii[i], i))
+        remaining.discard(best)
+        r = radii[best]
+        partners = [(w, placed[p]) for p, w in link[best].items() if p in placed]
+        if partners:
+            total = sum(w for w, _ in partners)
+            target = (sum(w * x for w, (x, _) in partners) / total,
+                      sum(w * y for w, (_, y) in partners) / total)
+        else:
+            target = (0.0, 0.0)
 
-    positions -= positions.mean(axis=0)
-    return positions
+        # Try spots touching the frontier discs nearest the target. A disc with
+        # no free spot left around it leaves the frontier for good, so the search
+        # always reaches real gaps at the edge of the cluster.
+        spot, spot_cost = None, math.inf
+        while spot is None:
+            anchors = sorted(frontier, key=lambda p: math.hypot(placed[p][0] - target[0],
+                                                                placed[p][1] - target[1]))[:12]
+            for anchor in anchors:
+                ax, ay = placed[anchor]
+                reach = radii[anchor] + r + GAP
+                room = False
+                for step in range(24):
+                    angle = step * math.pi / 12
+                    x, y = ax + reach * math.cos(angle), ay + reach * math.sin(angle)
+                    if not free(x, y, r):
+                        continue
+                    room = True
+                    cost = math.hypot(x - target[0], y - target[1]) + 0.35 * math.hypot(x, y)
+                    if cost < spot_cost:
+                        spot, spot_cost = (x, y), cost
+                if not room:
+                    frontier.discard(anchor)
+        placed[best] = spot
+        frontier.add(best)
+        grid[key(*spot)].append(best)
+        for other, w in link[best].items():
+            if other in remaining:
+                pull[other] += w
+
+    # Centre the group on the origin so the container disc fits it tightly.
+    cx = sum(x for x, _ in placed.values()) / len(placed)
+    cy = sum(y for _, y in placed.values()) / len(placed)
+    return {i: (x - cx, y - cy) for i, (x, y) in placed.items()}
+
+
+def _tests_only(nodes: list) -> dict[str, bool]:
+    """A folder counts as tests when every module under it is a test module."""
+    by_id = {node.id: node for node in nodes}
+    verdict: dict[str, bool] = {}
+    for node in nodes:
+        if node.kind != "module":
+            continue
+        folder = node.parent
+        seen = set()
+        while folder in by_id and by_id[folder].kind == "directory" and folder not in seen:
+            seen.add(folder)
+            verdict[folder] = verdict.get(folder, True) and node.is_test
+            folder = by_id[folder].parent
+    return verdict
 
 
 __all__ = ["build_viewer", "build_payload"]

@@ -61,6 +61,7 @@ class CodeGraph:
         self.out: dict[str, list[Edge]] = defaultdict(list)
         self.inc: dict[str, list[Edge]] = defaultdict(list)
         self._node_cache: dict[str, Optional[Node]] = {}
+        self._module_graph: Optional[dict] = None
         self.edge_count = 0
         self._load()
 
@@ -215,29 +216,32 @@ class CodeGraph:
 
     def module_graph(self, min_weight: int = 1) -> dict:
         """Module-level dependency view, aggregated from every cross-module edge."""
+        if self._module_graph is not None and min_weight == 1:
+            return self._module_graph
         weights: dict[tuple[str, str], int] = defaultdict(int)
-        node_module: dict[str, str] = {}
+        node_module = {row["id"]: row["module"] for row in self.store.conn.execute(
+            "SELECT id, module FROM nodes WHERE module IS NOT NULL AND module <> ''")}
 
-        for node in self.store.iter_nodes():
-            if node.module:
-                node_module[node.id] = node.module
+        for edges in self.out.values():               # already in memory
+            for edge in edges:
+                if edge.external or edge.kind not in ("CALLS", "IMPORTS", "READS", "MUTATES", "INHERITS"):
+                    continue
+                src_mod = node_module.get(edge.src, edge.src if edge.kind == "IMPORTS" else None)
+                dst_mod = node_module.get(edge.dst, edge.dst if edge.kind == "IMPORTS" else None)
+                if not src_mod or not dst_mod or src_mod == dst_mod:
+                    continue
+                weights[(src_mod, dst_mod)] += edge.count
 
-        for edge in self.store.all_edges(["CALLS", "IMPORTS", "READS", "MUTATES", "INHERITS"]):
-            if edge.external:
-                continue
-            src_mod = node_module.get(edge.src, edge.src if edge.kind == "IMPORTS" else None)
-            dst_mod = node_module.get(edge.dst, edge.dst if edge.kind == "IMPORTS" else None)
-            if not src_mod or not dst_mod or src_mod == dst_mod:
-                continue
-            weights[(src_mod, dst_mod)] += edge.count
-
-        return {
+        result = {
             "modules": sorted(
                 [{"source": s, "target": t, "weight": w}
                  for (s, t), w in weights.items() if w >= min_weight],
                 key=lambda item: -item["weight"],
             )
         }
+        if min_weight == 1:
+            self._module_graph = result               # the graph is rebuilt after each index run
+        return result
 
     def central_nodes(self, limit: int = 50, kind: str = "function") -> list[Node]:
         """Highest fan-in nodes — the ones worth summarizing and showing first."""

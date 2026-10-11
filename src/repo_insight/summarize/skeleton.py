@@ -149,7 +149,7 @@ def build_code_skeleton(source_code: str, language: str = "python") -> str:
     src = textwrap.dedent(source_code)
     try:
         tree = ast.parse(src)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return source_code
 
     new_tree = _SkeletonTransformer().visit(tree)
@@ -178,9 +178,12 @@ def _js_skeleton(source_code: str) -> str:
 
 def extract_source(node: Node, repo_root, max_lines: int = 400) -> Optional[str]:
     """Read the source text for *node* from disk, capped at *max_lines*."""
-    from pathlib import Path
+    from ..paths import inside
 
-    path = Path(repo_root) / node.file_path
+    # The path comes from the index, which may have arrived with a cloned repo.
+    path = inside(repo_root, node.file_path) if node.file_path else None
+    if path is None:
+        return None
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:

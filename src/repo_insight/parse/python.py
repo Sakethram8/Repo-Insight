@@ -19,7 +19,11 @@ from typing import Optional
 import tree_sitter_python as tspython
 from tree_sitter import Language
 
-from ..model import AttrWrite, CallEdge, ClassDef, FunctionDef, ImportRef, ParsedFile, VariableRef
+from ..model import (
+    AttrWrite, CallEdge, ClassDef, ExitSite, FlowContext, FunctionDef, ImportRef, ParsedFile,
+    VariableRef,
+)
+from .flow import ContextBuilder, clean, negate, same_node
 
 logger = logging.getLogger(__name__)
 
@@ -29,13 +33,19 @@ def _extract_docstring(node) -> Optional[str]:
     body = node.child_by_field_name("body")
     if body is None:
         return None
-    for child in body.children:
+    return _leading_string(body.children)
+
+
+def _leading_string(children) -> Optional[str]:
+    """The docstring among a body's statements: a string that comes first."""
+    for child in children:
         if child.type in ("newline", "indent", "dedent", "comment"):
             continue
         if child.type == "expression_statement":
             string_node = child.children[0] if child.children else None
             if string_node and string_node.type == "string":
                 raw = string_node.text.decode("utf-8")
+                raw = raw.lstrip("rRuUbBfF")           # r"""…""" is still a docstring
                 for delim in ('"""', "'''"):
                     if raw.startswith(delim) and raw.endswith(delim):
                         raw = raw[3:-3]
@@ -162,18 +172,128 @@ def _resolve_relative_import(module: str, source_file_path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Logic flow: where a site sits inside its function
+# ---------------------------------------------------------------------------
+
+MAX_CLIMB = 300          # no real function nests its logic deeper than this
+_LOOPS = ("for_statement", "while_statement")
+_COMPREHENSIONS = ("list_comprehension", "set_comprehension",
+                   "dictionary_comprehension", "generator_expression")
+
+
+def _flow_context(site, ancestors) -> FlowContext:
+    """Collect the guards and blocks between *site* and its function.
+
+    *ancestors* is the chain the walker carried down, innermost first, as nested
+    pairs `(node, rest)`. Asking tree-sitter for `node.parent` instead costs a
+    walk from the root each time, which is cubic on deeply nested code.
+    """
+    ctx = ContextBuilder()
+    ctx.is_await = ancestors is not None and ancestors[0].type == "await"
+    child, chain, climbed = site, ancestors, 0
+    while chain is not None and climbed < MAX_CLIMB:
+        node, chain = chain
+        climbed += 1
+        kind = node.type
+        if kind in ("function_definition", "class_definition", "module"):
+            break
+        if kind == "lambda":
+            ctx.deferred = True
+        elif kind == "if_statement":
+            condition = node.child_by_field_name("condition")
+            if same_node(child, node.child_by_field_name("consequence")):
+                ctx.guard(_text(condition))
+            elif child.type in ("elif_clause", "else_clause"):
+                # Reached through an elif/else: every earlier condition was false.
+                earlier = [_text(condition)] + [
+                    _text(clause.child_by_field_name("condition"))
+                    for clause in node.children
+                    if clause.type == "elif_clause" and clause.start_byte < child.start_byte
+                ]
+                ctx.guard(*[negate(c) for c in earlier])
+        elif kind == "elif_clause":
+            if same_node(child, node.child_by_field_name("consequence")):
+                ctx.guard(_text(node.child_by_field_name("condition")))
+        elif kind == "conditional_expression":
+            parts = node.named_children          # value, condition, alternative
+            if len(parts) == 3:
+                if same_node(child, parts[0]):
+                    ctx.guard(_text(parts[1]))
+                elif same_node(child, parts[2]):
+                    ctx.guard(negate(_text(parts[1])))
+        elif kind == "boolean_operator":
+            if same_node(child, node.child_by_field_name("right")):
+                left = _text(node.child_by_field_name("left"))
+                operator = _text(node.child_by_field_name("operator"))
+                ctx.guard(left if operator == "and" else negate(left))
+        elif kind in _LOOPS or kind in _COMPREHENSIONS:
+            if same_node(child, node.child_by_field_name("body")):
+                ctx.block("loop")
+        elif kind == "try_statement":
+            if same_node(child, node.child_by_field_name("body")):
+                ctx.block("try")
+        elif kind == "except_clause":
+            caught = next((c for c in node.named_children if c.type != "block"), None)
+            if caught is not None and caught.type == "as_pattern" and caught.named_children:
+                caught = caught.named_children[0]
+            ctx.caught(_text(caught) if caught is not None else None)
+        elif kind == "finally_clause":
+            ctx.block("finally")
+        elif kind == "with_statement":
+            if same_node(child, node.child_by_field_name("body")):
+                ctx.block("with")
+        elif kind == "case_clause":
+            # case_clause → block → match_statement
+            match = chain[1][0] if chain is not None and chain[1] is not None else None
+            subject = _text(match.child_by_field_name("subject")) if match is not None else "value"
+            pattern = ", ".join(_text(c) for c in node.children if c.type == "case_pattern")
+            condition = (f"{subject} matches no earlier case" if pattern.strip() == "_"
+                         else f"{subject} matches {pattern}")
+            case_guard = node.child_by_field_name("guard")
+            ctx.guard(condition, *([_text(case_guard).removeprefix("if ").strip()] if case_guard else []))
+        child = node
+    return ctx.build()
+
+
+def _text(node) -> str:
+    return node.text.decode("utf-8", errors="replace") if node is not None else ""
+
+
+def _owner(class_stack: list[str], func_stack: list[str]) -> str:
+    if class_stack:
+        return ".".join(class_stack + [func_stack[-1]])
+    return func_stack[-1]
+
+
+# ---------------------------------------------------------------------------
 # Python AST walker — scope-stack based
 # ---------------------------------------------------------------------------
 
-def _walk_tree(
+def _walk_tree(root, result: ParsedFile, source_bytes: bytes, rel_path: str,
+               class_stack: list[str], func_stack: list[str]) -> None:
+    """Walk the tree in document order, without recursion.
+
+    Generated and minified code nests thousands of levels deep; a recursive walk
+    dies on it with RecursionError and takes the whole index run along.
+    """
+    pending = [(root, class_stack, func_stack, None)]
+    while pending:
+        node, classes, funcs, ancestors = pending.pop()
+        below = (node, ancestors)                 # the chain its children hang from
+        pending.extend((child, c, f, below) for child, c, f in
+                       reversed(_visit(node, result, source_bytes, rel_path, classes, funcs, ancestors)))
+
+
+def _visit(
     node,
     result: ParsedFile,
     source_bytes: bytes,
     rel_path: str,
     class_stack: list[str],    # names of enclosing classes (innermost last)
     func_stack: list[str],     # names of enclosing functions (innermost last)
-) -> None:
-    """Recursively walk the Python AST, tracking full scope via explicit stacks."""
+    ancestors=None,            # (parent, (grandparent, ...)), innermost first
+) -> list[tuple]:
+    """Record what *node* is, and return its children with the scope they are in."""
 
     if node.type == "class_definition":
         name_node = node.child_by_field_name("name")
@@ -199,11 +319,10 @@ def _walk_tree(
                 bases=bases,
             ))
 
-            # Recurse into class body with updated class stack
-            for child in node.children:
-                _walk_tree(child, result, source_bytes, rel_path,
-                           class_stack + [class_name], func_stack)
-        return  # already recursed
+            # The class body is walked with the class on the scope stack
+            inner = class_stack + [class_name]
+            return [(child, inner, func_stack) for child in node.children]
+        return []
 
     elif node.type == "function_definition":
         name_node = node.child_by_field_name("name")
@@ -278,11 +397,10 @@ def _walk_tree(
                 is_async=is_async,
             ))
 
-            # Recurse — push function onto func_stack (for <locals> nesting)
-            for child in node.children:
-                _walk_tree(child, result, source_bytes, rel_path,
-                           class_stack, func_stack + [func_name])
-        return  # already recursed
+            # The body is walked with the function on the scope stack (for <locals> nesting)
+            inner = func_stack + [func_name]
+            return [(child, class_stack, inner) for child in node.children]
+        return []
 
     elif node.type in ("import_statement", "import_from_statement"):
         for ref in _extract_import_refs(node, rel_path):
@@ -310,6 +428,7 @@ def _walk_tree(
                 file_path=rel_path,
                 line=node.start_point[0] + 1,
                 column=col,
+                flow=_flow_context(node, ancestors) if func_stack else FlowContext(),
             ))
 
     elif node.type == "attribute" and func_stack:
@@ -365,6 +484,8 @@ def _walk_tree(
                         target=f"{obj_text}.{attr.text.decode('utf-8')}",
                         file_path=rel_path,
                         line=node.start_point[0] + 1,
+                        column=node.start_point[1],
+                        flow=_flow_context(node, ancestors),
                     ))
 
     elif node.type == "assignment" and not func_stack and not class_stack:
@@ -426,9 +547,30 @@ def _walk_tree(
                 line=node.start_point[0] + 1,
             ))
 
+    elif node.type == "return_statement" and func_stack:
+        # Only a return that may not happen is a step worth recording; the
+        # final unconditional return is just where the function ends.
+        flow = _flow_context(node, ancestors)
+        if flow.conditional or flow.blocks:
+            value = next(iter(node.named_children), None)
+            result.exits.append(ExitSite(
+                owner_qualname=_owner(class_stack, func_stack), kind="RETURNS_EARLY",
+                target=clean(_text(value))[:60] if value is not None else "",
+                file_path=rel_path, line=node.start_point[0] + 1,
+                column=node.start_point[1], flow=flow,
+            ))
+
     elif node.type == "raise_statement" and func_stack and result.functions:
         # Extract exception type name from `raise ExcType(...)` or `raise ExcType`
         # for Tier 0 fingerprint raises field.
+        raised = next((c for c in node.named_children if c.type in ("call", "identifier", "attribute")), None)
+        raised_base = (raised.child_by_field_name("function") or raised) if raised is not None else None
+        result.exits.append(ExitSite(
+            owner_qualname=_owner(class_stack, func_stack), kind="RAISES",
+            target=_text(raised_base).split("(")[0] if raised_base is not None else "",
+            file_path=rel_path, line=node.start_point[0] + 1,
+            column=node.start_point[1], flow=_flow_context(node, ancestors),
+        ))
         for child in node.named_children:
             if child.type in ("call", "identifier", "attribute"):
                 # Get the base name: ExcType(...) → ExcType, mod.ExcType → ExcType
@@ -445,9 +587,7 @@ def _walk_tree(
                             break
                 break
 
-    # Recurse into children for all other node types
-    for child in node.children:
-        _walk_tree(child, result, source_bytes, rel_path, class_stack, func_stack)
+    return [(child, class_stack, func_stack) for child in node.children]
 
 
 # ---------------------------------------------------------------------------
@@ -458,5 +598,6 @@ def parse_python(source_bytes: bytes, rel_path: str, parser) -> ParsedFile:
     """Parse Python source into a ParsedFile. *parser* is a configured tree_sitter.Parser."""
     tree = parser.parse(source_bytes)
     result = ParsedFile(file_path=rel_path, language="python")
+    result.docstring = _leading_string(tree.root_node.children)
     _walk_tree(tree.root_node, result, source_bytes, rel_path, class_stack=[], func_stack=[])
     return result

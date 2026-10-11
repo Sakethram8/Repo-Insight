@@ -77,6 +77,7 @@ class Searcher:
         self.backend = backend
         self.ids: list[str] = []
         self.matrix: Optional[np.ndarray] = None
+        self._tests: Optional[np.ndarray] = None
         if load_vectors:
             self.ids, self.matrix = store.load_embedding_matrix()
 
@@ -94,7 +95,7 @@ class Searcher:
         existing = self.store.embedding_hashes()
         pending: list[tuple[str, str, str]] = []
         for node in self.store.iter_nodes():
-            if node.kind == "module":
+            if node.kind == "repo":
                 continue
             text = embedding_text(node)
             digest = text_hash(text)
@@ -119,19 +120,27 @@ class Searcher:
         self.store.set_meta("embed_model", self.backend.name)
         self.store.commit()
         self.ids, self.matrix = self.store.load_embedding_matrix()
+        self._tests = None
         return embedded
 
     # -- query side ---------------------------------------------------------
 
     def search(self, query: str, k: int = 10, kind: Optional[str] = None,
-               include_tests: bool = False, candidate_pool: int = 60) -> list[SearchHit]:
-        """Hybrid search. Returns at most *k* hits, best first."""
+               include_tests: bool = False, candidate_pool: int = 60,
+               scope: Optional[str] = None) -> list[SearchHit]:
+        """Hybrid search. Returns at most *k* hits, best first.
+
+        *scope* limits results to nodes contained, at any depth, by that node.
+        """
         if not query or not query.strip():
             return []
         started = time.perf_counter()
+        if scope:
+            candidate_pool = max(candidate_pool, 400)   # most candidates will be out of scope
 
-        vector_ranked = self._vector_search(query, candidate_pool)
-        lexical_ranked = [node_id for node_id, _ in self.store.search_lexical(query, candidate_pool)]
+        vector_ranked = self._vector_search(query, candidate_pool, include_tests)
+        lexical_ranked = [node_id for node_id, _ in
+                          self.store.search_lexical(query, candidate_pool, include_tests)]
 
         fused: dict[str, float] = {}
         vector_rank: dict[str, int] = {}
@@ -155,9 +164,11 @@ class Searcher:
             node = nodes.get(node_id)
             if node is None:
                 continue
-            if kind and node.kind != kind:
+            if node.kind == "repo" or (kind and node.kind != kind):
                 continue
             if not include_tests and node.is_test:
+                continue
+            if scope and not self._within(node, scope, nodes):
                 continue
             centrality = (node.fan_in / max_fan_in) if max_fan_in else 0.0
             hits.append(SearchHit(
@@ -171,7 +182,23 @@ class Searcher:
         logger.debug("search %r took %.1f ms", query, (time.perf_counter() - started) * 1000)
         return hits[:k]
 
-    def _vector_search(self, query: str, limit: int) -> list[str]:
+    def _within(self, node: Node, scope: str, known: dict[str, Node]) -> bool:
+        """Whether *scope* is *node* or one of its containers."""
+        seen = set()
+        current: Optional[Node] = node
+        while current is not None and current.id not in seen:
+            if current.id == scope:
+                return True
+            seen.add(current.id)
+            parent = current.parent
+            if not parent:
+                return False
+            if parent not in known:
+                known[parent] = self.store.get_node(parent)
+            current = known[parent]
+        return False
+
+    def _vector_search(self, query: str, limit: int, include_tests: bool = True) -> list[str]:
         if self.matrix is None or not self.ids:
             return []
         if self.backend is None:
@@ -191,10 +218,19 @@ class Searcher:
             return []
 
         scores = self.matrix @ query_vec
+        if not include_tests:
+            scores = np.where(self._test_mask(), -np.inf, scores)   # out before the cut, not after
         limit = min(limit, len(self.ids))
         top = np.argpartition(-scores, limit - 1)[:limit]
         top = top[np.argsort(-scores[top])]
-        return [self.ids[i] for i in top]
+        return [self.ids[i] for i in top if np.isfinite(scores[i])]
+
+    def _test_mask(self) -> np.ndarray:
+        """Which rows of the matrix are test code. Rebuilt when the vectors change."""
+        if self._tests is None or len(self._tests) != len(self.ids):
+            tests = self.store.test_node_ids()
+            self._tests = np.fromiter((node_id in tests for node_id in self.ids), dtype=bool, count=len(self.ids))
+        return self._tests
 
     def stats(self) -> dict:
         return {

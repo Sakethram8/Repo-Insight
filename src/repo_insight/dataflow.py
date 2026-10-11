@@ -100,6 +100,7 @@ def build_dataflow_edges(
     known_modules: set[str],
     reexport_map: dict[str, str],
     function_ids: dict[str, str],
+    mutations: Optional[list[tuple[str, str, str, AttrWrite]]] = None,
 ) -> list[Edge]:
     """Build data-flow edges for one parsed file.
 
@@ -110,13 +111,16 @@ def build_dataflow_edges(
         known_fqns:    every node id known so far (repo-wide)
         known_modules: module FQNs known so far
         function_ids:  {function qualname: node id} for this file
+        mutations:     if given, receives (src, module, value name, write) for
+                       every write that became a MUTATES edge, before merging —
+                       the per-site record logic flow needs
     """
     edges: list[Edge] = []
 
     edges.extend(_value_edges(pf.variable_refs, "READS", pf, table,
                               known_modules, known_fqns, function_ids))
     edges.extend(_value_edges(pf.attr_writes, "MUTATES", pf, table,
-                              known_modules, known_fqns, function_ids))
+                              known_modules, known_fqns, function_ids, mutations))
     edges.extend(_type_edges(pf, module_fqn, table, known_fqns, reexport_map, function_ids))
     return edges
 
@@ -129,6 +133,7 @@ def _value_edges(
     known_modules: set[str],
     known_fqns: set[str],
     function_ids: dict[str, str],
+    resolved_refs: Optional[list] = None,
 ) -> list[Edge]:
     """READS / MUTATES edges from raw name references.
 
@@ -164,6 +169,8 @@ def _value_edges(
 
         if target == table.module_fqn or not value_name:
             continue
+        if resolved_refs is not None:
+            resolved_refs.append((src_id, target, value_name, ref))
 
         key = (src_id, target, value_name)
         if key in seen:

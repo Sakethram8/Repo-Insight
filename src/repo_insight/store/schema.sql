@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS files (
 
 CREATE TABLE IF NOT EXISTS nodes (
     id                TEXT PRIMARY KEY,       -- canonical FQN
-    kind              TEXT NOT NULL,          -- module | class | function
+    kind              TEXT NOT NULL,          -- repo | directory | module | class | function
     name              TEXT NOT NULL,
     qualname          TEXT,
     module            TEXT,
@@ -53,8 +53,15 @@ CREATE TABLE IF NOT EXISTS nodes (
     summary_source    TEXT,                   -- llm | agent | docstring | heuristic
     summary_model     TEXT,
     summary_body_hash TEXT,
+    summary_stale     INTEGER DEFAULT 0,      -- kept, though some children changed since
+    summary_basis     TEXT,                   -- JSON {child id: summary hash} a roll-up was written from
+    flow_summary      TEXT,                   -- how the function proceeds, step by step
+    flow_source       TEXT,                   -- heuristic | llm | agent
+    flow_body_hash    TEXT,
     fan_in            INTEGER DEFAULT 0,
-    fan_out           INTEGER DEFAULT 0
+    fan_out           INTEGER DEFAULT 0,
+    depth             INTEGER DEFAULT 0,      -- hops below the repo node
+    child_count       INTEGER DEFAULT 0       -- CONTAINS children
 );
 
 CREATE INDEX IF NOT EXISTS idx_nodes_file   ON nodes(file_path);
@@ -75,6 +82,10 @@ CREATE TABLE IF NOT EXISTS edges (
     detail         TEXT,
     summary        TEXT,
     summary_source TEXT,
+    first_seq      INTEGER,                  -- earliest flow-site position in the caller
+    conditional    INTEGER DEFAULT 0,        -- every site guarded, looped, handled or deferred
+    in_loop        INTEGER DEFAULT 0,
+    in_handler     INTEGER DEFAULT 0,
     PRIMARY KEY (src, dst, kind)
 );
 
@@ -82,6 +93,40 @@ CREATE INDEX IF NOT EXISTS idx_edges_src  ON edges(src, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_dst  ON edges(dst, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
 CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file_path);
+
+-- Logic flow: every call, write, raise and conditional return inside a function,
+-- in source order, with the condition and blocks around it. Edges merge sites;
+-- this keeps each one. Rows are replaced whenever their file is reparsed.
+-- No primary key beyond the rowid and no file column: a wide text key doubled the
+-- table's size, and a file's rows are found through their function (src).
+CREATE TABLE IF NOT EXISTS flow_sites (
+    src        TEXT NOT NULL,       -- enclosing function
+    dst        TEXT NOT NULL,       -- callee / mutated module / exception / returned expression
+    kind       TEXT NOT NULL,       -- CALLS | MUTATES | RAISES | RETURNS_EARLY
+    line       INTEGER NOT NULL,
+    col        INTEGER DEFAULT 0,
+    seq        INTEGER NOT NULL,    -- source order among src's sites, from 0
+    guard      TEXT,
+    blocks     TEXT,                -- JSON list, outermost first
+    handler    TEXT,
+    is_await   INTEGER DEFAULT 0,
+    deferred   INTEGER DEFAULT 0,
+    resolved   INTEGER DEFAULT 1,
+    detail     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_sites_src  ON flow_sites(src, seq);
+CREATE INDEX IF NOT EXISTS idx_flow_sites_dst  ON flow_sites(dst, kind);
+
+-- Work handed to coding agents writing summaries (summarize/agent.py). A lease
+-- keeps two sessions from summarizing the same node, and records what the node
+-- looked like when it was handed out, so a summary of changed code is refused.
+CREATE TABLE IF NOT EXISTS summary_leases (
+    node_id    TEXT PRIMARY KEY,
+    lease      TEXT NOT NULL,
+    body_hash  TEXT,               -- the node's body hash, or a folder's children digest
+    expires_at REAL NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS embeddings (
     node_id   TEXT PRIMARY KEY,
@@ -91,12 +136,15 @@ CREATE TABLE IF NOT EXISTS embeddings (
 );
 
 -- Lexical half of hybrid retrieval. BM25 over names and prose; the vector half
--- lives in embeddings. Rows are maintained explicitly alongside nodes.
+-- lives in embeddings. Each row's rowid is its node's rowid: an FTS table cannot
+-- index node_id, so finding a row by it scans the whole table, and doing that
+-- once per node made indexing quadratic.
 CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
     node_id UNINDEXED,
     name,
     qualname,
     docstring,
     summary,
+    flow,
     tokenize = 'porter unicode61'
 );

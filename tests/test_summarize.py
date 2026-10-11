@@ -44,15 +44,59 @@ class TestDocstringTier:
     def test_rerunning_changes_nothing(self, indexed):
         assert apply_docstring_summaries(indexed) == 0
 
+    @pytest.mark.parametrize("docstring, expected", [
+        # Found on requests: every module docstring opens with an RST title and its underline.
+        ("requests.sessions\n~~~~~~~~~~~~~~~~~\n\nThis module provides a Session object. More.",
+         "This module provides a Session object"),
+        ("Title\n=====\n\nSubtitle\n--------\n\nThe first real sentence. Then more.", "The first real sentence"),
+        ("Just a title\n------------", "Just a title"),
+        ("Plain first line.\nSecond line.", "Plain first line"),
+    ])
+    def test_rst_titles_are_not_the_summary(self, docstring, expected):
+        from repo_insight.summarize import _first_sentence
+
+        assert _first_sentence(docstring) == expected
+
+
+class TestAnInterruptedRunKeepsWhatWasWritten:
+    """A local run takes up to an hour. Before this, nothing was committed until a
+    whole level finished, so Ctrl-C at minute 45 threw away every summary."""
+
+    def test_summaries_from_earlier_batches_survive_a_kill(self, indexed, sample_repo):
+        from repo_insight.store import GraphStore
+        from repo_insight.summarize import summarize_repository
+
+        class DiesOnTheSecondBatch(RecordingBackend):
+            def complete_json(self, system, user, schema, max_tokens=4000):
+                if self.batches:
+                    raise KeyboardInterrupt
+                return super().complete_json(system, user, schema, max_tokens)
+
+        backend = DiesOnTheSecondBatch()
+        with pytest.raises(KeyboardInterrupt):
+            summarize_repository(indexed, sample_repo, backend, batch_size=2, include_edges=False,
+                                 levels=("symbols",))
+        first = {item["id"] for item in backend.batches[0]}
+        with GraphStore.open_existing(sample_repo) as fresh:          # another connection
+            written = {row[0] for row in fresh.conn.execute(
+                "SELECT id FROM nodes WHERE summary_source LIKE 'llm%'")}
+        assert first <= written
+
 
 class TestLLMTier:
     def test_summarizes_only_what_lacks_a_summary(self, indexed, sample_repo):
         backend = RecordingBackend()
-        report = summarize_repository(indexed, sample_repo, backend, include_edges=False)
-        summarized = {item["id"] for batch in backend.batches for item in batch}
+        report = summarize_repository(indexed, sample_repo, backend, include_edges=False,
+                                      levels=("symbols",))
+        summarized = {item["id"] for batch in backend.batches for item in batch
+                      if "summary_note" not in item}
         assert "app.models.AdminUser.display" in summarized
         assert "app.db.query" not in summarized        # already has a docstring summary
         assert report.nodes_summarized == len(summarized)
+        flow_only = {item["id"] for batch in backend.batches for item in batch
+                     if "summary_note" in item}
+        assert flow_only == {"app.auth.login"}          # documented, but has a step outline
+        assert indexed.get_node("app.auth.login").summary_source == "docstring"
 
     def test_sends_a_skeleton_not_the_whole_file(self, indexed, sample_repo):
         backend = RecordingBackend()

@@ -11,6 +11,7 @@
     --calls: #4f46e5; --imports: #94a3b8; --contains: #cbd5e1; --reads: #0d9488;
     --mutates: #d97706; --returns: #7c3aed; --accepts: #2563eb; --raises: #dc2626;
     --inherits: #db2777; --module: #64748b; --class: #7c3aed; --function: #2563eb;
+    --depends: #0f766e; --directory: #64748b;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -19,6 +20,7 @@
       --calls: #818cf8; --imports: #475569; --contains: #334155; --reads: #2dd4bf;
       --mutates: #fbbf24; --returns: #a78bfa; --accepts: #60a5fa; --raises: #f87171;
       --inherits: #f472b6; --module: #94a3b8; --class: #a78bfa; --function: #60a5fa;
+      --depends: #5eead4; --directory: #94a3b8;
     }
   }
   * { box-sizing: border-box; }
@@ -58,6 +60,11 @@
     color: var(--muted); word-break: break-all; margin-top: 3px;
   }
   .summary { margin: 8px 0; font-size: 13px; }
+  .flow {
+    margin: -2px 0 8px; padding: 6px 8px; border-radius: 6px; background: var(--bg);
+    border: 1px solid var(--border); font-family: ui-monospace, Menlo, monospace;
+    font-size: 11px; color: var(--muted); word-break: break-word;
+  }
   .meta { color: var(--muted); font-size: 11.5px; }
   .tag {
     display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px;
@@ -101,7 +108,7 @@
 <div id="stage">
   <canvas id="cv"></canvas>
   <div id="tip"></div>
-  <div id="hint">drag to pan · scroll to zoom · click a node · / to search</div>
+  <div id="hint">drag to pan · scroll to zoom (out for folders) · click a node · / to search</div>
 </div>
 
 <aside id="side">
@@ -127,8 +134,14 @@ const EDGE_STYLE = {
   ACCEPTS:  {c: "--accepts",  label: "accepts"},
   RAISES:   {c: "--raises",   label: "raises"},
   INHERITS: {c: "--inherits", label: "inherits"},
+  DEPENDS_ON: {c: "--depends", label: "folder depends on"},
 };
 const KIND_COLOR = {module: "--module", class: "--class", function: "--function"};
+// Below this zoom the map shows folders and the dependencies between them;
+// above it, modules, classes and functions.
+const FOLDER_ZOOM = 0.32;
+const folderView = () => view.k < FOLDER_ZOOM;
+const folders = DATA.nodes.filter(n => n.k === "directory").sort((a, b) => b.r - a.r);
 
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const byId = new Map(DATA.nodes.map(n => [n.id, n]));
@@ -152,6 +165,7 @@ const tip = document.getElementById("tip");
 let view = {x: 0, y: 0, k: 1};
 
 function radius(node) {
+  if (node.k === "directory") return node.r;
   if (node.k === "module") return 7;
   return 2.6 + Math.min(Math.sqrt(node.in || 0) * 1.7, 9);
 }
@@ -193,25 +207,53 @@ function draw() {
   ctx.scale(view.k, view.k);
 
   const focus = selected ? neighborhood(selected) : null;
+  const zoomedOut = folderView();
+
+  // Folders: a faint disc around their contents, biggest first so nested ones sit on top.
+  for (const f of folders) {
+    if (!visible(f)) continue;
+    const dim = focus && !focus.has(f.id);
+    ctx.globalAlpha = dim ? 0.02 : (f.id === selected ? 0.16 : 0.05);
+    ctx.fillStyle = css("--directory");
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = dim ? 0.08 : (f.id === selected ? 0.9 : 0.28);
+    ctx.strokeStyle = css(f.id === selected ? "--text" : "--directory");
+    ctx.lineWidth = (f.id === selected ? 2 : 1) / view.k;
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
 
   for (const e of DATA.edges) {
     if (!enabled.has(e.k)) continue;
+    // Folder dependencies belong to the zoomed-out view; everything else to the zoomed-in one.
+    if ((e.k === "DEPENDS_ON") !== zoomedOut) continue;
     const a = byId.get(e.s), b = byId.get(e.t);
     if (!a || !b || !visible(a) || !visible(b)) continue;
     const inFocus = !focus || (focus.has(e.s) && focus.has(e.t));
     if (focus && !inFocus) continue;
     ctx.strokeStyle = css(EDGE_STYLE[e.k].c);
-    ctx.globalAlpha = focus ? 0.85 : (e.k === "CALLS" ? 0.3 : 0.18);
-    ctx.lineWidth = (focus ? 1.5 : 0.7) / view.k;
+    if (e.k === "DEPENDS_ON") {
+      ctx.globalAlpha = focus ? 0.9 : 0.5;
+      ctx.lineWidth = (1 + Math.log2(1 + (e.n || 1))) / view.k;
+    } else {
+      ctx.globalAlpha = focus ? 0.85 : (e.k === "CALLS" ? 0.3 : 0.18);
+      ctx.lineWidth = (focus ? 1.5 : 0.7) / view.k;
+    }
+    // Dashed: a call or write that only happens under some condition.
+    ctx.setLineDash(e.c ? [4 / view.k, 3 / view.k] : []);
     ctx.beginPath();
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
     ctx.stroke();
   }
+  ctx.setLineDash([]);
   ctx.globalAlpha = 1;
 
   for (const n of DATA.nodes) {
-    if (!visible(n)) continue;
+    if (!visible(n) || n.k === "directory") continue;
+    if (zoomedOut && n.k !== "module") continue;
     const dim = focus && !focus.has(n.id);
     ctx.globalAlpha = dim ? 0.12 : 1;
     ctx.fillStyle = css(KIND_COLOR[n.k] || "--function");
@@ -234,8 +276,22 @@ function draw() {
   const showLabels = view.k > 0.55;
   ctx.font = `${Math.min(12 / view.k, 13)}px ui-sans-serif, system-ui, sans-serif`;
   ctx.textAlign = "center";
+  // Folder labels: shown while the folder is large enough on screen to read as a region.
+  ctx.font = `600 ${13 / view.k}px ui-sans-serif, system-ui, sans-serif`;
+  for (const f of folders) {
+    if (!visible(f)) continue;
+    const onScreen = f.r * view.k;
+    if (onScreen < 34 || (!zoomedOut && onScreen > stage.clientWidth * 0.9)) continue;
+    const dim = focus && !focus.has(f.id);
+    ctx.globalAlpha = dim ? 0.2 : 0.9;
+    ctx.fillStyle = css("--muted");
+    ctx.fillText(f.n + "/", f.x, f.y - f.r - 5 / view.k);
+  }
+  ctx.font = `${Math.min(12 / view.k, 13)}px ui-sans-serif, system-ui, sans-serif`;
+
   for (const n of DATA.nodes) {
-    if (!visible(n)) continue;
+    if (!visible(n) || n.k === "directory") continue;
+    if (zoomedOut) continue;
     const isModule = n.k === "module";
     if (!isModule && (!showLabels || (n.in < 2 && n.id !== selected && n.id !== hovered))) continue;
     if (isModule && view.k < 0.25) continue;
@@ -249,15 +305,25 @@ function draw() {
 
 function nodeAt(px, py) {
   const x = (px - view.x) / view.k, y = (py - view.y) / view.k;
+  const zoomedOut = folderView();
   let best = null, bestDist = Infinity;
   for (const n of DATA.nodes) {
-    if (!visible(n)) continue;
+    if (!visible(n) || n.k === "directory") continue;
+    if (zoomedOut && n.k !== "module") continue;
     const dx = n.x - x, dy = n.y - y;
     const d = dx * dx + dy * dy;
     const hit = Math.pow(radius(n) + 5 / view.k, 2);
     if (d < hit && d < bestDist) { best = n; bestDist = d; }
   }
-  return best;
+  if (best) return best;
+  // No node under the pointer: the innermost folder disc that contains it.
+  let folder = null;
+  for (const f of folders) {
+    if (!visible(f)) continue;
+    const dx = f.x - x, dy = f.y - y;
+    if (dx * dx + dy * dy <= f.r * f.r && (!folder || f.r < folder.r)) folder = f;
+  }
+  return folder;
 }
 
 // -- interaction -------------------------------------------------------------
@@ -318,7 +384,9 @@ function select(id, recenter) {
   if (id && recenter) {
     const n = byId.get(id);
     if (n) {
-      view.k = Math.max(view.k, 1.6);
+      view.k = n.k === "directory"
+        ? Math.min(stage.clientWidth, stage.clientHeight) / (n.r * 2.4)
+        : Math.max(view.k, 1.6);
       view.x = stage.clientWidth / 2 - n.x * view.k;
       view.y = stage.clientHeight / 2 - n.y * view.k;
     }
@@ -332,7 +400,8 @@ function relRow(edge, dir) {
   const other = byId.get(otherId);
   const style = EDGE_STYLE[edge.k];
   const arrow = dir === "out" ? "→" : "←";
-  const detail = edge.d ? ` <span class="w">[${esc(edge.d)}]</span>` : "";
+  const detail = (edge.d ? ` <span class="w">[${esc(edge.d)}]</span>` : "")
+    + (edge.c ? ` <span class="w">(conditional)</span>` : "");
   const flows = edge.w ? `<div class="w">${esc(edge.w)}</div>` : "";
   return `<button class="rel" data-go="${esc(otherId)}">
     <span class="k" style="color:${css(style.c)}">${style.label} ${arrow}</span>
@@ -340,10 +409,39 @@ function relRow(edge, dir) {
     ${flows}</button>`;
 }
 
+function renderFolder(n) {
+  const kids = (outgoing.get(n.id) || []).filter(e => e.k === "CONTAINS")
+    .map(e => byId.get(e.t)).filter(Boolean)
+    .sort((a, b) => (a.k === b.k ? a.n.localeCompare(b.n) : a.k === "directory" ? -1 : 1));
+  const row = kid => `<div class="hit" data-go="${esc(kid.id)}">
+      <div class="n">${esc(kid.n)}${kid.k === "directory" ? "/" : ""}</div>
+      <div class="s">${esc(kid.s || "")}</div></div>`;
+  const deps = (outgoing.get(n.id) || []).filter(e => e.k === "DEPENDS_ON");
+  const users = (incoming.get(n.id) || []).filter(e => e.k === "DEPENDS_ON");
+  const weighted = (edges, dir) => edges.sort((a, b) => (b.n || 0) - (a.n || 0)).map(e => {
+    const other = byId.get(dir === "out" ? e.t : e.s);
+    return `<button class="rel" data-go="${esc(other ? other.id : "")}">
+      <span class="n">${esc(other ? other.n + "/" : "")}</span>
+      <span class="w">×${Number(e.n) || 1}</span></button>`;
+  });
+  bodyEl.innerHTML = `
+    <div class="section">
+      <div class="fqn">${esc(n.f)}/</div>
+      <div class="summary">${n.s ? esc(n.s) : '<span class="empty">no summary yet</span>'}</div>
+      <div class="meta"><span class="tag">folder</span>${Number(n.c) || 0} items</div>
+    </div>
+    ${section("contains", kids.map(row))}
+    ${section("depends on", weighted(deps, "out"))}
+    ${section("used by", weighted(users, "in"))}
+    <button class="rel" data-go="">← back to overview</button>`;
+  bindGo();
+}
+
 function renderPanel() {
   if (!selected) { renderOverview(); return; }
   const n = byId.get(selected);
   if (!n) { renderOverview(); return; }
+  if (n.k === "directory") { renderFolder(n); return; }
 
   const outs = (outgoing.get(n.id) || []).filter(e => enabled.has(e.k));
   const ins = (incoming.get(n.id) || []).filter(e => enabled.has(e.k));
@@ -356,12 +454,13 @@ function renderPanel() {
       <div class="fqn">${esc(n.id)}</div>
       <div class="sig">${esc(n.sig)}</div>
       <div class="summary">${n.s ? esc(n.s) : '<span class="empty">no summary yet — run repo-insight summarize</span>'}</div>
+      ${n.fl ? `<div class="flow">${esc(n.fl)}</div>` : ""}
       <div class="meta">
-        <span class="tag">${n.k}</span>${n.t ? '<span class="tag">test</span>' : ""}
+        <span class="tag">${esc(n.k)}</span>${n.t ? '<span class="tag">test</span>' : ""}
         ${n.ss ? `<span class="tag">${esc(n.ss)}</span>` : ""}
-        ${esc(n.f)}:${n.l}
+        ${esc(n.f)}:${Number(n.l) || 0}
       </div>
-      <div class="meta">${n.in} callers · ${n.out} callees</div>
+      <div class="meta">${Number(n.in) || 0} callers · ${Number(n.out) || 0} callees</div>
     </div>
     ${section("data flow", flow.map(e => relRow(e, "out")))}
     ${section("calls", calls.map(e => relRow(e, "out")))}
@@ -394,20 +493,20 @@ function renderOverview(query) {
     return;
   }
 
-  const top = DATA.nodes.filter(n => n.k !== "module" && visible(n))
+  const top = DATA.nodes.filter(n => n.k !== "module" && n.k !== "directory" && visible(n))
     .sort((a, b) => b.in - a.in).slice(0, 18);
   const s = DATA.stats;
   bodyEl.innerHTML = `
     <div class="section">
       <h2>overview</h2>
-      <div class="meta">${s.files} files · ${s.nodes_total} nodes · ${s.edges_total} edges</div>
+      <div class="meta">${s.files} files in ${s.directories} folders · ${s.nodes_total} nodes · ${s.edges_total} edges</div>
       <div class="meta">${s.summarized} node summaries · ${s.summarized_edges} edge summaries</div>
       ${s.nodes_shown < s.nodes_total
         ? `<div class="meta">showing the ${s.nodes_shown} most connected</div>` : ""}
     </div>
     <div class="section"><h2>most depended on</h2>
       ${top.map(n => `<div class="hit" data-go="${esc(n.id)}">
-        <div class="n">${esc(n.n)} <span class="s">· ${n.in} callers</span></div>
+        <div class="n">${esc(n.n)} <span class="s">· ${Number(n.in) || 0} callers</span></div>
         <div class="s">${esc(n.s || n.m)}</div></div>`).join("")}
     </div>`;
   bindGo();

@@ -1,36 +1,38 @@
 # summarize/llm.py
-"""LLM backends for writing node and edge summaries.
+"""LLM backends for writing node, edge and roll-up summaries.
 
-  anthropic  — the Anthropic SDK, structured JSON output, default claude-opus-5.
-  openai     — any OpenAI-compatible /v1/chat/completions endpoint, so a user
-               already running Ollama or LM Studio pays nothing and sends no
-               code off their machine.
-  none       — summaries come only from docstrings and from agents writing back.
+  anthropic          the Anthropic SDK with structured JSON output; default
+                     claude-opus-5 at low effort
+  openai             OpenAI's hosted API with JSON-schema structured output;
+                     the model must be named, there is no default
+  openai-compatible  any /v1/chat/completions endpoint: Ollama, LM Studio,
+                     llama.cpp, vLLM. Local models rarely honour a schema, so it
+                     is described in the prompt and the reply parsed defensively.
 
-Configuration is environment-driven:
-
-    REPO_INSIGHT_SUMMARY_BACKEND = anthropic | openai | none
-    REPO_INSIGHT_SUMMARY_MODEL   = model id for the chosen backend
-    REPO_INSIGHT_SUMMARY_URL     = base URL for the openai backend
-    REPO_INSIGHT_SUMMARY_KEY     = API key for the openai backend
+Which one runs, and whether any does, is decided in summarize/modes.py from the
+user's explicit choice. Nothing here starts spending because a key happens to be
+set in the environment.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import re
+import urllib.error
+import urllib.request
 from typing import Any, Optional, Protocol
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5"
-DEFAULT_OPENAI_MODEL = "qwen2.5-coder"
+OPENAI_URL = "https://api.openai.com/v1"
 
-# USD per million tokens (input, output). Used only for the pre-run estimate the
-# CLI prints; unknown models simply report no estimate.
+# USD per million tokens (input, output), for the estimate printed before a run
+# and the running tally checked against the cost cap. Unknown models report no
+# price. Thinking tokens are billed as output and are not in the estimate.
 PRICING: dict[str, tuple[float, float]] = {
+    "claude-fable-5-1": (10.0, 50.0),
     "claude-fable-5": (10.0, 50.0),
     "claude-opus-5": (5.0, 25.0),
     "claude-opus-4-8": (5.0, 25.0),
@@ -40,6 +42,23 @@ PRICING: dict[str, tuple[float, float]] = {
     "claude-sonnet-4-6": (3.0, 15.0),
     "claude-haiku-4-5": (1.0, 5.0),
 }
+
+# Models that reject the effort parameter (it errors on these rather than being ignored).
+_NO_EFFORT = ("claude-haiku-4-5", "claude-sonnet-4-5")
+# Models whose safety classifiers can decline a request; `fallbacks: "default"`
+# re-runs a declined batch on Anthropic's recommended fallback model server-side.
+_FALLBACK_MODELS = ("claude-opus-5", "claude-fable-5", "claude-fable-5-1")
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+
+class BackendError(RuntimeError):
+    """A request that failed. *fatal* means every later request would fail the
+    same way (bad credentials, unknown model, a rejected parameter), so the run
+    should stop instead of reporting the same error for every batch."""
+
+    def __init__(self, message: str, fatal: bool = False):
+        super().__init__(message)
+        self.fatal = fatal
 
 
 class SummaryBackend(Protocol):
@@ -82,17 +101,25 @@ class Usage:
 class AnthropicBackend:
     """Anthropic SDK with structured JSON output.
 
-    Effort is set to low: writing a one-line description of a code skeleton is a
-    simple, high-volume task, and low effort is the sanctioned way to spend less
-    per item without changing model.
+    Effort is low where the model accepts it: a one-line description of a code
+    skeleton is simple, high-volume work. Thinking stays at the model's default
+    (adaptive on Opus 5); max_tokens leaves room for it, since thinking counts
+    against the cap and a cut-off response is unparseable JSON.
     """
 
     def __init__(self, model: str = DEFAULT_ANTHROPIC_MODEL, effort: str = "low"):
         import anthropic
 
-        self.client = anthropic.Anthropic()
+        # Bulk runs meet rate limits; let the SDK back off longer than its default.
+        self.client = anthropic.Anthropic(max_retries=5)
+        # The SDK only notices missing credentials when a request is built, and
+        # then as a bare TypeError; check up front so a run fails once, clearly.
+        if not (self.client.api_key or self.client.auth_token or self.client.credentials):
+            raise BackendError("no Anthropic credentials: set ANTHROPIC_API_KEY or run "
+                               "`ant auth login`", fatal=True)
         self.model = model
-        self.effort = effort
+        self.effort = effort if not model.startswith(_NO_EFFORT) else None
+        self.fallbacks = model in _FALLBACK_MODELS
         self.name = f"anthropic:{model}"
         self.usage = Usage(model)
 
@@ -100,109 +127,118 @@ class AnthropicBackend:
                       max_tokens: int = 4000) -> dict[str, Any]:
         import anthropic
 
+        output_config: dict[str, Any] = {"format": {"type": "json_schema", "schema": schema}}
+        if self.effort:
+            output_config["effort"] = self.effort
+        request = dict(model=self.model, max_tokens=max(max_tokens, 16000), system=system,
+                       messages=[{"role": "user", "content": user}], output_config=output_config)
         try:
-            response = self.client.messages.create(
-                model=self.model,
-                max_tokens=max_tokens,
-                system=system,
-                messages=[{"role": "user", "content": user}],
-                output_config={
-                    "effort": self.effort,
-                    "format": {"type": "json_schema", "schema": schema},
-                },
-            )
+            if self.fallbacks:
+                response = self.client.beta.messages.create(
+                    **request, betas=[_FALLBACK_BETA], fallbacks="default")
+            else:
+                response = self.client.messages.create(**request)
+        except anthropic.AuthenticationError as exc:
+            raise BackendError("Anthropic rejected the credentials: set ANTHROPIC_API_KEY "
+                               "or run `ant auth login`", fatal=True) from exc
+        except anthropic.PermissionDeniedError as exc:
+            raise BackendError(f"the API key cannot use {self.model}: {exc.message}",
+                               fatal=True) from exc
+        except anthropic.NotFoundError as exc:
+            raise BackendError(f"unknown model {self.model!r}: {exc.message}", fatal=True) from exc
+        except anthropic.BadRequestError as exc:
+            raise BackendError(f"request rejected: {exc.message}", fatal=True) from exc
         except anthropic.RateLimitError as exc:
-            logger.warning("rate limited: %s", exc)
-            raise
+            raise BackendError(f"rate limited after retries: {exc.message}") from exc
         except anthropic.APIStatusError as exc:
-            logger.warning("API error %s: %s", exc.status_code, exc.message)
-            raise
+            raise BackendError(f"API error {exc.status_code}: {exc.message}") from exc
         except anthropic.APIConnectionError as exc:
-            logger.warning("connection error: %s", exc)
-            raise
+            raise BackendError(f"could not reach the API: {exc}") from exc
 
         self.usage.add(response.usage.input_tokens, response.usage.output_tokens)
         if response.stop_reason == "refusal":
-            logger.warning("request refused: %s", getattr(response.stop_details, "explanation", ""))
-            return {}
+            raise BackendError("the model declined this batch")
+        if response.stop_reason == "max_tokens":
+            raise BackendError("the response was cut off at max_tokens")
         text = next((b.text for b in response.content if b.type == "text"), "")
         return _loads(text)
 
 
 class OpenAICompatibleBackend:
-    """Any OpenAI-compatible chat endpoint — Ollama, LM Studio, llama.cpp, vLLM.
+    """A /v1/chat/completions endpoint.
 
-    Local models rarely honour a JSON schema, so the schema is described in the
-    prompt and the response is parsed defensively.
+    *structured* sends the schema as `response_format: json_schema` (OpenAI's
+    hosted API honours it strictly). Otherwise the schema is described in the
+    prompt and the reply parsed defensively, which is what local servers need.
     """
 
-    def __init__(self, base_url: str, model: str = DEFAULT_OPENAI_MODEL,
-                 api_key: Optional[str] = None):
+    def __init__(self, base_url: str, model: str, api_key: Optional[str] = None,
+                 structured: bool = False, name: str = "openai-compatible"):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
-        self.name = f"openai:{model}"
+        self.structured = structured
+        self.name = f"{name}:{model}"
         self.usage = Usage(model)
 
     def complete_json(self, system: str, user: str, schema: dict,
                       max_tokens: int = 4000) -> dict[str, Any]:
-        import urllib.request
-
-        payload = json.dumps({
-            "model": self.model,
-            "max_tokens": max_tokens,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system + "\n\nRespond with JSON only."},
+        body: dict[str, Any] = {"model": self.model}
+        if self.structured:
+            body["max_completion_tokens"] = max(max_tokens, 16000)
+            body["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "summaries", "schema": schema, "strict": True}}
+            body["messages"] = [{"role": "system", "content": system},
+                                {"role": "user", "content": user}]
+        else:
+            body["max_tokens"] = max_tokens
+            body["temperature"] = 0
+            body["response_format"] = {"type": "json_object"}
+            body["messages"] = [
+                {"role": "system", "content": system + "\n\nRespond with JSON only, shaped like: "
+                 + json.dumps(_example(schema))},
                 {"role": "user", "content": user},
-            ],
-        }).encode()
+            ]
 
         request = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}),
-            },
+            f"{self.base_url}/chat/completions", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})},
         )
-        with urllib.request.urlopen(request, timeout=300) as response:
-            data = json.loads(response.read())
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                data = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            fatal = exc.code in (400, 401, 403, 404)
+            raise BackendError(f"{self.base_url} returned {exc.code}: {detail}", fatal=fatal) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise BackendError(f"could not reach {self.base_url}: {exc}",
+                               fatal=isinstance(exc, urllib.error.URLError)) from exc
 
         usage = data.get("usage") or {}
         self.usage.add(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
-        return _loads(data["choices"][0]["message"]["content"])
+        choice = (data.get("choices") or [{}])[0]
+        if choice.get("finish_reason") == "length":
+            raise BackendError("the response was cut off at the token limit")
+        message = choice.get("message") or {}
+        if message.get("refusal"):
+            raise BackendError("the model declined this batch")
+        return _loads(message.get("content") or "")
 
 
-def get_summary_backend(prefer: Optional[str] = None,
-                        model: Optional[str] = None) -> Optional[SummaryBackend]:
-    """Return the configured summary backend, or None when summaries are off."""
-    choice = (prefer or os.getenv("REPO_INSIGHT_SUMMARY_BACKEND", "auto")).lower()
-    model = model or os.getenv("REPO_INSIGHT_SUMMARY_MODEL")
-    url = os.getenv("REPO_INSIGHT_SUMMARY_URL")
-    key = os.getenv("REPO_INSIGHT_SUMMARY_KEY")
+def openai_backend(model: str, api_key: str) -> OpenAICompatibleBackend:
+    return OpenAICompatibleBackend(OPENAI_URL, model, api_key, structured=True, name="openai")
 
-    if choice == "none":
-        return None
 
-    if choice in ("openai", "auto") and url:
-        return OpenAICompatibleBackend(url, model or DEFAULT_OPENAI_MODEL, key)
-
-    if choice in ("anthropic", "auto"):
-        if choice == "auto" and not (os.getenv("ANTHROPIC_API_KEY")
-                                     or os.getenv("ANTHROPIC_AUTH_TOKEN")):
-            # An `ant auth login` profile also works, but auto-mode should not
-            # start spending money without an explicit signal.
-            return None
-        try:
-            return AnthropicBackend(model or DEFAULT_ANTHROPIC_MODEL)
-        except ImportError:
-            logger.info("anthropic SDK not installed — pip install 'repo-insight[llm]'")
-        except Exception as exc:
-            logger.warning("Anthropic backend unavailable: %s", exc)
-
-    return None
+def _example(schema: dict) -> Any:
+    """A minimal instance of *schema*, to show a local model the expected shape."""
+    kind = schema.get("type")
+    if kind == "object":
+        return {key: _example(value) for key, value in schema.get("properties", {}).items()}
+    if kind == "array":
+        return [_example(schema.get("items", {}))]
+    return "..." if kind == "string" else None
 
 
 _JSON_BLOCK = re.compile(r"\{.*\}", re.S)
@@ -228,7 +264,6 @@ def _loads(text: str) -> dict[str, Any]:
 
 
 __all__ = [
-    "SummaryBackend", "AnthropicBackend", "OpenAICompatibleBackend",
-    "get_summary_backend", "Usage", "PRICING",
-    "DEFAULT_ANTHROPIC_MODEL", "DEFAULT_OPENAI_MODEL",
+    "SummaryBackend", "AnthropicBackend", "OpenAICompatibleBackend", "openai_backend",
+    "BackendError", "Usage", "PRICING", "DEFAULT_ANTHROPIC_MODEL", "OPENAI_URL",
 ]

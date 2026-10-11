@@ -104,3 +104,47 @@ class TestSearchAndVectors:
 
 def test_store_path_is_inside_the_repo(tmp_path):
     assert store_path(tmp_path) == tmp_path.resolve() / ".repo-insight" / "graph.db"
+
+
+class TestMeta:
+    def test_a_moved_checkout_reports_where_it_is_now(self, tmp_path):
+        import shutil
+
+        old = tmp_path / "old"
+        with GraphStore.open(old) as store:
+            assert store.stats()["repo_root"] == str(old.resolve())
+        new = tmp_path / "new"
+        shutil.move(old, new)
+        with GraphStore.open_existing(new) as store:
+            assert store.stats()["repo_root"] == str(new.resolve())
+
+    def test_a_rebuild_forgets_which_model_wrote_the_summaries(self, tmp_path):
+        with GraphStore.open(tmp_path) as store:
+            store.set_meta("summary_model", "some-model")
+            store.wipe()
+            assert store.get_meta("summary_model") is None
+            assert store.get_meta("schema_version") is not None
+
+
+def test_the_index_folder_ignores_itself_but_not_the_project_config(tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which("git"):
+        pytest.skip("git not available")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    GraphStore.open(tmp_path).close()
+    (tmp_path / ".repo-insight" / "config.toml").write_text("[summaries]\nmode = 'off'\n")
+
+    status = subprocess.run(["git", "-C", str(tmp_path), "status", "--porcelain", "-uall"],
+                            capture_output=True, text=True, check=True).stdout
+    assert "graph.db" not in status
+    assert ".repo-insight/config.toml" in status
+
+
+def test_an_existing_ignore_file_in_the_index_folder_is_left_alone(tmp_path):
+    folder = tmp_path / ".repo-insight"
+    folder.mkdir()
+    (folder / ".gitignore").write_text("graph.db\n")
+    GraphStore.open(tmp_path).close()
+    assert (folder / ".gitignore").read_text() == "graph.db\n"

@@ -20,18 +20,23 @@ from typing import Any, Iterable, Iterator, Optional
 
 import numpy as np
 
-from ..model import Edge, Node
+from ..model import Edge, FlowSite, Node
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "8"
 STORE_DIRNAME = ".repo-insight"
 DB_FILENAME = "graph.db"
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 _NODE_JSON_FIELDS = ("params", "decorators", "raises", "bases")
-_NODE_BOOL_FIELDS = ("is_method", "is_async", "is_exported", "is_test")
+
+_FILL_SEARCH_ROWS = (
+    "INSERT INTO nodes_fts(rowid, node_id, name, qualname, docstring, summary, flow) "
+    "SELECT rowid, id, name, COALESCE(qualname, ''), COALESCE(docstring, ''), "
+    "COALESCE(summary, ''), COALESCE(flow_summary, '') FROM nodes")
+_NODE_BOOL_FIELDS = ("is_method", "is_async", "is_exported", "is_test", "summary_stale")
 
 
 class StoreError(RuntimeError):
@@ -43,6 +48,23 @@ def store_path(repo_root: str | Path) -> Path:
     return Path(repo_root).resolve() / STORE_DIRNAME / DB_FILENAME
 
 
+def _keep_out_of_git(directory: Path) -> None:
+    """Make the index ignore itself, the way .pytest_cache does.
+
+    The map is large, machine-specific and rebuilt on demand, and an index that
+    arrives with a clone is input nobody vetted. The project's config.toml stays
+    visible to git, so a team can share its settings if it wants to.
+    """
+    marker = directory / ".gitignore"
+    if directory.name != STORE_DIRNAME or marker.exists():
+        return
+    try:
+        marker.write_text("# Written by Repo-Insight: the index is rebuilt on demand.\n"
+                          "*\n!.gitignore\n!config.toml\n")
+    except OSError:
+        pass
+
+
 class GraphStore:
     """Read/write access to one repository's code graph."""
 
@@ -50,10 +72,12 @@ class GraphStore:
         self.db_path = Path(db_path)
         self.repo_root = Path(repo_root).resolve() if repo_root else self.db_path.parent.parent
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        _keep_out_of_git(self.db_path.parent)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA_PATH.read_text())
         self._check_version()
+        self._note_location()
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -77,11 +101,27 @@ class GraphStore:
         if current is None:
             self.set_meta("schema_version", SCHEMA_VERSION)
             self.set_meta("repo_root", str(self.repo_root))
+        elif current in _MIGRATIONS:
+            # Columns first, all at once: a later version's code runs inside an
+            # earlier migration step (v4's hierarchy build writes v5 edge rows).
+            _add_missing_columns(self)
+            start = current
+            while current in _MIGRATIONS:
+                current = _MIGRATIONS[current](self)
+            self.set_meta("schema_version", SCHEMA_VERSION)
+            self.conn.commit()
+            logger.info("migrated %s from schema v%s to v%s", self.db_path, start, SCHEMA_VERSION)
         elif current != SCHEMA_VERSION:
             raise StoreError(
                 f"index at {self.db_path} uses schema v{current}, this build expects "
                 f"v{SCHEMA_VERSION}.\nRun: repo-insight index {self.repo_root} --rebuild"
             )
+
+    def _note_location(self) -> None:
+        """Keep the recorded repository path true when a checkout is moved or copied."""
+        if self.get_meta("repo_root") != str(self.repo_root):
+            self.set_meta("repo_root", str(self.repo_root))
+            self.conn.commit()
 
     def close(self) -> None:
         self.conn.commit()
@@ -113,6 +153,11 @@ class GraphStore:
         return {r["path"]: r["content_hash"]
                 for r in self.conn.execute("SELECT path, content_hash FROM files")}
 
+    def file_index_times(self) -> dict[str, float]:
+        """{file_path: when it was last indexed}, as a Unix timestamp."""
+        return {r["path"]: float(r["indexed_at"] or 0)
+                for r in self.conn.execute("SELECT path, indexed_at FROM files")}
+
     def record_file(self, path: str, language: str, module_fqn: str, content_hash: str,
                     loc: int = 0, parse_error: Optional[str] = None) -> None:
         self.conn.execute(
@@ -141,10 +186,12 @@ class GraphStore:
     def _delete_nodes(self, node_ids: list[str]) -> None:
         for chunk in _chunks(node_ids, 400):
             marks = ",".join("?" * len(chunk))
+            self.conn.execute(f"DELETE FROM nodes_fts WHERE rowid IN "
+                              f"(SELECT rowid FROM nodes WHERE id IN ({marks}))", chunk)
             self.conn.execute(f"DELETE FROM nodes WHERE id IN ({marks})", chunk)
-            self.conn.execute(f"DELETE FROM nodes_fts WHERE node_id IN ({marks})", chunk)
             self.conn.execute(f"DELETE FROM embeddings WHERE node_id IN ({marks})", chunk)
             self.conn.execute(f"DELETE FROM edges WHERE src IN ({marks})", chunk)
+            self.conn.execute(f"DELETE FROM flow_sites WHERE src IN ({marks})", chunk)
 
     # -- nodes --------------------------------------------------------------
 
@@ -154,7 +201,7 @@ class GraphStore:
         A summary survives re-indexing unless the body hash moved, which is what
         makes an LLM pass a one-time cost per function version.
         """
-        rows, fts_rows, count = [], [], 0
+        rows, count = [], 0
         for node in nodes:
             count += 1
             rows.append((
@@ -167,8 +214,6 @@ class GraphStore:
                 node.summary, node.summary_source, node.summary_model, node.summary_body_hash,
                 node.fan_in, node.fan_out,
             ))
-            fts_rows.append((node.id, node.name, node.qualname or "",
-                             node.docstring or "", node.summary or ""))
 
         self.conn.executemany(
             """INSERT INTO nodes(
@@ -205,15 +250,19 @@ class GraphStore:
                    fan_in=excluded.fan_in, fan_out=excluded.fan_out""",
             rows,
         )
-        ids = [r[0] for r in rows]
-        for chunk in _chunks(ids, 400):
-            marks = ",".join("?" * len(chunk))
-            self.conn.execute(f"DELETE FROM nodes_fts WHERE node_id IN ({marks})", chunk)
-        self.conn.executemany(
-            "INSERT INTO nodes_fts(node_id, name, qualname, docstring, summary) VALUES(?,?,?,?,?)",
-            fts_rows,
-        )
+        self._sync_search_rows([r[0] for r in rows])
         return count
+
+    def _sync_search_rows(self, node_ids: list[str]) -> None:
+        """Rewrite the search rows for *node_ids* from what the nodes table now holds.
+
+        From the table, not from the objects just written: the upsert keeps a
+        summary the caller's object doesn't carry, and the search text must match."""
+        for chunk in _chunks(node_ids, 400):
+            marks = ",".join("?" * len(chunk))
+            self.conn.execute(f"DELETE FROM nodes_fts WHERE rowid IN "
+                              f"(SELECT rowid FROM nodes WHERE id IN ({marks}))", chunk)
+            self.conn.execute(_FILL_SEARCH_ROWS + f" WHERE id IN ({marks})", chunk)
 
     def get_node(self, node_id: str) -> Optional[Node]:
         row = self.conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
@@ -243,6 +292,25 @@ class GraphStore:
         for row in self.conn.execute(sql + " ORDER BY id", params):
             yield _row_to_node(row)
 
+    def light_nodes(self, kinds: Iterable[str]) -> list[Node]:
+        """Every node of *kinds* with its scalar fields only.
+
+        Whole-repository passes (the hierarchy, the module graph) need names,
+        places and counts, not parameter lists; skipping the JSON columns makes
+        loading a large repository several times faster."""
+        kinds = list(kinds)
+        marks = ",".join("?" * len(kinds))
+        return [Node(id=r["id"], kind=r["kind"], name=r["name"], file_path=r["file_path"] or "",
+                     language=r["language"] or "", qualname=r["qualname"] or "",
+                     module=r["module"] or "", parent=r["parent"], start_line=r["start_line"] or 0,
+                     is_test=bool(r["is_test"]), body_hash=r["body_hash"] or "",
+                     fan_in=r["fan_in"] or 0, summary=r["summary"],
+                     summary_source=r["summary_source"])
+                for r in self.conn.execute(
+                    "SELECT id, kind, name, file_path, language, qualname, module, parent, "
+                    "start_line, is_test, body_hash, fan_in, summary, summary_source "
+                    f"FROM nodes WHERE kind IN ({marks}) ORDER BY id", kinds)]
+
     def find_nodes_by_name(self, name: str, limit: int = 20) -> list[Node]:
         """Resolve a bare name or partial FQN to candidate nodes."""
         rows = self.conn.execute(
@@ -254,21 +322,30 @@ class GraphStore:
         return [_row_to_node(r) for r in rows]
 
     def set_summary(self, node_id: str, summary: str, source: str,
-                    model: Optional[str] = None, body_hash: Optional[str] = None) -> None:
+                    model: Optional[str] = None, body_hash: Optional[str] = None,
+                    basis: Optional[dict[str, str]] = None) -> None:
+        """Store a summary, clearing any stale mark. *basis* records, for a roll-up,
+        the child summaries it was written from."""
         if body_hash is None:
             row = self.conn.execute("SELECT body_hash FROM nodes WHERE id = ?",
                                     (node_id,)).fetchone()
             body_hash = row["body_hash"] if row else None
         self.conn.execute(
             "UPDATE nodes SET summary = ?, summary_source = ?, summary_model = ?, "
-            "summary_body_hash = ? WHERE id = ?",
-            (summary, source, model, body_hash, node_id),
+            "summary_body_hash = ?, summary_stale = 0, summary_basis = ? WHERE id = ?",
+            (summary, source, model, body_hash,
+             json.dumps(basis, sort_keys=True) if basis else None, node_id),
         )
-        self.conn.execute("UPDATE nodes_fts SET summary = ? WHERE node_id = ?", (summary, node_id))
+        self.conn.execute("UPDATE nodes_fts SET summary = ? WHERE rowid = "
+                          "(SELECT rowid FROM nodes WHERE id = ?)", (summary, node_id))
+
+    def mark_summary_stale(self, node_id: str, stale: bool = True) -> None:
+        self.conn.execute("UPDATE nodes SET summary_stale = ? WHERE id = ?", (int(stale), node_id))
 
     def nodes_needing_summary(self, kinds: tuple[str, ...] = ("function", "class"),
                               limit: Optional[int] = None,
-                              include_documented: bool = False) -> list[Node]:
+                              include_documented: bool = False,
+                              include_lowconf: bool = False) -> list[Node]:
         """Nodes whose summary is missing or stale relative to their body hash.
 
         With *include_documented*, nodes whose only summary came from a docstring
@@ -279,6 +356,8 @@ class GraphStore:
                  "OR summary_body_hash <> body_hash")
         if include_documented:
             stale += " OR summary_source = 'docstring'"
+        if include_lowconf:
+            stale += " OR summary_source = 'llm-lowconf'"
         sql = (f"SELECT * FROM nodes WHERE kind IN ({marks}) AND ({stale}) "
                "ORDER BY fan_in DESC, id")
         params: list[Any] = list(kinds)
@@ -295,15 +374,19 @@ class GraphStore:
             count += 1
             rows.append((edge.src, edge.dst, edge.kind, edge.file_path, edge.line,
                          edge.count, int(edge.resolved), int(edge.external), edge.detail,
-                         edge.summary, edge.summary_source))
+                         edge.summary, edge.summary_source, edge.first_seq,
+                         int(edge.conditional), int(edge.in_loop), int(edge.in_handler)))
         self.conn.executemany(
             """INSERT INTO edges(src, dst, kind, file_path, line, count, resolved,
-                                 external, detail, summary, summary_source)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                                 external, detail, summary, summary_source,
+                                 first_seq, conditional, in_loop, in_handler)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(src, dst, kind) DO UPDATE SET
                    file_path=excluded.file_path, line=excluded.line,
                    count=excluded.count, resolved=excluded.resolved,
                    external=excluded.external, detail=excluded.detail,
+                   first_seq=excluded.first_seq, conditional=excluded.conditional,
+                   in_loop=excluded.in_loop, in_handler=excluded.in_handler,
                    summary=COALESCE(edges.summary, excluded.summary),
                    summary_source=COALESCE(edges.summary_source, excluded.summary_source)""",
             rows,
@@ -359,9 +442,13 @@ class GraphStore:
 
     def wipe(self) -> None:
         """Drop all indexed content, keeping the file and its schema."""
-        for table in ("edges", "nodes", "nodes_fts", "embeddings", "files"):
+        for table in ("edges", "nodes", "nodes_fts", "embeddings", "files", "flow_sites",
+                      "summary_leases"):
             self.conn.execute(f"DELETE FROM {table}")
+        # What wrote the summaries and vectors that were just deleted no longer applies.
+        self.conn.execute("DELETE FROM meta WHERE key IN ('summary_model', 'embed_model')")
         self.conn.commit()
+        self.conn.execute("VACUUM")               # deleting rows alone never shrinks the file
 
     def snapshot_summaries(self, paths: Iterable[str]) -> dict[str, tuple]:
         """Capture summaries for the nodes of *paths* before they are reparsed.
@@ -382,6 +469,24 @@ class GraphStore:
             ):
                 snapshot[row["id"]] = (row["summary"], row["summary_source"],
                                        row["summary_model"], row["summary_body_hash"])
+        return snapshot
+
+    def snapshot_flow_summaries(self, paths: Iterable[str]) -> dict[str, tuple[str, str, str]]:
+        """Step lists written by an LLM or agent for the nodes of *paths*.
+
+        Heuristic outlines are rebuilt on every parse, so only the written ones
+        need carrying across the delete-and-reinsert.
+        """
+        snapshot: dict[str, tuple[str, str, str]] = {}
+        for chunk in _chunks(list(paths), 400):
+            marks = ",".join("?" * len(chunk))
+            for row in self.conn.execute(
+                "SELECT id, flow_summary, flow_source, flow_body_hash FROM nodes "
+                f"WHERE file_path IN ({marks}) AND flow_summary IS NOT NULL "
+                "AND flow_source <> 'heuristic'", chunk
+            ):
+                snapshot[row["id"]] = (row["flow_summary"], row["flow_source"],
+                                       row["flow_body_hash"])
         return snapshot
 
     def restore_summaries(self, snapshot: dict[str, tuple]) -> int:
@@ -423,6 +528,65 @@ class GraphStore:
             restored += cursor.rowcount
         return restored
 
+    # -- logic flow ---------------------------------------------------------
+
+    def put_flow_sites(self, sites: Iterable[FlowSite]) -> int:
+        # A function's rows were deleted with it (see _delete_nodes), so plain inserts.
+        rows = [(s.src, s.dst, s.kind, s.line, s.column, s.seq, s.guard,
+                 json.dumps(s.blocks) if s.blocks else None, s.handler, int(s.is_await),
+                 int(s.deferred), int(s.resolved), s.detail) for s in sites]
+        self.conn.executemany(
+            "INSERT INTO flow_sites(src, dst, kind, line, col, seq, guard, "
+            "blocks, handler, is_await, deferred, resolved, detail) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        return len(rows)
+
+    def flow_sites(self, src: Optional[str] = None, dst: Optional[str] = None,
+                   kinds: Optional[Iterable[str]] = None) -> list[FlowSite]:
+        """Sites in source order, filtered by the function they are in and/or their target."""
+        clauses, params = [], []
+        if src is not None:
+            clauses.append("src = ?")
+            params.append(src)
+        if dst is not None:
+            clauses.append("dst = ?")
+            params.append(dst)
+        if kinds:
+            kinds = list(kinds)
+            clauses.append(f"kind IN ({','.join('?' * len(kinds))})")
+            params.extend(kinds)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return [_row_to_site(row) for row in self.conn.execute(
+            f"SELECT * FROM flow_sites{where} ORDER BY src, seq", params)]
+
+    def set_flow_summary(self, node_id: str, text: Optional[str], source: str,
+                         body_hash: Optional[str]) -> None:
+        self.conn.execute(
+            "UPDATE nodes SET flow_summary = ?, flow_source = ?, flow_body_hash = ? WHERE id = ?",
+            (text, source if text else None, body_hash if text else None, node_id))
+        self.conn.execute("UPDATE nodes_fts SET flow = ? WHERE rowid = "
+                          "(SELECT rowid FROM nodes WHERE id = ?)", (text or "", node_id))
+
+    # -- agent work leases ---------------------------------------------------
+
+    def leased_nodes(self, now: float) -> set[str]:
+        """Nodes currently handed out to some session."""
+        return {row["node_id"] for row in self.conn.execute(
+            "SELECT node_id FROM summary_leases WHERE expires_at > ?", (now,))}
+
+    def take_lease(self, node_id: str, lease: str, body_hash: Optional[str],
+                   expires_at: float) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO summary_leases(node_id, lease, body_hash, expires_at) "
+            "VALUES(?,?,?,?)", (node_id, lease, body_hash, expires_at))
+
+    def get_lease(self, node_id: str) -> Optional[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM summary_leases WHERE node_id = ?",
+                                 (node_id,)).fetchone()
+
+    def release_lease(self, node_id: str) -> None:
+        self.conn.execute("DELETE FROM summary_leases WHERE node_id = ?", (node_id,))
+
     # -- embeddings ---------------------------------------------------------
 
     def put_embeddings(self, items: Iterable[tuple[str, np.ndarray, str]]) -> int:
@@ -461,15 +625,27 @@ class GraphStore:
 
     # -- lexical search -----------------------------------------------------
 
-    def search_lexical(self, query: str, limit: int = 30) -> list[tuple[str, float]]:
-        """BM25 search over names, docstrings and summaries. Returns (id, score)."""
+    def search_lexical(self, query: str, limit: int = 30,
+                       include_tests: bool = True) -> list[tuple[str, float]]:
+        """BM25 search over names, docstrings and summaries. Returns (id, score).
+
+        Tests are left out here, before the cut, when they are not wanted: where
+        tests outnumber source (Django), they otherwise take nearly every place
+        in the top *limit* and the caller is left with a handful of results.
+        """
         match = _fts_query(query)
         if not match:
             return []
+        # A join, one rowid lookup per match. As `rowid IN (SELECT …)` SQLite listed
+        # every node first: 1.7 s a query on Django, against 10 ms this way.
+        source, only = ("", "") if include_tests else (
+            "JOIN nodes ON nodes.rowid = nodes_fts.rowid ", "AND nodes.is_test = 0 ")
         try:
             rows = self.conn.execute(
-                "SELECT node_id, bm25(nodes_fts, 8.0, 4.0, 1.0, 2.0) AS score "
-                "FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY score LIMIT ?",
+                # Weights are per column in table order, and the unindexed node_id
+                # counts: leaving it out shifted every weight one column along.
+                "SELECT node_id, bm25(nodes_fts, 0.0, 8.0, 4.0, 1.0, 2.0, 1.5) AS score "
+                f"FROM nodes_fts {source}WHERE nodes_fts MATCH ? {only}ORDER BY score LIMIT ?",
                 (match, limit),
             ).fetchall()
         except sqlite3.OperationalError as exc:
@@ -477,6 +653,9 @@ class GraphStore:
             return []
         # bm25() returns negative numbers, better matches more negative.
         return [(r["node_id"], -float(r["score"])) for r in rows]
+
+    def test_node_ids(self) -> set[str]:
+        return {row[0] for row in self.conn.execute("SELECT id FROM nodes WHERE is_test = 1")}
 
     # -- reporting ----------------------------------------------------------
 
@@ -519,6 +698,72 @@ class GraphStore:
 _NODE_FIELDS = {f.name for f in dataclass_fields(Node)}
 
 
+_ADDED_COLUMNS = {
+    "nodes": [("depth", "INTEGER DEFAULT 0"), ("child_count", "INTEGER DEFAULT 0"),      # v4
+              ("flow_summary", "TEXT"), ("flow_source", "TEXT"), ("flow_body_hash", "TEXT"),  # v5
+              ("summary_stale", "INTEGER DEFAULT 0"), ("summary_basis", "TEXT")],                # v6
+    "edges": [("first_seq", "INTEGER"), ("conditional", "INTEGER DEFAULT 0"),           # v5
+              ("in_loop", "INTEGER DEFAULT 0"), ("in_handler", "INTEGER DEFAULT 0")],
+}
+
+
+def _add_missing_columns(store: GraphStore) -> None:
+    for table, columns in _ADDED_COLUMNS.items():
+        present = {row["name"] for row in store.conn.execute(f"PRAGMA table_info({table})")}
+        for name, definition in columns:
+            if name not in present:
+                store.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
+def _migrate_3_to_4(store: GraphStore) -> str:
+    """v4 adds the directory and repo levels, built from the modules already
+    stored. No file is reparsed, so every summary and embedding carries over."""
+    from ..hierarchy import build_hierarchy
+
+    build_hierarchy(store, store.repo_root)
+    return "4"
+
+
+def _migrate_4_to_5(store: GraphStore) -> str:
+    """v5 adds logic flow, which only the parser can produce.
+
+    Every file is marked for reparsing: its content hash is cleared, so the next
+    index run parses it again, and its index time is cleared, so a running MCP
+    server sees it as changed. Summaries carry over through the body-hash
+    snapshot the indexer already takes; embeddings of reparsed nodes are rebuilt.
+    """
+    store.conn.execute("UPDATE files SET content_hash = '', indexed_at = 0")
+    return "5"
+
+
+def _migrate_5_to_6(store: GraphStore) -> str:
+    """v6 adds the stale mark and basis for roll-up summaries: columns only."""
+    return "6"
+
+
+def _migrate_6_to_7(store: GraphStore) -> str:
+    """v7 keys search rows by their node's rowid and adds step lists to search.
+
+    The search table is derived data: drop it and refill it from the nodes."""
+    store.conn.execute("DROP TABLE IF EXISTS nodes_fts")
+    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.execute(_FILL_SEARCH_ROWS)
+    return "7"
+
+
+def _migrate_7_to_8(store: GraphStore) -> str:
+    """v8 slims the step table (no text primary key, no file column). Steps are
+    derived from the parse, so the table is recreated and every file reparsed once."""
+    store.conn.execute("DROP TABLE IF EXISTS flow_sites")
+    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.execute("UPDATE files SET content_hash = '', indexed_at = 0")
+    return "8"
+
+
+_MIGRATIONS = {"3": _migrate_3_to_4, "4": _migrate_4_to_5, "5": _migrate_5_to_6,
+               "6": _migrate_6_to_7, "7": _migrate_7_to_8}
+
+
 def _row_to_node(row: sqlite3.Row) -> Node:
     data: dict[str, Any] = {k: row[k] for k in row.keys() if k in _NODE_FIELDS}
     for field_name in _NODE_JSON_FIELDS:
@@ -530,11 +775,26 @@ def _row_to_node(row: sqlite3.Row) -> Node:
 
 
 def _row_to_edge(row: sqlite3.Row) -> Edge:
+    keys = row.keys()
     return Edge(
         src=row["src"], dst=row["dst"], kind=row["kind"], file_path=row["file_path"] or "",
         line=row["line"] or 0, count=row["count"] or 1, resolved=bool(row["resolved"]),
         external=bool(row["external"]), detail=row["detail"],
         summary=row["summary"], summary_source=row["summary_source"],
+        first_seq=row["first_seq"] if "first_seq" in keys else None,
+        conditional=bool(row["conditional"]) if "conditional" in keys else False,
+        in_loop=bool(row["in_loop"]) if "in_loop" in keys else False,
+        in_handler=bool(row["in_handler"]) if "in_handler" in keys else False,
+    )
+
+
+def _row_to_site(row: sqlite3.Row) -> FlowSite:
+    return FlowSite(
+        src=row["src"], dst=row["dst"], kind=row["kind"], file_path="",
+        line=row["line"], column=row["col"] or 0, seq=row["seq"], guard=row["guard"],
+        blocks=json.loads(row["blocks"] or "[]"), handler=row["handler"],
+        is_await=bool(row["is_await"]), deferred=bool(row["deferred"]),
+        resolved=bool(row["resolved"]), detail=row["detail"],
     )
 
 

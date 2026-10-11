@@ -39,8 +39,9 @@ def searcher(indexed):
 
 
 class TestEmbedding:
-    def test_embeds_every_function_and_class(self, searcher, indexed):
-        assert len(searcher.ids) == indexed.stats()["nodes"] - indexed.stats()["node_kinds"]["module"]
+    def test_embeds_every_level_but_the_repo_root(self, searcher, indexed):
+        assert len(searcher.ids) == indexed.stats()["nodes"] - 1
+        assert {"dir:app", "app.auth", "app.auth.login"} <= set(searcher.ids)
 
     def test_unchanged_nodes_are_not_re_embedded(self, searcher):
         assert searcher.embed_missing() == 0
@@ -92,3 +93,40 @@ class TestWithoutVectors:
         searcher.backend = WiderBackend()
         hits = searcher.search("connect", k=3)          # must not raise
         assert all(hit.vector_rank is None for hit in hits)
+
+
+class TestTestCodeDoesNotCrowdOutSource:
+    """Found on Django, where tests outnumber source: 58 of the 60 best keyword
+    matches were tests, they were dropped afterwards, and two results were left."""
+
+    @pytest.fixture
+    def crowded(self, tmp_path):
+        from repo_insight.indexer import index_repository
+        from repo_insight.store import GraphStore
+
+        (tmp_path / "shop").mkdir()
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "shop" / "router.py").write_text(
+            'def allow_migrate(db):\n    """Whether the router lets this database migrate."""\n    return True\n')
+        (tmp_path / "tests" / "test_router.py").write_text("".join(
+            f'def test_allow_migrate_{i}():\n    """allow_migrate allow_migrate router migrate."""\n    assert True\n\n\n'
+            for i in range(150)))
+        store = GraphStore.open(tmp_path)
+        index_repository(tmp_path, store)
+        yield store
+        store.close()
+
+    def test_keyword_search_still_finds_the_source(self, crowded):
+        hits = Searcher(crowded, backend=None).search("allow_migrate router", k=5)
+        assert "shop.router.allow_migrate" in [hit.node.id for hit in hits][:3]
+
+    def test_vector_search_still_finds_the_source(self, crowded):
+        searcher = Searcher(crowded, backend=BagOfWordsBackend())
+        searcher.embed_missing()
+        vector_only = searcher._vector_search("allow_migrate router migrate", 60, include_tests=False)
+        assert "shop.router.allow_migrate" in vector_only
+        assert not any(node_id.startswith("tests.") for node_id in vector_only)
+
+    def test_tests_are_still_there_when_asked_for(self, crowded):
+        hits = Searcher(crowded, backend=None).search("allow_migrate router", k=5, include_tests=True)
+        assert any(hit.node.is_test for hit in hits)

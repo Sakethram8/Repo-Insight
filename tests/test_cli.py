@@ -85,3 +85,87 @@ class TestOutputs:
     def test_no_command_prints_help(self, capsys):
         assert main([]) == 0
         assert "usage: repo-insight" in capsys.readouterr().out
+
+
+class TestConnect:
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        """An empty home and PATH, so no real agent config is ever touched."""
+        home = tmp_path / "home"
+        (home / "bin").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("PATH", str(home / "bin"))
+        for variable in ("XDG_CONFIG_HOME", "CODEX_HOME", "REPO_INSIGHT_AGENT_SCOPE"):
+            monkeypatch.delenv(variable, raising=False)
+        return home
+
+    def test_registers_with_detected_agents(self, repo, home, capsys):
+        (home / ".gemini").mkdir()
+        assert main(["connect", str(repo)]) == 0
+        settings = json.loads((repo / ".gemini/settings.json").read_text())
+        assert "repo-insight" in settings["mcpServers"]
+        assert "Gemini CLI" in capsys.readouterr().out
+
+    def test_named_agent_and_scope(self, repo, home):
+        assert main(["connect", str(repo), "--agent", "codex", "--scope", "user"]) == 0
+        assert "[mcp_servers.repo-insight]" in (home / ".codex/config.toml").read_text()
+
+    def test_dry_run_writes_nothing(self, repo, home, capsys):
+        assert main(["connect", str(repo), "--agent", "cursor", "--dry-run"]) == 0
+        assert not (repo / ".cursor").exists()
+        out = capsys.readouterr().out
+        assert "would create" in out and '+      "type": "stdio"' in out
+
+    def test_remove(self, repo, home):
+        main(["connect", str(repo), "--agent", "cursor"])
+        assert main(["connect", str(repo), "--agent", "cursor", "--remove"]) == 0
+        assert json.loads((repo / ".cursor/mcp.json").read_text())["mcpServers"] == {}
+
+    def test_an_agent_without_the_scope_falls_back_and_says_so(self, repo, home, capsys):
+        assert main(["connect", str(repo), "--agent", "windsurf", "--scope", "project"]) == 0
+        assert (home / ".codeium/windsurf/mcp_config.json").exists()
+        assert "has no project scope" in capsys.readouterr().out
+
+    def test_scope_comes_from_config(self, repo, home):
+        from repo_insight.config import project_config_path, set_value
+
+        set_value(project_config_path(repo), "agents.scope", "user")
+        assert main(["connect", str(repo), "--agent", "gemini"]) == 0
+        assert (home / ".gemini/settings.json").exists()
+        assert not (repo / ".gemini").exists()
+
+    def test_no_agents_found_prints_generic_config(self, repo, home, capsys):
+        assert main(["connect", str(repo)]) == 1
+        out = capsys.readouterr().out
+        assert "no supported coding agent" in out and '"mcpServers"' in out
+
+    def test_unknown_agent(self, repo, home, capsys):
+        assert main(["connect", str(repo), "--agent", "notepad"]) == 2
+        assert "unknown agent" in capsys.readouterr().err
+
+    def test_list_shows_registrations(self, repo, home, capsys):
+        main(["connect", str(repo), "--agent", "gemini"])
+        capsys.readouterr()
+        assert main(["connect", str(repo), "--list"]) == 0
+        gemini = next(line for line in capsys.readouterr().out.splitlines()
+                      if line.startswith("Gemini CLI"))
+        assert "registered" in gemini
+
+    def test_mentions_indexing_when_there_is_no_index(self, sample_repo, home, capsys):
+        main(["connect", str(sample_repo), "--agent", "gemini"])
+        assert "built on first use" in capsys.readouterr().out
+
+
+class TestBrowse:
+    def test_walks_down_from_the_root(self, repo, capsys):
+        assert main(["-C", str(repo), "browse"]) == 0
+        out = capsys.readouterr().out
+        assert "app/" in out and "tests/" in out
+
+    def test_a_folder_shows_its_modules_and_dependencies(self, repo, capsys):
+        assert main(["-C", str(repo), "browse", "tests/"]) == 0
+        out = capsys.readouterr().out
+        assert "test_login" in out and "depends on" in out
+
+    def test_unknown_path_fails_cleanly(self, repo, capsys):
+        assert main(["-C", str(repo), "browse", "no/such/place"]) == 1

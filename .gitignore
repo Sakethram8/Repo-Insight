@@ -175,3 +175,6 @@ logs/
 
 # Repo-Insight index (regenerate with: repo-insight index)
 .repo-insight/
+
+# Claude Code personal settings (shared settings stay in .claude/settings.json)
+.claude/settings.local.json

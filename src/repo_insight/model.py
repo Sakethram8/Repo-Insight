@@ -25,7 +25,7 @@ from typing import Optional
 # ---------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class FunctionDef:
     name: str
     file_path: str
@@ -43,7 +43,7 @@ class FunctionDef:
     is_async: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class ClassDef:
     name: str
     file_path: str
@@ -54,7 +54,7 @@ class ClassDef:
     bases: list[str] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class ImportRef:
     file_path: str
     module: str                            # absolute module path after relative resolution
@@ -62,16 +62,38 @@ class ImportRef:
     imported_name: Optional[str] = None    # name FROM module; None for plain `import X`
 
 
-@dataclass
+@dataclass(slots=True)
+class FlowContext:
+    """Where a call, write, raise or return sits inside its function's logic.
+
+    Recorded at parse time from the enclosing syntax, never evaluated: *guard*
+    is source text, and blocks are listed outermost first.
+    """
+
+    guard: Optional[str] = None            # "not cached and user is None"; None = unconditional
+    blocks: list[str] = field(default_factory=list)   # loop | try | handler | finally | with
+    handler: Optional[str] = None          # the caught type, inside an except/catch
+    is_await: bool = False
+    deferred: bool = False                 # inside a lambda or callback: may not run here
+
+    @property
+    def conditional(self) -> bool:
+        """May not run every time the function does."""
+        return bool(self.guard or self.deferred
+                    or "loop" in self.blocks or "handler" in self.blocks)
+
+
+@dataclass(slots=True)
 class CallEdge:
     caller_qualname: str                   # "ClassName.method", "func", or "<module>"
     callee_expr: str                       # "self.connect", "os.path.join", "helper"
     file_path: str
     line: int
     column: int = 0                        # column of the method name, not the object
+    flow: FlowContext = field(default_factory=FlowContext)
 
 
-@dataclass
+@dataclass(slots=True)
 class VariableRef:
     """A non-call reference to an identifier inside a function body.
 
@@ -86,7 +108,7 @@ class VariableRef:
     line: int
 
 
-@dataclass
+@dataclass(slots=True)
 class AttrWrite:
     """An assignment to an attribute of an imported name: `config.DEBUG = True`.
 
@@ -98,9 +120,24 @@ class AttrWrite:
     target: str                            # "config.DEBUG"
     file_path: str
     line: int
+    column: int = 0
+    flow: FlowContext = field(default_factory=FlowContext)
 
 
-@dataclass
+@dataclass(slots=True)
+class ExitSite:
+    """A `raise`/`throw`, or a `return` that only happens under some condition."""
+
+    owner_qualname: str
+    kind: str                              # RAISES | RETURNS_EARLY
+    target: str                            # exception name, or the returned expression
+    file_path: str
+    line: int
+    column: int = 0
+    flow: FlowContext = field(default_factory=FlowContext)
+
+
+@dataclass(slots=True)
 class ParsedFile:
     file_path: str
     language: str = "python"
@@ -110,8 +147,10 @@ class ParsedFile:
     calls: list[CallEdge] = field(default_factory=list)
     variable_refs: list[VariableRef] = field(default_factory=list)
     attr_writes: list[AttrWrite] = field(default_factory=list)
+    exits: list[ExitSite] = field(default_factory=list)
     exports: list[str] = field(default_factory=list)          # names in __all__ / JS exports
     top_level_aliases: list[tuple[str, str]] = field(default_factory=list)
+    docstring: Optional[str] = None                           # the module's own
     parse_error: Optional[str] = None
 
 
@@ -119,7 +158,7 @@ class ParsedFile:
 # Graph layer
 # ---------------------------------------------------------------------------
 
-NODE_KINDS = ("module", "class", "function")
+NODE_KINDS = ("repo", "directory", "module", "class", "function")
 
 EDGE_KINDS = (
     "CALLS",        # function → function/class     control flow
@@ -130,23 +169,24 @@ EDGE_KINDS = (
     "RETURNS",      # function → class              data flow out
     "ACCEPTS",      # function → class              data flow in
     "RAISES",       # function → class
-    "CONTAINS",     # module   → class/function     containment
+    "CONTAINS",     # repo → directory → module → class → function   containment
+    "DEPENDS_ON",   # directory → directory          imports/calls crossing the boundary, weighted
 )
 
 # Edges whose meaning is "a value moves across this boundary".
 DATAFLOW_EDGE_KINDS = ("READS", "MUTATES", "RETURNS", "ACCEPTS", "RAISES")
 
 
-@dataclass
+@dataclass(slots=True)
 class Node:
-    id: str                                # canonical FQN — primary key
-    kind: str                              # module | class | function
+    id: str                                # canonical FQN, "dir:<path>", or "<repo>"
+    kind: str                              # repo | directory | module | class | function
     name: str
-    file_path: str
+    file_path: str                         # a directory's own path, for directory nodes
     language: str = "python"
     qualname: str = ""
     module: str = ""
-    parent: Optional[str] = None           # enclosing class or module FQN
+    parent: Optional[str] = None           # enclosing class, module, directory or repo
     start_line: int = 0
     end_line: int = 0
     params: list[str] = field(default_factory=list)
@@ -166,8 +206,15 @@ class Node:
     summary_source: Optional[str] = None   # llm | agent | docstring | heuristic
     summary_model: Optional[str] = None
     summary_body_hash: Optional[str] = None
+    summary_stale: bool = False            # kept, though some of what it describes changed
+    summary_basis: Optional[str] = None    # JSON {child id: summary hash} when a roll-up was written
+    flow_summary: Optional[str] = None     # "checks cache → on miss: query → returns Session"
+    flow_source: Optional[str] = None      # heuristic | llm | agent
+    flow_body_hash: Optional[str] = None
     fan_in: int = 0
     fan_out: int = 0
+    depth: int = 0                         # hops below the repo node
+    child_count: int = 0                   # CONTAINS children
 
     def signature(self) -> str:
         if self.kind != "function":
@@ -176,7 +223,7 @@ class Node:
         return f"{self.name}({', '.join(self.params)}){ret}"
 
 
-@dataclass
+@dataclass(slots=True)
 class Edge:
     src: str
     dst: str
@@ -189,7 +236,40 @@ class Edge:
     detail: Optional[str] = None           # e.g. the value name behind a READS edge
     summary: Optional[str] = None
     summary_source: Optional[str] = None
+    # Logic flow, aggregated over this edge's sites (see FlowSite):
+    first_seq: Optional[int] = None        # earliest position among the caller's sites
+    conditional: bool = False              # every site is guarded, looped, handled or deferred
+    in_loop: bool = False
+    in_handler: bool = False
 
     @property
     def key(self) -> tuple[str, str, str]:
         return (self.src, self.dst, self.kind)
+
+
+@dataclass(slots=True)
+class FlowSite:
+    """One call, write, raise or early return inside a function, in source order.
+
+    Edges merge every call from A to B; sites keep each one, with its guard.
+    """
+
+    src: str                               # the enclosing function
+    dst: str                               # callee, mutated module, exception, or returned expression
+    kind: str                              # CALLS | MUTATES | RAISES | RETURNS_EARLY
+    file_path: str
+    line: int
+    column: int = 0
+    seq: int = 0                           # source order among src's sites, from 0
+    guard: Optional[str] = None
+    blocks: list[str] = field(default_factory=list)
+    handler: Optional[str] = None
+    is_await: bool = False
+    deferred: bool = False
+    resolved: bool = True                  # False: dst is the raw source text
+    detail: Optional[str] = None           # the value name behind a MUTATES site
+
+    @property
+    def conditional(self) -> bool:
+        return bool(self.guard or self.deferred
+                    or "loop" in self.blocks or "handler" in self.blocks)

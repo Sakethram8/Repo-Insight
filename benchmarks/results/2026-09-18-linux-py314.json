@@ -1,0 +1,542 @@
+[
+  {
+    "repo": "requests",
+    "index": {
+      "seconds": 0.401,
+      "peak_rss_mb": 55.1,
+      "files": 36,
+      "nodes": 791,
+      "edges": 3272,
+      "parse_errors": 0,
+      "skipped": 0,
+      "db_mb": 3.3
+    },
+    "refresh_nothing_changed_s": 0.013,
+    "refresh_one_file_changed_s": 0.049,
+    "first_call_ms": 18.7,
+    "tools": {
+      "search_code": {
+        "p50_ms": 2.3,
+        "p95_ms": 2.8,
+        "calls": 10
+      },
+      "search_code (scoped)": {
+        "p50_ms": 3.0,
+        "p95_ms": 7.6,
+        "calls": 10
+      },
+      "get_node": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.1,
+        "calls": 40
+      },
+      "get_source": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.1,
+        "calls": 40
+      },
+      "who_calls": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.6,
+        "calls": 40
+      },
+      "what_it_calls": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.3,
+        "calls": 40
+      },
+      "data_flow": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "calls": 40
+      },
+      "logic_flow": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.3,
+        "calls": 40
+      },
+      "explain_change": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "find_tests": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.1,
+        "calls": 40
+      },
+      "path_between": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "calls": 39
+      },
+      "browse": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.7,
+        "calls": 16
+      },
+      "module_map": {
+        "p50_ms": 0.1,
+        "p95_ms": 2.2,
+        "calls": 11
+      },
+      "index_status": {
+        "p50_ms": 0.6,
+        "p95_ms": 1.1,
+        "calls": 3
+      }
+    },
+    "staleness_check_ms": 7.0,
+    "viewer_payload_s": 0.06
+  },
+  {
+    "repo": "flask",
+    "index": {
+      "seconds": 0.642,
+      "peak_rss_mb": 54.7,
+      "files": 82,
+      "nodes": 1633,
+      "edges": 5114,
+      "parse_errors": 0,
+      "skipped": 0,
+      "db_mb": 5.0
+    },
+    "refresh_nothing_changed_s": 0.026,
+    "refresh_one_file_changed_s": 0.09,
+    "first_call_ms": 46.9,
+    "tools": {
+      "search_code": {
+        "p50_ms": 2.9,
+        "p95_ms": 6.5,
+        "calls": 10
+      },
+      "search_code (scoped)": {
+        "p50_ms": 4.9,
+        "p95_ms": 10.9,
+        "calls": 10
+      },
+      "get_node": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.1,
+        "calls": 40
+      },
+      "get_source": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "who_calls": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.4,
+        "calls": 40
+      },
+      "what_it_calls": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.1,
+        "calls": 40
+      },
+      "data_flow": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "calls": 40
+      },
+      "logic_flow": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "explain_change": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "find_tests": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "calls": 40
+      },
+      "path_between": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "calls": 39
+      },
+      "browse": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.8,
+        "calls": 16
+      },
+      "module_map": {
+        "p50_ms": 0.1,
+        "p95_ms": 4.4,
+        "calls": 11
+      },
+      "index_status": {
+        "p50_ms": 1.5,
+        "p95_ms": 1.7,
+        "calls": 3
+      }
+    },
+    "staleness_check_ms": 11.4,
+    "viewer_payload_s": 0.11
+  },
+  {
+    "repo": "pytest",
+    "index": {
+      "seconds": 3.153,
+      "peak_rss_mb": 92.6,
+      "files": 264,
+      "nodes": 6396,
+      "edges": 29008,
+      "parse_errors": 0,
+      "skipped": 0,
+      "db_mb": 26.5
+    },
+    "refresh_nothing_changed_s": 0.04,
+    "refresh_one_file_changed_s": 0.367,
+    "first_call_ms": 156.6,
+    "tools": {
+      "search_code": {
+        "p50_ms": 3.3,
+        "p95_ms": 4.2,
+        "calls": 10
+      },
+      "search_code (scoped)": {
+        "p50_ms": 12.8,
+        "p95_ms": 18.4,
+        "calls": 10
+      },
+      "get_node": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "get_source": {
+        "p50_ms": 0.2,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "who_calls": {
+        "p50_ms": 0.3,
+        "p95_ms": 7.9,
+        "calls": 40
+      },
+      "what_it_calls": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.8,
+        "calls": 40
+      },
+      "data_flow": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.3,
+        "calls": 40
+      },
+      "logic_flow": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.4,
+        "calls": 40
+      },
+      "explain_change": {
+        "p50_ms": 0.2,
+        "p95_ms": 8.1,
+        "calls": 40
+      },
+      "find_tests": {
+        "p50_ms": 0.1,
+        "p95_ms": 2.8,
+        "calls": 40
+      },
+      "path_between": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "calls": 39
+      },
+      "browse": {
+        "p50_ms": 0.3,
+        "p95_ms": 1.8,
+        "calls": 16
+      },
+      "module_map": {
+        "p50_ms": 0.3,
+        "p95_ms": 18.1,
+        "calls": 11
+      },
+      "index_status": {
+        "p50_ms": 7.3,
+        "p95_ms": 7.4,
+        "calls": 3
+      }
+    },
+    "staleness_check_ms": 21.8,
+    "viewer_payload_s": 0.53
+  },
+  {
+    "repo": "scikit-learn",
+    "index": {
+      "seconds": 11.42,
+      "peak_rss_mb": 182.0,
+      "files": 942,
+      "nodes": 12169,
+      "edges": 87858,
+      "parse_errors": 0,
+      "skipped": 0,
+      "db_mb": 100.1
+    },
+    "refresh_nothing_changed_s": 0.095,
+    "refresh_one_file_changed_s": 0.7,
+    "first_call_ms": 455.7,
+    "tools": {
+      "search_code": {
+        "p50_ms": 5.1,
+        "p95_ms": 6.8,
+        "calls": 10
+      },
+      "search_code (scoped)": {
+        "p50_ms": 22.7,
+        "p95_ms": 27.5,
+        "calls": 10
+      },
+      "get_node": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "get_source": {
+        "p50_ms": 0.2,
+        "p95_ms": 0.3,
+        "calls": 40
+      },
+      "who_calls": {
+        "p50_ms": 0.2,
+        "p95_ms": 32.9,
+        "calls": 40
+      },
+      "what_it_calls": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.9,
+        "calls": 40
+      },
+      "data_flow": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "logic_flow": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.4,
+        "calls": 40
+      },
+      "explain_change": {
+        "p50_ms": 0.5,
+        "p95_ms": 7.1,
+        "calls": 40
+      },
+      "find_tests": {
+        "p50_ms": 0.1,
+        "p95_ms": 9.5,
+        "calls": 40
+      },
+      "path_between": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "calls": 39
+      },
+      "browse": {
+        "p50_ms": 0.2,
+        "p95_ms": 1.5,
+        "calls": 16
+      },
+      "module_map": {
+        "p50_ms": 0.1,
+        "p95_ms": 83.0,
+        "calls": 11
+      },
+      "index_status": {
+        "p50_ms": 22.2,
+        "p95_ms": 22.4,
+        "calls": 3
+      }
+    },
+    "staleness_check_ms": 55.6,
+    "viewer_payload_s": 1.2
+  },
+  {
+    "repo": "sympy",
+    "index": {
+      "seconds": 35.534,
+      "peak_rss_mb": 470.4,
+      "files": 1591,
+      "nodes": 38666,
+      "edges": 204806,
+      "parse_errors": 0,
+      "skipped": 0,
+      "db_mb": 274.4
+    },
+    "refresh_nothing_changed_s": 0.155,
+    "refresh_one_file_changed_s": 1.855,
+    "first_call_ms": 1175.8,
+    "tools": {
+      "search_code": {
+        "p50_ms": 5.4,
+        "p95_ms": 11.9,
+        "calls": 10
+      },
+      "search_code (scoped)": {
+        "p50_ms": 30.7,
+        "p95_ms": 38.1,
+        "calls": 10
+      },
+      "get_node": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.6,
+        "calls": 40
+      },
+      "get_source": {
+        "p50_ms": 0.2,
+        "p95_ms": 0.3,
+        "calls": 40
+      },
+      "who_calls": {
+        "p50_ms": 0.3,
+        "p95_ms": 79.0,
+        "calls": 40
+      },
+      "what_it_calls": {
+        "p50_ms": 0.1,
+        "p95_ms": 3.2,
+        "calls": 40
+      },
+      "data_flow": {
+        "p50_ms": 0.0,
+        "p95_ms": 1.4,
+        "calls": 40
+      },
+      "logic_flow": {
+        "p50_ms": 0.1,
+        "p95_ms": 1.7,
+        "calls": 40
+      },
+      "explain_change": {
+        "p50_ms": 0.8,
+        "p95_ms": 33.5,
+        "calls": 40
+      },
+      "find_tests": {
+        "p50_ms": 0.1,
+        "p95_ms": 7.6,
+        "calls": 40
+      },
+      "path_between": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.6,
+        "calls": 39
+      },
+      "browse": {
+        "p50_ms": 0.3,
+        "p95_ms": 1.6,
+        "calls": 16
+      },
+      "module_map": {
+        "p50_ms": 0.2,
+        "p95_ms": 141.7,
+        "calls": 11
+      },
+      "index_status": {
+        "p50_ms": 52.2,
+        "p95_ms": 52.8,
+        "calls": 3
+      }
+    },
+    "staleness_check_ms": 85.1,
+    "viewer_payload_s": 2.98
+  },
+  {
+    "repo": "django",
+    "index": {
+      "seconds": 21.056,
+      "peak_rss_mb": 342.7,
+      "files": 2546,
+      "nodes": 39697,
+      "edges": 168040,
+      "parse_errors": 0,
+      "skipped": 0,
+      "db_mb": 180.8
+    },
+    "refresh_nothing_changed_s": 0.255,
+    "refresh_one_file_changed_s": 2.117,
+    "first_call_ms": 880.0,
+    "tools": {
+      "search_code": {
+        "p50_ms": 5.9,
+        "p95_ms": 7.7,
+        "calls": 10
+      },
+      "search_code (scoped)": {
+        "p50_ms": 21.5,
+        "p95_ms": 27.8,
+        "calls": 10
+      },
+      "get_node": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.3,
+        "calls": 40
+      },
+      "get_source": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.3,
+        "calls": 40
+      },
+      "who_calls": {
+        "p50_ms": 0.2,
+        "p95_ms": 11.2,
+        "calls": 40
+      },
+      "what_it_calls": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.4,
+        "calls": 40
+      },
+      "data_flow": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.2,
+        "calls": 40
+      },
+      "logic_flow": {
+        "p50_ms": 0.1,
+        "p95_ms": 0.5,
+        "calls": 40
+      },
+      "explain_change": {
+        "p50_ms": 0.3,
+        "p95_ms": 4.0,
+        "calls": 40
+      },
+      "find_tests": {
+        "p50_ms": 0.1,
+        "p95_ms": 1.0,
+        "calls": 40
+      },
+      "path_between": {
+        "p50_ms": 0.0,
+        "p95_ms": 0.0,
+        "calls": 39
+      },
+      "browse": {
+        "p50_ms": 0.3,
+        "p95_ms": 5.5,
+        "calls": 16
+      },
+      "module_map": {
+        "p50_ms": 0.1,
+        "p95_ms": 137.4,
+        "calls": 11
+      },
+      "index_status": {
+        "p50_ms": 43.9,
+        "p95_ms": 44.2,
+        "calls": 3
+      }
+    },
+    "staleness_check_ms": 185.5,
+    "viewer_payload_s": 3.42
+  }
+]

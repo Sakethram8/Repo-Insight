@@ -364,3 +364,21 @@ class TestTopLevelAliases:
         pf = parse_file(FIXTURES / "config_fixture.py", FIXTURES.parent.parent)
         # config_fixture.py has no Name = OtherName assignments
         assert pf.top_level_aliases == []
+
+
+@pytest.mark.parametrize("source, expected", [
+    ('r"""\nRaw docstring.\n"""\n', "Raw docstring."),        # requests/status_codes.py
+    ('u"""Unicode docstring."""\n', "Unicode docstring."),
+    ("R\'\'\'Also raw.\'\'\'\n", "Also raw."),
+    ('"""Plain."""\n', "Plain."),
+    ('def f():\n    r"""Raw in a function."""\n    return 1\n', None),
+])
+def test_string_prefixes_are_not_part_of_the_docstring(source, expected):
+    """Found on requests: a module docstring with an r prefix kept the r and its quotes."""
+    from repo_insight.parse import parse_source
+
+    parsed = parse_source(source.encode(), "m.py")
+    if expected is not None:
+        assert parsed.docstring == expected
+    else:
+        assert [f.docstring for f in parsed.functions] == ["Raw in a function."]

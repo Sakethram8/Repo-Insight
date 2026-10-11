@@ -15,7 +15,11 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from ..model import AttrWrite, CallEdge, ClassDef, FunctionDef, ImportRef, ParsedFile, VariableRef
+from ..model import (
+    AttrWrite, CallEdge, ClassDef, ExitSite, FlowContext, FunctionDef, ImportRef, ParsedFile,
+    VariableRef,
+)
+from .flow import ContextBuilder, clean, negate, same_node, unwrap_parens
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +129,98 @@ def _callee_expr(call_node) -> Optional[tuple[str, int]]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Logic flow: where a site sits inside its function
+# ---------------------------------------------------------------------------
+
+MAX_CLIMB = 300          # no real function nests its logic deeper than this
+_LOOPS = ("for_statement", "for_in_statement", "while_statement", "do_statement")
+# Array methods whose callback runs once per element.
+_ITERATING = frozenset({"map", "forEach", "filter", "reduce", "reduceRight", "some", "every",
+                        "flatMap", "find", "findIndex"})
+
+
+def _is_named_function(node, parent) -> bool:
+    """The walker's own rule for a function that becomes a node (see _visit)."""
+    if node.child_by_field_name("name") is not None:
+        return True
+    return (parent is not None and parent.type == "variable_declarator"
+            and (name := parent.child_by_field_name("name")) is not None
+            and name.type == "identifier")
+
+
+def _flow_context(site, ancestors) -> FlowContext:
+    """Collect the guards and blocks between *site* and its function.
+
+    *ancestors* is the chain the walker carried down, innermost first, as nested
+    pairs `(node, rest)`; see the Python walker for why `node.parent` is avoided.
+    """
+    ctx = ContextBuilder()
+    ctx.is_await = ancestors is not None and ancestors[0].type == "await_expression"
+    if site.type == "call_expression":
+        callee = site.child_by_field_name("function")
+        if callee is not None and "?." in _text(callee):
+            ctx.guard(f"{_text(callee).rsplit('?.', 1)[0]} is not null")
+
+    child, chain, climbed = site, ancestors, 0
+    while chain is not None and climbed < MAX_CLIMB:
+        node, chain = chain
+        climbed += 1
+        kind = node.type
+        if kind in _CLASS_NODES or kind == "program":
+            break
+        parent = chain[0] if chain is not None else None
+        if kind in _FUNCTION_NODES:
+            if _is_named_function(node, parent):
+                break
+            ctx.deferred = True
+            # arrow → arguments → call_expression
+            call = chain[1][0] if parent is not None and parent.type == "arguments" \
+                and chain[1] is not None else None
+            if call is not None and call.type == "call_expression":
+                callee = call.child_by_field_name("function")
+                prop = callee.child_by_field_name("property") if callee is not None else None
+                if prop is not None and _text(prop) in _ITERATING:
+                    ctx.block("loop")
+        elif kind == "if_statement":
+            condition = unwrap_parens(_text(node.child_by_field_name("condition")))
+            if same_node(child, node.child_by_field_name("consequence")):
+                ctx.guard(condition)
+            elif same_node(child, node.child_by_field_name("alternative")):
+                ctx.guard(negate(condition))
+        elif kind == "ternary_expression":
+            condition = unwrap_parens(_text(node.child_by_field_name("condition")))
+            if same_node(child, node.child_by_field_name("consequence")):
+                ctx.guard(condition)
+            elif same_node(child, node.child_by_field_name("alternative")):
+                ctx.guard(negate(condition))
+        elif kind == "binary_expression":
+            operator = _text(node.child_by_field_name("operator"))
+            if operator in ("&&", "||", "??") and same_node(child, node.child_by_field_name("right")):
+                left = unwrap_parens(_text(node.child_by_field_name("left")))
+                ctx.guard({"&&": left, "||": negate(left), "??": f"{left} is null"}[operator])
+        elif kind in _LOOPS:
+            if same_node(child, node.child_by_field_name("body")):
+                ctx.block("loop")
+        elif kind in ("switch_case", "switch_default"):
+            # switch_case → switch_body → switch_statement
+            switch = chain[1][0] if chain is not None and chain[1] is not None else None
+            value = switch.child_by_field_name("value") if switch is not None else None
+            subject = unwrap_parens(_text(value)) if value is not None else "value"
+            ctx.guard(f"{subject} == {_text(node.child_by_field_name('value'))}"
+                      if kind == "switch_case" else f"{subject} matches no case")
+        elif kind == "try_statement":
+            if same_node(child, node.child_by_field_name("body")):
+                ctx.block("try")
+        elif kind == "catch_clause":
+            parameter = node.child_by_field_name("parameter")
+            ctx.caught(_text(parameter) if parameter is not None else None)
+        elif kind == "finally_clause":
+            ctx.block("finally")
+        child = node
+    return ctx.build()
+
+
 def _scope_qualname(class_stack: list[str], func_stack: list[str]) -> str:
     if func_stack:
         if class_stack:
@@ -213,20 +309,31 @@ def _require_import(node, rel_path: str) -> list[ImportRef]:
     return [ImportRef(rel_path, module, alias=None, imported_name=None)]
 
 
-def _walk(
+def _walk(root, result: ParsedFile, rel_path: str, class_stack: list[str],
+          func_stack: list[str]) -> None:
+    """Walk the tree in document order, without recursion: minified bundles nest
+    thousands of levels deep, and a recursive walk dies on them."""
+    pending = [(root, class_stack, func_stack, False, None)]
+    while pending:
+        node, classes, funcs, exported, ancestors = pending.pop()
+        below = (node, ancestors)                 # the chain its children hang from
+        pending.extend((child, c, f, e, below) for child, c, f, e in
+                       reversed(_visit(node, result, rel_path, classes, funcs, exported, ancestors)))
+
+
+def _visit(
     node,
     result: ParsedFile,
     rel_path: str,
     class_stack: list[str],
     func_stack: list[str],
     exported: bool = False,
-) -> None:
-    """Recursively walk a JS/TS tree, tracking scope with explicit stacks."""
+    ancestors=None,            # (parent, (grandparent, ...)), innermost first
+) -> list[tuple]:
+    """Record what *node* is, and return its children with the scope they are in."""
 
     if node.type == "export_statement":
-        for child in node.named_children:
-            _walk(child, result, rel_path, class_stack, func_stack, exported=True)
-        return
+        return [(child, class_stack, func_stack, True) for child in node.named_children]
 
     if node.type in _CLASS_NODES:
         name_node = node.child_by_field_name("name")
@@ -257,9 +364,9 @@ def _walk(
 
             body = node.child_by_field_name("body")
             if body is not None:
-                for child in body.named_children:
-                    _walk(child, result, rel_path, class_stack + [class_name], func_stack)
-        return
+                inner = class_stack + [class_name]
+                return [(child, inner, func_stack, False) for child in body.named_children]
+        return []
 
     if node.type in _FUNCTION_NODES:
         name_node = node.child_by_field_name("name")
@@ -296,13 +403,12 @@ def _walk(
             if exported and not class_stack:
                 result.exports.append(func_name)
 
-            for child in node.children:
-                _walk(child, result, rel_path, class_stack, func_stack + [func_name])
-            return
+            inner = func_stack + [func_name]
+            return [(child, class_stack, inner, False) for child in node.children]
 
     if node.type == "import_statement":
         result.imports.extend(_import_from_statement(node, rel_path))
-        return
+        return []
 
     if node.type == "variable_declarator":
         requires = _require_import(node, rel_path)
@@ -323,9 +429,31 @@ def _walk(
                 file_path=rel_path,
                 line=node.start_point[0] + 1,
                 column=column,
+                flow=_flow_context(node, ancestors) if func_stack else FlowContext(),
+            ))
+
+    if node.type == "return_statement" and func_stack:
+        # Only a return that may not happen is a step worth recording.
+        flow = _flow_context(node, ancestors)
+        if flow.conditional or flow.blocks:
+            value = next(iter(node.named_children), None)
+            result.exits.append(ExitSite(
+                owner_qualname=_scope_qualname(class_stack, func_stack), kind="RETURNS_EARLY",
+                target=clean(_text(value))[:60] if value is not None else "",
+                file_path=rel_path, line=node.start_point[0] + 1,
+                column=node.start_point[1], flow=flow,
             ))
 
     if node.type == "throw_statement" and func_stack and result.functions:
+        thrown = next(iter(node.named_children), None)
+        thrown = (thrown.child_by_field_name("constructor") if thrown is not None
+                  and thrown.type == "new_expression" else thrown)
+        result.exits.append(ExitSite(
+            owner_qualname=_scope_qualname(class_stack, func_stack), kind="RAISES",
+            target=_text(thrown).split("(")[0].strip() if thrown is not None else "",
+            file_path=rel_path, line=node.start_point[0] + 1,
+            column=node.start_point[1], flow=_flow_context(node, ancestors),
+        ))
         for child in node.named_children:
             target = child.child_by_field_name("constructor") if child.type == "new_expression" else child
             if target is None:
@@ -353,6 +481,8 @@ def _walk(
                         target=f"{obj_text}.{_text(prop)}",
                         file_path=rel_path,
                         line=node.start_point[0] + 1,
+                        column=node.start_point[1],
+                        flow=_flow_context(node, ancestors),
                     ))
 
     if node.type == "member_expression" and func_stack:
@@ -400,8 +530,7 @@ def _walk(
             ))
 
     carry = exported and node.type in ("lexical_declaration", "variable_declaration")
-    for child in node.children:
-        _walk(child, result, rel_path, class_stack, func_stack, exported=carry)
+    return [(child, class_stack, func_stack, carry) for child in node.children]
 
 
 def parse_javascript(source_bytes: bytes, rel_path: str, parser, language: str) -> ParsedFile:

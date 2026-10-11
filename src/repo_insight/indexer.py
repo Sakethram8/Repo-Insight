@@ -18,7 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-from .dataflow import build_dataflow_edges, resolve_call_via_param_type
+from .dataflow import build_dataflow_edges, resolve_call_via_param_type, resolve_type_name
+from .hierarchy import REPO_ID, build_hierarchy
+from .logic_flow import aggregate_onto_edges, make_site, number_sites, outline
 from .model import Edge, Node, ParsedFile
 from .parse import iter_source_files, language_of, parse_file
 from .resolve import (
@@ -58,6 +60,7 @@ class IndexReport:
     edges: int = 0
     edge_kinds: dict[str, int] = field(default_factory=dict)
     parse_errors: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)      # oversized or minified, with why
     summaries_kept: int = 0
     elapsed_seconds: float = 0.0
 
@@ -96,7 +99,7 @@ def index_repository(
         store.wipe()
 
     # -- 1. discover, and diff against what is already indexed ---------------
-    source_files = list(iter_source_files(repo_root, extensions))
+    source_files = list(iter_source_files(repo_root, extensions, skipped=report.skipped))
     report.files_seen = len(source_files)
 
     current: dict[str, tuple[Path, str]] = {}
@@ -114,6 +117,8 @@ def index_repository(
     report.files_removed = len(removed)
 
     if not changed and not removed:
+        if store.get_node(REPO_ID) is None and previous:
+            build_hierarchy(store, repo_root)
         say("index is up to date")
         report.elapsed_seconds = time.perf_counter() - started
         if owns_store:
@@ -139,6 +144,7 @@ def index_repository(
             continue
         if pf.parse_error:
             report.parse_errors.append(f"{rel}: {pf.parse_error}")
+        _drop_unresolvable_reads(pf)
         parsed.append(pf)
 
     # -- 3. resolve ----------------------------------------------------------
@@ -179,6 +185,7 @@ def index_repository(
             qualname=module_fqn,
             start_line=1,
             end_line=len(source_lines),
+            docstring=pf.docstring,
             is_test=_is_test_path(pf.file_path),
             body_hash=current.get(pf.file_path, (None, ""))[1],
         )
@@ -233,6 +240,7 @@ def index_repository(
     # -- 5. build edges ------------------------------------------------------
     say("building edges")
     edges: dict[tuple[str, str, str], Edge] = {}
+    sites: list = []                                   # logic flow, see logic_flow.py
 
     def add_edge(edge: Edge) -> None:
         existing = edges.get(edge.key)
@@ -245,16 +253,18 @@ def index_repository(
                     f"{existing.detail}, {edge.detail}" if existing.detail else edge.detail
                 )
 
+    # Containment, in one pass. (This was a scan of every node for every file:
+    # quadratic, and the largest single cost of indexing a big repository.)
+    for node_id, node in nodes.items():
+        if node.parent and node.kind != "module":
+            add_edge(Edge(src=node.parent, dst=node_id, kind="CONTAINS",
+                          file_path=node.file_path, line=node.start_line))
+
     for pf in parsed:
         module_fqn = module_fqn_map[pf.file_path]
         table = symbol_tables[pf.file_path]
         scope = per_file_scope[pf.file_path]
         functions_by_qualname = {func.qualname: func for func in pf.functions}
-
-        for node_id, node in nodes.items():
-            if node.file_path == pf.file_path and node.parent and node.kind != "module":
-                add_edge(Edge(src=node.parent, dst=node_id, kind="CONTAINS",
-                              file_path=pf.file_path, line=node.start_line))
 
         for imp in pf.imports:
             if imp.module == module_fqn:
@@ -298,6 +308,8 @@ def index_repository(
                 add_edge(Edge(src=src_id, dst=call.callee_expr, kind="CALLS",
                               file_path=pf.file_path, line=call.line,
                               resolved=False, external=True))
+                sites.append(make_site(src_id, call.callee_expr, "CALLS", pf.file_path,
+                                       call.line, call.column, call.flow, resolved=False))
                 continue
             target = canonicalize_fqn(target, reexport_map)
             if target == src_id:
@@ -306,48 +318,82 @@ def index_repository(
             add_edge(Edge(src=src_id, dst=target, kind="CALLS",
                           file_path=pf.file_path, line=call.line,
                           resolved=not external, external=external))
+            sites.append(make_site(src_id, target, "CALLS", pf.file_path, call.line,
+                                   call.column, call.flow, resolved=not external))
 
+        mutations: list = []
         for edge in build_dataflow_edges(pf, module_fqn, table, known_fqns,
-                                         known_modules, reexport_map, scope):
+                                         known_modules, reexport_map, scope, mutations):
             add_edge(edge)
+        for src_id, owner, value, write in mutations:
+            sites.append(make_site(src_id, owner, "MUTATES", pf.file_path, write.line,
+                                   write.column, write.flow, detail=value))
+
+        for exit_site in pf.exits:
+            src_id = scope.get(exit_site.owner_qualname)
+            if src_id is None:
+                continue
+            dst, resolved = exit_site.target, False
+            if exit_site.kind == "RAISES" and dst:
+                found = resolve_type_name(dst, module_fqn, table, reexport_map, known_fqns)
+                dst, resolved = (found, True) if found else (dst, False)
+            sites.append(make_site(src_id, dst, exit_site.kind, pf.file_path, exit_site.line,
+                                   exit_site.column, exit_site.flow, resolved=resolved))
+
+    sites = number_sites(sites)
+    aggregate_onto_edges(edges, sites)
 
     # -- 6. write ------------------------------------------------------------
     say("writing to store")
-    # Summaries are the expensive part of the map, so carry them across the
-    # delete-and-reinsert that reparsing a file requires. Anything whose body
-    # actually changed fails the body-hash check and is queued afresh.
-    touched = sorted(changed | removed)
-    summary_snapshot = store.snapshot_summaries(touched)
-    edge_summary_snapshot = store.snapshot_edge_summaries(touched)
-    store.forget_files(touched)
+    # One transaction: a run that dies half-way must leave the previous index,
+    # not the deletions without the insertions meant to replace them. (Closing
+    # the store commits, so the rollback has to happen here.)
+    try:
+        # Summaries are the expensive part of the map, so carry them across the
+        # delete-and-reinsert that reparsing a file requires. Anything whose body
+        # actually changed fails the body-hash check and is queued afresh.
+        touched = sorted(changed | removed)
+        summary_snapshot = store.snapshot_summaries(touched)
+        flow_snapshot = store.snapshot_flow_summaries(touched)
+        edge_summary_snapshot = store.snapshot_edge_summaries(touched)
+        store.forget_files(touched)
 
-    for pf in parsed:
-        rel = pf.file_path
-        if rel not in current:
-            continue
-        path, digest = current[rel]
-        store.record_file(
-            path=rel, language=pf.language, module_fqn=module_fqn_map[rel],
-            content_hash=digest, loc=len(_read_lines(path)), parse_error=pf.parse_error,
-        )
+        for pf in parsed:
+            rel = pf.file_path
+            if rel not in current:
+                continue
+            path, digest = current[rel]
+            store.record_file(
+                path=rel, language=pf.language, module_fqn=module_fqn_map[rel],
+                content_hash=digest, loc=len(_read_lines(path)), parse_error=pf.parse_error,
+            )
 
-    report.nodes = store.upsert_nodes(nodes.values())
-    report.edges = store.upsert_edges(edges.values())
-    report.summaries_kept = store.restore_summaries(summary_snapshot)
-    store.restore_edge_summaries(edge_summary_snapshot)
-    store.recompute_degrees()
+        report.nodes = store.upsert_nodes(nodes.values())
+        report.edges = store.upsert_edges(edges.values())
+        store.put_flow_sites(sites)
+        _write_outlines(store, nodes, sites, flow_snapshot)
+        report.summaries_kept = store.restore_summaries(summary_snapshot)
+        store.restore_edge_summaries(edge_summary_snapshot)
+        store.recompute_degrees()
 
-    # Fingerprints need the finished edge picture, so they come last.
-    store.set_fingerprints(_fingerprints(store, nodes, edges))
+        # Fingerprints need the finished edge picture, so they come last.
+        store.set_fingerprints(_fingerprints(store, nodes, edges))
 
-    # Docstrings are a free summary tier; applying them here means a freshly
-    # indexed repo is readable before any LLM pass is run.
-    from .summarize import apply_docstring_summaries
+        # Docstrings are a free summary tier; applying them here means a freshly
+        # indexed repo is readable before any LLM pass is run.
+        from .summarize import apply_docstring_summaries
 
-    apply_docstring_summaries(store)
+        apply_docstring_summaries(store, commit=False)
 
-    store.set_meta("indexed_at", str(time.time()))
-    store.commit()
+        say("building hierarchy")
+        build_hierarchy(store, repo_root, commit=False)
+
+        store.set_meta("indexed_at", str(time.time()))
+        store.commit()
+
+    except BaseException:
+        store.conn.rollback()
+        raise
 
     for edge in edges.values():
         report.edge_kinds[edge.kind] = report.edge_kinds.get(edge.kind, 0) + 1
@@ -394,6 +440,45 @@ def _fingerprints(
         ))
         for node_id, node in nodes.items()
     ]
+
+
+def _drop_unresolvable_reads(pf: ParsedFile) -> None:
+    """Keep only the identifier reads that could become a READS edge.
+
+    The parser records every identifier read inside a function: about twice as
+    many records as there are calls, and the bulk of indexing memory. A read
+    crosses a module boundary only through a name this file imported (or a
+    module-level alias of one), so the rest can go before the next file is
+    parsed. A star import brings in names this file doesn't list, so such files
+    keep everything.
+    """
+    if any(imp.imported_name == "*" for imp in pf.imports):
+        return
+    names = {(imp.alias or imp.imported_name or imp.module).split(".")[0] for imp in pf.imports}
+    names.update(alias for alias, _ in pf.top_level_aliases)
+    pf.variable_refs = [ref for ref in pf.variable_refs if ref.name.split(".")[0] in names]
+
+
+def _write_outlines(store: GraphStore, nodes: dict[str, Node], sites: list,
+                    written: dict[str, tuple[str, str, str]]) -> None:
+    """Heuristic step lists for the functions just parsed.
+
+    A step list written by an LLM or an agent (*written*, snapshotted before the
+    file's nodes were replaced) stands while the function's body is unchanged;
+    otherwise the heuristic outline takes its place.
+    """
+    by_src: dict[str, list] = {}
+    for site in sites:
+        by_src.setdefault(site.src, []).append(site)
+    for node_id, node in nodes.items():
+        if node.kind != "function":
+            continue
+        text, source, body_hash = written.get(node_id, (None, None, None))
+        if text and body_hash == node.body_hash:
+            store.set_flow_summary(node_id, text, source, body_hash)
+            continue
+        store.set_flow_summary(node_id, outline(by_src.get(node_id, [])), "heuristic",
+                               node.body_hash)
 
 
 def _read_lines(path: Path) -> list[str]:

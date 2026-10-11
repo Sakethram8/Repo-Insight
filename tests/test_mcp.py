@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -131,3 +132,69 @@ class TestAgentWorkflow:
     def test_reindex_reports_what_changed(self, service):
         result = dispatch("reindex", {}, service)
         assert result["files_unchanged"] > 0
+
+
+class TestStdioServer:
+    """Start the real server over stdio, as an agent would.
+
+    Everything above calls dispatch() directly, which cannot notice a change in
+    the MCP SDK's server API. This test can.
+    """
+
+    def test_server_answers_a_real_client(self, indexed, sample_repo):
+        import asyncio
+        import sys
+
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "repo_insight.mcp", "--repo", str(sample_repo)],
+        )
+
+        async def exchange() -> tuple[set[str], dict]:
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    call = await session.call_tool("get_node", {"fqn": "app.auth.login"})
+                    return {t.name for t in tools.tools}, json.loads(call.content[0].text)
+
+        names, node = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
+        assert names == {tool["name"] for tool in TOOL_DEFINITIONS}
+        assert node["fqn"] == "app.auth.login"
+
+    def test_a_fresh_repository_works_with_no_repo_setting_and_no_index(self, git_repo):
+        """What a user-scope registration looks like: the agent starts the server in
+        the project, with no --repo, and nobody has run `repo-insight index`."""
+        import asyncio
+        import sys
+
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        from repo_insight.store import store_path
+
+        assert not store_path(git_repo).exists()
+        params = StdioServerParameters(
+            command=sys.executable, args=["-m", "repo_insight.mcp"], cwd=str(git_repo),
+            env={**os.environ, "REPO_INSIGHT_EMBED_BACKEND": "none"},
+        )
+
+        async def exchange():
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    init = await session.initialize()
+                    tools = await session.list_tools()
+                    call = await session.call_tool("search_code", {"query": "authenticate"})
+                    missing = await session.call_tool("get_node", {"fqn": "no_such_thing"})
+                    return init, tools, call, missing
+
+        init, tools, call, missing = asyncio.run(asyncio.wait_for(exchange(), timeout=60))
+        assert missing.is_error and "not in the index" in missing.content[0].text
+        assert "search_code" in init.instructions
+        assert all("repo" in tool.input_schema["properties"] for tool in tools.tools)
+        assert not call.is_error
+        assert json.loads(call.content[0].text)["results"][0]["fqn"] == "app.auth.login"
+        assert store_path(git_repo).exists()

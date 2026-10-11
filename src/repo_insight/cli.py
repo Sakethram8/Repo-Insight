@@ -1,17 +1,22 @@
 # cli.py
 """Command line interface.
 
+    repo-insight init [path]         set up: index, register with agents, choose summaries
+    repo-insight doctor [path]       what is working, what isn't, and how to fix it
     repo-insight index [path]        build or refresh the map
-    repo-insight summarize [path]    write summaries with an LLM
+    repo-insight summarize [path]    write summaries with a model you choose
+    repo-insight config get|set      read or change settings
     repo-insight search QUERY        hybrid search over the map
     repo-insight show FQN            one node, its summary and relationships
+    repo-insight browse [path]       walk the map: repo → folders → modules → symbols
     repo-insight map [module]        architecture overview
     repo-insight flow FQN            what data moves in and out
     repo-insight impact [ref]        what the current diff puts at risk
     repo-insight ui [path]           build and open the interactive map
     repo-insight serve [path]        run the MCP server over stdio
     repo-insight status [path]       what is indexed
-    repo-insight install-mcp         print MCP config for your coding agent
+    repo-insight connect [path]      register the MCP server with your coding agents
+    repo-insight install-mcp         print MCP config for any other client
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import webbrowser
 from pathlib import Path
@@ -30,8 +36,9 @@ from .indexer import index_repository
 from .mcp import RepoInsightService, dispatch
 from .search import Searcher
 from .store import GraphStore, StoreError, store_path
-from .summarize import estimate_cost, summarize_repository
-from .summarize.llm import DEFAULT_ANTHROPIC_MODEL, get_summary_backend
+from .summarize import LEVELS, estimate_plan, summarize_repository
+from .summarize.llm import DEFAULT_ANTHROPIC_MODEL
+from .summarize.modes import MODES, PROVIDERS, build_backend, load_settings
 
 _COLOR = sys.stdout.isatty() and os.getenv("NO_COLOR") is None
 
@@ -72,6 +79,33 @@ def _open_store(path: str | Path) -> GraphStore:
 # ---------------------------------------------------------------------------
 
 
+def cmd_init(args: argparse.Namespace) -> int:
+    from .init import run_init
+
+    return run_init(_repo(args).resolve(), yes=args.yes, agents=args.agents,
+                    summaries=args.summaries, model=args.model, rebuild=args.rebuild,
+                    progress=_progress)
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from .init import diagnose
+
+    root = _repo(args).resolve()
+    print(bold(str(root)))
+    problems = 0
+    for check in diagnose(root):
+        mark = green("✓") if check.ok else yellow("!")
+        print(f"  {mark} {check.title:16} {check.detail}")
+        if check.fix and not check.ok:
+            print(dim(f"      fix: {check.fix}"))
+        elif check.fix:
+            print(dim(f"      {check.fix}"))
+        problems += not check.ok
+    print(("\n  " + green("all good")) if not problems else
+          f"\n  {yellow(str(problems))} to look at")
+    return 1 if problems else 0
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     root = _repo(args).resolve()
     print(bold(f"Indexing {root}"))
@@ -95,53 +129,262 @@ def cmd_index(args: argparse.Namespace) -> int:
                       "or set REPO_INSIGHT_EMBED_URL; keyword search still works"))
 
     if args.summarize:
-        args.limit = args.limit
         _run_summarize(store, root, args)
 
     store.close()
     return 0
 
 
-def _run_summarize(store: GraphStore, root: Path, args: argparse.Namespace) -> None:
-    model = args.model or os.getenv("REPO_INSIGHT_SUMMARY_MODEL") or DEFAULT_ANTHROPIC_MODEL
-    rewrite = getattr(args, "rewrite_docstrings", False)
-    estimate = estimate_cost(store, root, model, limit=args.limit,
-                             include_documented=rewrite)
-    if estimate["pending_nodes"] == 0:
-        print(dim("  all summaries are current"))
-        return
+def _run_summarize(store: GraphStore, root: Path, args: argparse.Namespace) -> int:
+    levels = tuple(args.levels.split(",")) if getattr(args, "levels", None) else LEVELS
+    unknown = set(levels) - set(LEVELS)
+    if unknown:
+        print(yellow(f"! unknown level(s): {', '.join(sorted(unknown))} (choose {', '.join(LEVELS)})"))
+        return 2
+    if getattr(args, "no_edges", False):
+        levels = tuple(level for level in levels if level != "edges")
 
-    cost = estimate["estimated_cost_usd"]
-    price = f", about ${cost:.2f}" if cost else ""
-    print(f"  {estimate['pending_nodes']} nodes need summaries "
-          f"(~{estimate['estimated_input_tokens']:,} input tokens{price} with {model})")
+    settings = load_settings(root, mode=args.mode, provider=getattr(args, "provider", None),
+                             model=args.model, max_cost_usd=getattr(args, "max_cost", None))
+    rewrite = getattr(args, "rewrite_docstrings", False)
+    lowconf = getattr(args, "retry_lowconf", False)
+    model = settings.effective_model
+    if settings.mode == "agent":
+        levels = tuple(level for level in levels if level != "edges")   # agents write nodes only
+    plan = estimate_plan(store, root, model, limit=args.limit, include_documented=rewrite,
+                         include_lowconf=lowconf, levels=levels)
+
+    if plan["items"] == 0:
+        print(dim("  all summaries are current"))
+        return 0
+    _print_plan(plan, "your coding agent" if settings.mode == "agent" else None)
 
     if getattr(args, "dry_run", False):
         print(dim("  dry run — nothing sent"))
-        return
+        return 0
+    if settings.mode == "agent":
+        return _agent_mode_guidance(root)
+    if settings.mode == "local":
+        return _run_local(store, root, args, settings, levels, plan)
 
-    backend = get_summary_backend(model=args.model)
+    backend, problem = build_backend(settings)
     if backend is None:
-        print(yellow("  no LLM backend configured."))
-        print(dim("    Anthropic:  export ANTHROPIC_API_KEY=...   (model: "
-                  f"{DEFAULT_ANTHROPIC_MODEL}; cheaper: --model claude-haiku-4-5)"))
-        print(dim("    Local:      export REPO_INSIGHT_SUMMARY_URL=http://localhost:11434/v1 "
-                  "REPO_INSIGHT_SUMMARY_MODEL=qwen2.5-coder"))
-        return
+        if settings.mode is None:
+            print(yellow("  no summary mode chosen, so nothing was sent."))
+            print(dim("    --mode api     a hosted model (default provider anthropic, model "
+                      f"{DEFAULT_ANTHROPIC_MODEL}; e.g. --model claude-haiku-4-5)"))
+            print(dim("    --mode local   a model server on this machine (summaries.local.url)"))
+            print(dim("    --mode off     docstrings and generated outlines only"))
+            print(dim("    save a choice: repo-insight config set summaries.mode api"))
+            return 0
+        print(yellow(f"  {problem}"))
+        return 0 if settings.mode == "off" else 1
+
+    cost = plan["estimated_cost_usd"]
+    if cost is not None and cost > settings.max_cost_usd:
+        print(yellow(f"  estimated ${cost:.2f} is over the ${settings.max_cost_usd:.2f} cap — "
+                     "nothing sent."))
+        print(dim("    raise it with --max-cost, or set summaries.max_cost_usd; narrow the run "
+                  "with --limit or --levels"))
+        return 1
+    if cost is None:
+        print(dim(f"  no price known for {backend.model}; the cost cap can't be checked"))
 
     report = summarize_repository(store, root, backend, limit=args.limit,
-                                  include_edges=not getattr(args, "no_edges", False),
-                                  include_documented=rewrite, progress=_progress)
+                                  include_edges="edges" in levels, include_documented=rewrite,
+                                  include_lowconf=lowconf, levels=levels,
+                                  max_cost_usd=settings.max_cost_usd, progress=_progress)
     print(green("✓ ") + report.summary_line())
+    if report.stopped:
+        print(yellow(f"  stopped early: {report.stopped}"))
     for error in report.errors[:3]:
         print(yellow(f"  ! {error}"))
+    return 1 if report.stopped else 0
+
+
+def _run_local(store: GraphStore, root: Path, args: argparse.Namespace, settings, levels,
+               plan: dict) -> int:
+    """A model on this machine: pick one that fits, load it, measure it, then run.
+
+    A GPU the runtime can see is not always one that can run the model. When the
+    first real-sized request crashes it, the run carries on with the CPU, once.
+    """
+    from .compute import estimate_minutes
+    from .summarize.llm import BackendError
+    from .summarize.local import is_gpu_crash, local_backend, measure_rate, plan_local
+
+    for attempt in ("first", "after a GPU crash"):
+        try:
+            local, problem = plan_local(settings, runtime=settings.runtime)
+        except BackendError as exc:
+            print(yellow(f"  {exc}"))
+            return 1
+        if local is None:
+            print(yellow(f"  {problem}"))
+            return 1
+
+        print(f"  {local.detail}")
+        size = f"{local.download_gb:.1f} GB to download" + (
+            ", unless Ollama already has it" if "will be started" in local.detail else "")
+        print(f"  model: {cyan(local.model)}"
+              + (dim(f"  ({size})") if local.needs_download and local.download_gb else ""))
+        if local.needs_download and not getattr(args, "yes", False) and not _confirm(
+                f"  download {local.model}?"):
+            print(dim("  nothing downloaded"))
+            return 1
+
+        try:
+            with local_backend(local, settings, progress=_progress,
+                               log_dir=store.db_path.parent / "logs") as backend:
+                rate = measure_rate(backend)
+                minutes = estimate_minutes(plan["input_tokens"], plan["output_tokens"], rate)
+                print(f"  measured speed puts this run at about {bold(f'{minutes:.0f} minutes')}")
+                if minutes > settings.max_minutes and not getattr(args, "yes", False):
+                    print(yellow(f"  that is over the {settings.max_minutes:.0f}-minute limit — "
+                                 "nothing written."))
+                    print(dim("    run it anyway with --yes, narrow it with --levels or --limit, "
+                              "or raise summaries.local.max_minutes"))
+                    return 1
+                report = summarize_repository(store, root, backend, limit=args.limit,
+                                              include_edges="edges" in levels,
+                                              include_documented=getattr(args, "rewrite_docstrings", False),
+                                              include_lowconf=getattr(args, "retry_lowconf", False),
+                                              levels=levels, progress=_progress)
+        except BackendError as exc:
+            # Whether it was the probe or the fortieth batch: what was written so far
+            # is kept, and the second pass picks up only what is still missing.
+            if attempt == "first" and not local.cpu_only and is_gpu_crash(exc):
+                _remember_gpu_off(settings, exc)
+                continue
+            print(yellow(f"  {exc}"))
+            return 1
+        print(green("✓ ") + report.summary_line())
+        if attempt == "first" and not local.cpu_only and is_gpu_crash(report.stopped or ""):
+            _remember_gpu_off(settings, report.stopped)   # part-way through: the rest goes to the CPU
+            continue
+        for error in report.errors[:3]:
+            print(yellow(f"  ! {error}"))
+        return 1 if report.stopped else 0
+    return 1
+
+
+def _remember_gpu_off(settings, error: Exception | str) -> None:
+    """Carry on without the GPU, and write that down: crashing the driver again on
+    every later run would help nobody."""
+    from .config import ConfigError, set_value, user_config_path
+
+    found = re.search(r'"message":\s*"([^"]+)"', str(error))
+    reason = (found.group(1) if found else str(error)).strip()
+    reason = re.sub(r",? ?check ollama server logs for details", "", reason)
+    print(yellow(f"  the GPU could not run the model ({reason[:200]})"))
+    settings.gpu = "off"
+    path = user_config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        set_value(path, "summaries.local.gpu", "off")
+        print(f"  carrying on with the CPU, and remembering it: summaries.local.gpu = off in {path}")
+        print(dim("    to try the GPU again: repo-insight config set --user summaries.local.gpu auto"))
+    except (OSError, ConfigError) as exc:
+        print(f"  carrying on with the CPU {dim(f'(could not save that: {exc})')}")
+
+
+def _confirm(question: str) -> bool:
+    if not sys.stdin.isatty():
+        print(dim(f"{question} needs --yes when not run interactively"))
+        return False
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def _agent_mode_guidance(root: Path) -> int:
+    """In agent mode the agent does the writing, so say how to start it there."""
+    from .agents import connectors
+    from .config import load_config
+
+    print(dim("  it spends its own tokens: roughly the estimate above."))
+    saved = load_config(root).get("summaries.mode") == "agent"
+    if not saved:
+        print(yellow("  the MCP server only offers the summary tools when agent mode is saved:"))
+        print(f"    repo-insight config set summaries.mode agent")
+        print(dim("  then restart your agent's MCP server (in Claude Code: /mcp)."))
+
+    registered = [c for c in connectors()
+                  if any(c.registered(scope, root) for scope in c.scopes)]
+    print(bold("\n  to start"))
+    ask = ('ask your agent: "Use the repo-insight summary_work and submit_summaries tools to '
+           'write the code map\'s summaries."')
+    for connector in registered:
+        if connector.id == "claude":
+            print(f"    {connector.display_name:12} /mcp__repo-insight__summarize_repo")
+        else:
+            print(f"    {connector.display_name:12} {ask}")
+    if not registered:
+        print(f"    {ask}")
+        print(dim("    (no agent has repo-insight registered yet: repo-insight connect)"))
+    return 0 if saved else 1
+
+
+def _print_plan(plan: dict, writer: Optional[str] = None) -> None:
+    labels = {"symbols": "functions and classes", "edges": "relationships",
+              "modules": "modules", "folders": "folders", "repo": "repository"}
+    writer = writer or plan["model"] or "the chosen model"
+    print(f"  to summarize with {writer}:")
+    for level, info in plan["levels"].items():
+        if not info["items"]:
+            continue
+        if level == "symbols":
+            if info["summaries"]:
+                print(f"    {info['summaries']:>6} {labels[level]}")
+            if info["with_flow"]:
+                print(f"    {info['with_flow']:>6} step lists")
+            continue
+        print(f"    {info['items']:>6} {labels[level]}")
+    cost = plan["estimated_cost_usd"]
+    money = f", about ${cost:.2f}" if cost is not None else ""
+    print(dim(f"    ~{plan['input_tokens']:,} input / ~{plan['output_tokens']:,} output tokens{money}"
+              " (thinking tokens not included)"))
 
 
 def cmd_summarize(args: argparse.Namespace) -> int:
     root = _repo(args).resolve()
     store = _open_store(root)
-    _run_summarize(store, root, args)
-    store.close()
+    try:
+        return _run_summarize(store, root, args)
+    finally:
+        store.close()
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    from .config import ConfigError, load_config, project_config_path, set_value, user_config_path
+
+    root = _repo(args).resolve()
+    if args.action == "get":
+        config = load_config(root)
+        value = config.get(args.key) if args.key else config.data
+        print(json.dumps(value, indent=2) if isinstance(value, dict) else
+              ("" if value is None else value))
+        return 0 if value is not None else 1
+    if args.value is None:
+        print(yellow("! set needs a value"), file=sys.stderr)
+        return 2
+    target = user_config_path() if args.user else project_config_path(root)
+    value: object = args.value
+    for convert in (int, float):
+        try:
+            value = convert(args.value)
+            break
+        except ValueError:
+            continue
+    if args.value.lower() in ("true", "false"):
+        value = args.value.lower() == "true"
+    try:
+        set_value(target, args.key, value)
+    except ConfigError as exc:
+        print(yellow(f"! {exc}"), file=sys.stderr)
+        return 2
+    print(green("✓ ") + f"{args.key} = {value!r}  {dim(str(target))}")
     return 0
 
 
@@ -203,6 +446,43 @@ def cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_browse(args: argparse.Namespace) -> int:
+    service = RepoInsightService(_repo(args))
+    arguments = {"limit": args.limit}
+    if args.target:
+        arguments["path"] = args.target
+    result = dispatch("browse", arguments, service)
+    if "error" in result:
+        print(yellow(result["error"]))
+        for candidate in result.get("did_you_mean", []):
+            print(dim(f"   did you mean: {candidate}"))
+        return 1
+
+    print(bold(result["breadcrumb"]) + (dim(f"   {result['file']}") if result.get("file") else ""))
+    if result.get("summary"):
+        print(f"  {result['summary']}")
+    for kid in result["children"]:
+        label = {"directory": cyan(kid["name"] + "/"), "module": cyan(kid["name"]),
+                 "class": green("class ") + kid["name"]}.get(kid["kind"], kid.get("signature", kid["name"]))
+        extras = []
+        if kid.get("children"):
+            extras.append(f"{kid['children']} items")
+        if kid.get("callers"):
+            extras.append(f"{kid['callers']} callers")
+        print(f"  {label}   {dim(' · '.join(extras))}")
+        if kid.get("summary"):
+            print(dim(f"      {kid['summary']}"))
+    if result.get("more_children"):
+        print(dim(f"  … {result['more_children']} more (--limit)"))
+    for label, key in (("depends on", "depends_on"), ("used by", "used_by")):
+        links = result.get(key)
+        if links:
+            print(dim(f"  {label}: ") + ", ".join(
+                link["name"] + (dim(f" ×{link['weight']}") if link.get("weight") else "")
+                for link in links))
+    return 0
+
+
 def cmd_flow(args: argparse.Namespace) -> int:
     service = RepoInsightService(_repo(args))
     result = dispatch("data_flow", {"fqn": args.fqn}, service)
@@ -212,6 +492,26 @@ def cmd_flow(args: argparse.Namespace) -> int:
     print(bold(result["fqn"]))
     if result.get("summary"):
         print(f"  {result['summary']}")
+
+    logic = dispatch("logic_flow", {"fqn": result["fqn"]}, service)
+    if "steps" in logic and logic["steps"]:
+        if logic.get("flow"):
+            print(f"  {dim(logic['flow'])}")
+        print(bold("\n  steps") + dim("  (source order)"))
+        for step in logic["steps"]:
+            what = step.get("target") or ("return " + (step.get("returns") or "")).strip()
+            when = []
+            if step.get("guard"):
+                when.append("if " + step["guard"])
+            if step.get("handler"):
+                when.append("on " + step["handler"])
+            when.extend(c for c in step.get("context", []) if c not in ("handler",))
+            if step.get("deferred"):
+                when.append("deferred")
+            marker = "await " if step.get("await") else ""
+            print(f"  {step['seq']:>3} {step['kind']:13} {marker}{what}"
+                  + (f"  {yellow('[' + '; '.join(when) + ']')}" if when else ""))
+        print(bold("\n  data"))
     for label in ("accepts", "reads", "mutates", "returns", "raises"):
         entries = result.get(label) or []
         for entry in entries:
@@ -311,30 +611,127 @@ def cmd_ui(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     from .mcp import serve
 
-    root = _repo(args)
-    if not store_path(root).exists():
-        print(yellow(f"! no index at {root} — run: repo-insight index {root}"), file=sys.stderr)
-        return 1
-    serve(root)
+    # The server builds the index itself on first use.
+    serve(_repo(args))
     return 0
+
+
+def cmd_connect(args: argparse.Namespace) -> int:
+    from .agents import ServerSpec, connectors, get_connector
+    from .config import ConfigError, load_config
+
+    root = _repo(args).resolve()
+    try:
+        chosen = [get_connector(name) for name in args.agent] if args.agent else None
+        preferred = args.scope or load_config(root).get("agents.scope")
+    except (KeyError, ConfigError) as exc:
+        print(yellow(f"! {exc.args[0]}"), file=sys.stderr)
+        return 2
+    if preferred not in (None, "project", "user"):
+        print(yellow(f"! agents.scope must be 'project' or 'user', not '{preferred}'"),
+              file=sys.stderr)
+        return 2
+
+    if args.list:
+        _list_agents(chosen or connectors(), root)
+        return 0
+
+    if chosen is None:
+        chosen = [connector for connector in connectors() if connector.detect().installed]
+        if not chosen:
+            print(yellow("! no supported coding agent found") + dim(
+                "  (claude, codex, cursor, vscode, gemini, windsurf)"))
+            print(dim("  Name one with --agent, or give any other MCP client this config:\n"))
+            _print_generic(root)
+            return 1
+
+    spec = ServerSpec.local()
+    failures = 0
+    for connector in chosen:
+        scope = preferred if preferred in connector.scopes else connector.default_scope
+        try:
+            if args.remove:
+                outcome = connector.remove(scope, root, dry_run=args.dry_run)
+            else:
+                outcome = connector.install(spec, scope, root, dry_run=args.dry_run)
+        except OSError as exc:
+            print(yellow(f"✗ {connector.display_name}: {exc}"))
+            failures += 1
+            continue
+        if preferred and scope != preferred:
+            outcome.notes.insert(0, f"{connector.display_name} has no {preferred} scope; "
+                                    f"used {scope}")
+        _report(connector.display_name, outcome, root)
+        failures += not outcome.ok
+
+    if not args.remove and not args.dry_run and not store_path(root).exists():
+        print(dim(f"\n  The index is built on first use. To have it ready now: "
+                  f"repo-insight index {root}"))
+    return 1 if failures else 0
+
+
+_ACTION_MARKS = {
+    "created": ("✓", green), "updated": ("✓", green), "removed": ("✓", green),
+    "unchanged": ("=", dim), "absent": ("=", dim),
+    "manual": ("!", yellow), "failed": ("✗", yellow),
+}
+_WOULD = {"created": "would create", "updated": "would update", "removed": "would remove"}
+
+
+def _report(name: str, outcome, root: Path) -> None:
+    mark, color = _ACTION_MARKS.get(outcome.action, ("?", dim))
+    action = _WOULD.get(outcome.action, outcome.action) if outcome.dry_run else outcome.action
+    print(f"{color(mark)} {name:12} {color(f'{action:13}')} "
+          f"{_short_path(outcome.target, root)}  {dim('(' + outcome.scope + ')')}")
+    for note in outcome.notes:
+        print(dim(f"    {note}"))
+    if outcome.snippet:
+        print(dim("    add this yourself:"))
+        print("\n".join("      " + line for line in outcome.snippet.splitlines()))
+    if outcome.dry_run and outcome.diff:
+        print("\n".join("    " + line for line in outcome.diff.rstrip().splitlines()))
+
+
+def _short_path(target: str, root: Path) -> str:
+    """A config path relative to the repo or home; commands are shown as they are."""
+    path = Path(target)
+    if not path.is_absolute():
+        return target
+    for base, prefix in ((root, ""), (Path.home(), "~/")):
+        try:
+            return prefix + str(path.relative_to(base))
+        except ValueError:
+            continue
+    return target
+
+
+def _list_agents(chosen, root: Path) -> None:
+    print(bold(f"{'agent':12}  {'installed':9}  {'project':10}  user"))
+    for connector in chosen:
+        cells = []
+        for scope in ("project", "user"):
+            if scope not in connector.scopes:
+                cells.append("n/a")
+            else:
+                cells.append("registered" if connector.registered(scope, root) else "·")
+        installed = "yes" if connector.detect().installed else "no"
+        print(f"{connector.display_name:12}  {installed:9}  {cells[0]:10}  {cells[1]}")
+
+
+def _print_generic(root: Path) -> None:
+    from .agents import ServerSpec, generic_snippets
+
+    snippets = generic_snippets(ServerSpec.local(root))
+    print(snippets["json"])
+    print(dim("\nor, for clients configured in TOML (Codex):\n"))
+    print(snippets["toml"])
 
 
 def cmd_install_mcp(args: argparse.Namespace) -> int:
     root = _repo(args).resolve()
-    executable = sys.executable
-    config = {
-        "mcpServers": {
-            "repo-insight": {
-                "command": executable,
-                "args": ["-m", "repo_insight.mcp", "--repo", str(root)],
-            }
-        }
-    }
     print(bold("MCP configuration"))
-    print(json.dumps(config, indent=2))
-    print(dim("\nClaude Code:  save as .mcp.json in your project root"))
-    print(dim("Codex:        add to ~/.codex/config.toml as an MCP server entry"))
-    print(dim("Any client:   command above speaks MCP over stdio"))
+    _print_generic(root)
+    print(dim("\nTo write it into your agents' config: repo-insight connect"))
     return 0
 
 
@@ -358,20 +755,52 @@ def build_parser() -> argparse.ArgumentParser:
         sub.set_defaults(func=func)
         return sub
 
+    init_parser = add("init", "set up this repository for your coding agents", cmd_init)
+    init_parser.add_argument("--yes", "-y", action="store_true",
+                             help="take the defaults; ask nothing")
+    init_parser.add_argument("--agents", metavar="LIST",
+                             help="comma-separated agents to register, or '' for none "
+                                  "(default: every one found)")
+    init_parser.add_argument("--summaries", choices=MODES, help="who writes summaries")
+    init_parser.add_argument("--model", help="summary model, for --summaries api")
+    init_parser.add_argument("--rebuild", action="store_true", help="discard any existing index")
+
+    add("doctor", "what is working, what isn't, and how to fix it", cmd_doctor)
+
     index_parser = add("index", "build or refresh the map", cmd_index)
     index_parser.add_argument("--rebuild", action="store_true", help="discard and rebuild")
     index_parser.add_argument("--no-embed", action="store_true", help="skip embeddings")
-    index_parser.add_argument("--summarize", action="store_true", help="run the LLM pass too")
-    index_parser.add_argument("--model", help="summary model")
-    index_parser.add_argument("--limit", type=int, help="max nodes to summarize")
+    index_parser.add_argument("--summarize", action="store_true",
+                              help="then summarize, as `summarize` would")
 
-    summarize_parser = add("summarize", "write summaries with an LLM", cmd_summarize)
-    summarize_parser.add_argument("--model", help=f"default {DEFAULT_ANTHROPIC_MODEL}")
-    summarize_parser.add_argument("--limit", type=int, help="max nodes")
+    summarize_parser = add("summarize", "write summaries with a model you choose", cmd_summarize)
+    for sub in (index_parser, summarize_parser):
+        sub.add_argument("--mode", choices=MODES,
+                         help="who writes summaries (default: summaries.mode; unset sends nothing)")
+        sub.add_argument("--provider", choices=PROVIDERS, help="for --mode api (default anthropic)")
+        sub.add_argument("--model", help=f"model id (api/anthropic default {DEFAULT_ANTHROPIC_MODEL})")
+        sub.add_argument("--max-cost", type=float, metavar="USD",
+                         help="refuse runs estimated above this (default summaries.max_cost_usd, 5)")
+        sub.add_argument("--limit", type=int, help="max functions and classes")
+        sub.add_argument("--levels", metavar="LIST",
+                         help="comma-separated: " + ",".join(LEVELS) + " (default: all)")
     summarize_parser.add_argument("--dry-run", action="store_true", help="estimate cost only")
     summarize_parser.add_argument("--no-edges", action="store_true", help="skip edge summaries")
     summarize_parser.add_argument("--rewrite-docstrings", action="store_true",
-                                  help="also re-summarize nodes whose summary came from a docstring")
+                                  help="also re-summarize what currently comes from a docstring")
+    summarize_parser.add_argument("--retry-lowconf", action="store_true",
+                                  help="also redo summaries stored as low-confidence")
+    for sub in (index_parser, summarize_parser):
+        sub.add_argument("--yes", "-y", action="store_true",
+                         help="don't ask before downloading a model or exceeding the time limit")
+
+    config_parser = subparsers.add_parser("config", help="read or change settings")
+    config_parser.add_argument("action", choices=["get", "set"])
+    config_parser.add_argument("key", nargs="?", help="dotted key, e.g. summaries.mode")
+    config_parser.add_argument("value", nargs="?")
+    config_parser.add_argument("--user", action="store_true",
+                               help="write the user config instead of this repo's")
+    config_parser.set_defaults(func=cmd_config)
 
     search_parser = subparsers.add_parser("search", help="hybrid search over the map")
     search_parser.add_argument("query")
@@ -384,6 +813,13 @@ def build_parser() -> argparse.ArgumentParser:
     show_parser.add_argument("fqn")
     show_parser.add_argument("--source", action="store_true", help="print the code instead")
     show_parser.set_defaults(func=cmd_show)
+
+    browse_parser = subparsers.add_parser(
+        "browse", help="walk the map: repo → folders → modules → symbols")
+    browse_parser.add_argument("target", nargs="?",
+                               help="folder or file path, or a module/class name (default: root)")
+    browse_parser.add_argument("--limit", type=int, default=60)
+    browse_parser.set_defaults(func=cmd_browse)
 
     flow_parser = subparsers.add_parser("flow", help="what data moves in and out")
     flow_parser.add_argument("fqn")
@@ -406,7 +842,21 @@ def build_parser() -> argparse.ArgumentParser:
     ui_parser.add_argument("--no-open", action="store_true")
 
     add("serve", "run the MCP server over stdio", cmd_serve)
-    add("install-mcp", "print MCP config for your coding agent", cmd_install_mcp)
+    connect_parser = add("connect", "register the MCP server with your coding agents",
+                         cmd_connect)
+    connect_parser.add_argument("--agent", action="append", metavar="NAME",
+                                help="claude, codex, cursor, vscode, gemini or windsurf; "
+                                     "repeatable (default: every agent found)")
+    connect_parser.add_argument("--scope", choices=["project", "user"],
+                                help="project config in this repo, or user config for every "
+                                     "repo (default: agents.scope, else each agent's own)")
+    connect_parser.add_argument("--remove", action="store_true", help="unregister instead")
+    connect_parser.add_argument("--dry-run", action="store_true",
+                                help="show the changes without writing them")
+    connect_parser.add_argument("--list", action="store_true",
+                                help="show which agents are installed and registered")
+
+    add("install-mcp", "print MCP config for any other client", cmd_install_mcp)
 
     return parser
 

@@ -70,3 +70,88 @@ class TestHTML:
         html = build_viewer(indexed, tmp_path / "map.html").read_text()
         raw = html.split("const DATA = ", 1)[1].split(";\n", 1)[0]
         assert json.loads(raw)["nodes"]
+
+
+class TestFolders:
+    def test_folders_are_drawn_as_discs_around_their_modules(self, indexed):
+        payload = build_payload(indexed)
+        nodes = {n["id"]: n for n in payload["nodes"]}
+        app = nodes["dir:app"]
+        assert app["k"] == "directory" and app["r"] > 0 and app["c"] == 7
+        for module in ("app.auth", "app.db", "app.models"):
+            m = nodes[module]
+            assert ((m["x"] - app["x"]) ** 2 + (m["y"] - app["y"]) ** 2) ** 0.5 < app["r"]
+            assert m["p"] == "dir:app"
+        assert payload["stats"]["directories"] == 2
+
+    def test_a_folder_of_tests_counts_as_tests(self, indexed):
+        nodes = {n["id"]: n for n in build_payload(indexed)["nodes"]}
+        assert nodes["dir:tests"]["t"] == 1 and nodes["dir:app"]["t"] == 0
+
+    def test_folder_dependencies_carry_their_weight(self, indexed):
+        depends = [e for e in build_payload(indexed)["edges"] if e["k"] == "DEPENDS_ON"]
+        assert depends and depends[0]["s"] == "dir:tests" and depends[0]["n"] > 0
+
+    def test_folders_and_modules_survive_the_node_cap(self, indexed):
+        ids = {n["id"] for n in build_payload(indexed, max_nodes=1)["nodes"]}
+        assert {"dir:app", "dir:tests", "app.auth"} <= ids
+
+    def test_the_repo_root_is_not_drawn(self, indexed):
+        assert "<repo>" not in {n["id"] for n in build_payload(indexed)["nodes"]}
+
+
+class TestPacking:
+    """Folder layout: discs packed without overlap, compact even when flat and large."""
+
+    @staticmethod
+    def discs(count, links, seed=3):
+        import random
+
+        rng = random.Random(seed)
+        ids = [f"m{i}" for i in range(count)]
+        radii = {i: rng.uniform(20, 60) for i in ids}
+        weights = {tuple(sorted(rng.sample(ids, 2))): 1.0 for _ in range(links)}
+        return ids, radii, weights
+
+    def test_no_two_discs_overlap(self):
+        from repo_insight.viewer import GAP, _pack_discs
+
+        ids, radii, weights = self.discs(250, 600)
+        placed = _pack_discs(ids, radii, weights)
+        for i, a in enumerate(ids):
+            for b in ids[i + 1:]:
+                gap = ((placed[a][0] - placed[b][0]) ** 2 + (placed[a][1] - placed[b][1]) ** 2) ** 0.5
+                assert gap >= radii[a] + radii[b] + GAP - 1e-6
+
+    def test_a_large_flat_folder_stays_compact_and_fast(self):
+        import math
+        import time
+
+        from repo_insight.viewer import _pack_discs
+
+        ids, radii, weights = self.discs(600, 1500)
+        started = time.perf_counter()
+        placed = _pack_discs(ids, radii, weights)
+        assert time.perf_counter() - started < 5
+        extent = max(math.hypot(*placed[i]) + radii[i] for i in ids)
+        ideal = math.sqrt(sum(r * r for r in radii.values()) / 0.75)
+        assert extent < 1.6 * ideal
+
+    def test_connected_discs_end_up_closer_than_unconnected_ones(self):
+        import math
+
+        from repo_insight.viewer import _pack_discs
+
+        ids, radii, _ = self.discs(40, 0)
+        pairs = [("m0", "m1"), ("m2", "m3"), ("m4", "m5")]
+        placed = _pack_discs(ids, radii, {pair: 10.0 for pair in pairs})
+        dist = lambda a, b: math.hypot(placed[a][0] - placed[b][0], placed[a][1] - placed[b][1])
+        linked = sum(dist(a, b) for a, b in pairs) / len(pairs)
+        others = [dist(a, b) for a in ids for b in ids if a < b and (a, b) not in pairs]
+        assert linked < sum(others) / len(others)
+
+    def test_packing_is_deterministic(self):
+        from repo_insight.viewer import _pack_discs
+
+        ids, radii, weights = self.discs(80, 150)
+        assert _pack_discs(ids, radii, weights) == _pack_discs(list(reversed(ids)), radii, weights)

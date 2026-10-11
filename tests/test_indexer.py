@@ -118,6 +118,8 @@ class TestExternalReferences:
 
     def test_external_targets_do_not_become_nodes(self, indexed):
         for node in indexed.iter_nodes():
+            if node.kind == "repo":             # the root has no single file by design
+                continue
             assert node.file_path, f"{node.id} has no file — it is not real code"
 
 
@@ -176,3 +178,45 @@ class TestSourceLayouts:
         assert store.get_node("scripts.tool.run") is not None
         assert store.get_node("jobs.tool.run") is not None
         store.close()
+
+
+class TestWhichFoldersAreLeftOut:
+    """Found on Django: a blanket skip of every `migrations` folder removed the
+    whole migration framework (django/db/migrations) from the map, silently."""
+
+    @staticmethod
+    def _names(repo):
+        from repo_insight.parse import iter_source_files
+
+        return sorted(str(p.relative_to(repo)) for p in iter_source_files(repo))
+
+    @staticmethod
+    def _write(repo, *paths):
+        for path in paths:
+            target = repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("def f():\n    return 1\n")
+
+    def test_a_migrations_package_is_source_but_generated_migrations_are_not(self, tmp_path):
+        self._write(tmp_path, "framework/migrations/executor.py", "framework/migrations/operations/models.py",
+                    "app/migrations/0001_initial.py", "app/migrations/0002_add_field.py", "app/models.py")
+        assert self._names(tmp_path) == ["app/models.py", "framework/migrations/executor.py",
+                                         "framework/migrations/operations/models.py"]
+
+    def test_a_tracked_package_named_like_build_output_is_indexed(self, tmp_path):
+        import shutil
+        import subprocess
+
+        if not shutil.which("git"):
+            pytest.skip("git not available")
+        self._write(tmp_path, "src/build/env.py", "coverage/control.py", "dist/leftover.py",
+                    "node_modules/pkg/index.js", "app.py")
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "add", "src", "coverage", "app.py", "node_modules"], check=True)
+        # Tracked: the project says these are its own. `dist/` is untracked, so it is
+        # taken for build output; node_modules is never first-party, tracked or not.
+        assert self._names(tmp_path) == ["app.py", "coverage/control.py", "src/build/env.py"]
+
+    def test_without_git_the_usual_build_folders_are_left_out(self, tmp_path):
+        self._write(tmp_path, "build/lib/app.py", "dist/app.py", "venv/lib/x.py", "app.py")
+        assert self._names(tmp_path) == ["app.py"]
