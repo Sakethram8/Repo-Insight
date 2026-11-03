@@ -87,12 +87,13 @@ CREATE TABLE IF NOT EXISTS edges (
     in_loop        INTEGER DEFAULT 0,
     in_handler     INTEGER DEFAULT 0,
     PRIMARY KEY (src, dst, kind)
-);
+) WITHOUT ROWID;
+-- Stored in key order: the key is the lookup by source, so it needs no copy of its
+-- own (a rowid table kept one: 184 MB of Home Assistant's 1.4 GB map). Nothing is
+-- looked up by file: a file's edges go with its nodes.
 
-CREATE INDEX IF NOT EXISTS idx_edges_src  ON edges(src, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_dst  ON edges(dst, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
-CREATE INDEX IF NOT EXISTS idx_edges_file ON edges(file_path);
 
 -- Logic flow: every call, write, raise and conditional return inside a function,
 -- in source order, with the condition and blocks around it. Edges merge sites;
@@ -148,3 +149,65 @@ CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
     flow,
     tokenize = 'porter unicode61'
 );
+
+-- Entry points (where control arrives from outside the codebase) and exit points
+-- (where it leaves). Derived from the graph after every index run (boundaries.py).
+CREATE TABLE IF NOT EXISTS boundaries (
+    node_id   TEXT NOT NULL,       -- first-party function, class or module
+    direction TEXT NOT NULL,       -- entry | exit
+    kind      TEXT NOT NULL,       -- script | console | cli | route | handler | api | test,
+                                   -- or network | database | filesystem | process | output | library
+    target    TEXT NOT NULL DEFAULT '',   -- exits: what is called outside the repo
+    evidence  TEXT,                -- why, in the reader's terms
+    line      INTEGER DEFAULT 0,
+    PRIMARY KEY (node_id, direction, kind, target)
+);
+
+CREATE INDEX IF NOT EXISTS idx_boundaries_kind ON boundaries(direction, kind);
+
+-- The reading tree (reading_tree.py): the call graph as a dominator tree hanging
+-- from the entry points, in reading order. Derived; rebuilt after every index run.
+CREATE TABLE IF NOT EXISTS reading_tree (
+    node_id    TEXT PRIMARY KEY,   -- function or class
+    parent     TEXT,               -- dominator: every route here passes through it;
+                                   -- <root> for entry points, <shared>, <unreached>
+    read_order INTEGER,            -- position in a walk taking calls in source order
+    hops       INTEGER,            -- shortest distance from an entry point
+    via        TEXT,               -- the previous step on that shortest route
+    via_link   TEXT,               -- NULL: a call in the code; else how the step is implied
+                                   -- (constructor, override, dunder, by name = a guess …)
+    origin     TEXT,               -- the entry point that route starts at
+    subtree    INTEGER,            -- nodes in its part of the tree, itself included
+    role       TEXT,               -- the entry kind, "probable", or NULL
+    reason     TEXT                -- for probable entry points: why it looks unreached
+);
+
+CREATE INDEX IF NOT EXISTS idx_reading_tree_parent ON reading_tree(parent, read_order);
+CREATE INDEX IF NOT EXISTS idx_reading_tree_origin ON reading_tree(origin);
+
+-- Links the code implies but does not state (reading_tree.py): a class to its
+-- constructor, a base method to its overrides, an untyped `x.name()` call to the
+-- methods called `name` (a guess). Kept so a walk can follow them, labelled.
+CREATE TABLE IF NOT EXISTS tree_links (
+    src  TEXT NOT NULL,
+    dst  TEXT NOT NULL,
+    how  TEXT NOT NULL,           -- constructor | instance call | override | dunder |
+                                  -- by name | entry class method
+    ord  REAL,                    -- where it falls among src's calls
+    PRIMARY KEY (src, dst)
+);
+
+-- What each package __init__.py re-exports, so an unchanged one need not be re-read
+-- on every index run (Home Assistant has 2,900). `star` names the module a
+-- `from x import *` took the name from: the file is re-read when that module
+-- changes. A star that brought in nothing is kept with an empty alias, for the
+-- same reason.
+CREATE TABLE IF NOT EXISTS reexports (
+    path      TEXT NOT NULL,       -- the __init__.py
+    alias     TEXT NOT NULL,       -- package.Name
+    canonical TEXT NOT NULL,       -- module.Name
+    star      TEXT                 -- the star-imported module, or NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reexports_path ON reexports(path);
+CREATE INDEX IF NOT EXISTS idx_reexports_star ON reexports(star);

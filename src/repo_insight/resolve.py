@@ -22,9 +22,10 @@ Public API:
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 if TYPE_CHECKING:
     from .model import ParsedFile
@@ -67,12 +68,27 @@ def build_module_fqn_map(parsed_files: list["ParsedFile"],
 
 
 def find_package_dirs(file_paths: Iterable[str]) -> set[str]:
-    """Directories that are Python packages, i.e. that contain __init__.py."""
-    packages = set()
+    """Directories that are Python packages: those with an __init__.py, and folders
+    without one that sit inside a package (namespace packages, PEP 420).
+
+    Without the second kind, one missing __init__.py broke the chain and every module
+    below it got its path for a name: 412 of Sentry's modules became `src.sentry.…`
+    beside the `sentry.…` everything else imports, so calls into them looked external.
+    A folder outside any package keeps its path-based identity, as before."""
+    file_paths = [path.replace("\\", "/") for path in file_paths]
+    regular = {str(PurePosixPath(path).parent) for path in file_paths if path.endswith("__init__.py")}
+    packages = set(regular)
     for path in file_paths:
-        posix = path.replace("\\", "/")
-        if posix.endswith("__init__.py"):
-            packages.add(str(PurePosixPath(posix).parent))
+        if not path.endswith((".py", ".pyi")):
+            continue
+        parts = PurePosixPath(path).parent.parts
+        inside = False
+        for depth in range(1, len(parts) + 1):
+            folder = "/".join(parts[:depth])
+            if folder in regular:
+                inside = True
+            elif inside:
+                packages.add(folder)
     return packages
 
 
@@ -149,17 +165,18 @@ def remap_python_imports(
     if not alias:
         return
 
-    prefixes = sorted(alias, key=len, reverse=True)
+    # Longest aliased prefix first, found by walking up the dotted name: a handful of
+    # lookups per import. (Scanning every alias for every import was 465 million
+    # string comparisons on Sentry, whose src/ layout aliases all 8,000 modules.)
     for pf in parsed_files:
         if pf.language != "python":
             continue
         for imp in pf.imports:
-            if imp.module in alias:
-                imp.module = alias[imp.module]
-                continue
-            for prefix in prefixes:
-                if imp.module.startswith(prefix + "."):
-                    imp.module = alias[prefix] + imp.module[len(prefix):]
+            parts = imp.module.split(".")
+            for cut in range(len(parts), 0, -1):
+                prefix = ".".join(parts[:cut])
+                if prefix in alias:
+                    imp.module = ".".join([alias[prefix], *parts[cut:]])
                     break
 
 
@@ -174,20 +191,26 @@ _JS_CANDIDATE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 def resolve_js_imports(
     parsed_files: list["ParsedFile"],
     module_fqn_map: dict[str, str],
+    aliases: Optional[list] = None,
 ) -> None:
     """Rewrite JS/TS import specifiers into module FQNs, in place.
 
     `import { Database } from './db'` inside src/service.ts becomes an import of
-    module `src.db` when that file exists in the repo. Bare specifiers ("react",
-    "@scope/pkg") are external and left untouched, which is what marks them as
-    outside the graph later on.
+    module `src.db` when that file exists in the repo. A bare specifier is resolved
+    through the project's own aliases (parse/js_aliases.py: tsconfig paths, workspace
+    packages) when one matches; otherwise it is external ("react", "@scope/pkg"),
+    which is what marks it as outside the graph later on.
+
+    Paths resolve against every file in the repository (*module_fqn_map*), not just
+    the ones parsed this run: an edited file importing an unchanged one is the
+    usual case on an incremental run.
     """
-    known_paths = {pf.file_path for pf in parsed_files}
+    known_paths = set(module_fqn_map) | {pf.file_path for pf in parsed_files}
     for pf in parsed_files:
         if pf.language == "python":
             continue
         for imp in pf.imports:
-            resolved = resolve_js_specifier(imp.module, pf.file_path, known_paths)
+            resolved = resolve_js_specifier(imp.module, pf.file_path, known_paths, aliases)
             if resolved is not None:
                 imp.module = module_fqn_map.get(resolved, _file_path_to_module_fqn(resolved))
 
@@ -196,14 +219,23 @@ def resolve_js_specifier(
     specifier: str,
     importer_path: str,
     known_paths: set[str],
+    aliases: Optional[list] = None,
 ) -> Optional[str]:
-    """Resolve a relative JS/TS specifier to a repo file path, or None.
+    """Resolve a JS/TS specifier to a repo file path, or None.
 
     Follows Node resolution far enough to be useful: exact file, then each
-    candidate extension, then the directory's index file.
+    candidate extension, then the directory's index file. Relative specifiers
+    resolve from the importer; bare ones only through *aliases*.
     """
     if not specifier.startswith("."):
-        return None   # bare specifier — an external package
+        if not aliases:
+            return None   # bare specifier — an external package
+        from .parse.js_aliases import apply_alias
+        for candidate in apply_alias(specifier, aliases):
+            found = _existing_js_file(candidate, known_paths)
+            if found is not None:
+                return found
+        return None
 
     base = PurePosixPath(importer_path.replace("\\", "/")).parent
     target = base
@@ -214,8 +246,10 @@ def resolve_js_specifier(
             target = target.parent
         else:
             target = target / part
-    candidate = str(target).lstrip("./")
+    return _existing_js_file(str(target).lstrip("./"), known_paths)
 
+
+def _existing_js_file(candidate: str, known_paths: set[str]) -> Optional[str]:
     if candidate in known_paths:
         return candidate
     for suffix in _JS_CANDIDATE_SUFFIXES:
@@ -302,6 +336,75 @@ def _process_import(imp, module_fqn: str, module_fqn_map: dict[str, str], table:
 # Re-export map  (Fix 1 — __init__.py re-exports)
 # ---------------------------------------------------------------------------
 
+# (alias fqn, canonical fqn, the module a star import took it from or None)
+ReexportEntry = tuple[str, str, Optional[str]]
+
+
+def barrel_reexports(
+    parsed_files: list["ParsedFile"],
+    module_fqn_map: dict[str, str],
+    public_names_of: Optional[Callable[[str], list[str]]] = None,
+) -> dict[str, tuple[list[ReexportEntry], set[str]]]:
+    """For each parsed __init__.py: its re-export entries, and the modules it star-imports
+    (it must be re-read when one of those changes).
+
+    *public_names_of* answers for a star-imported module that was not parsed this run
+    (the indexer reads it from the stored map); without it such a star adds nothing."""
+    by_module = {module_fqn_map[pf.file_path]: pf for pf in parsed_files
+                 if pf.file_path in module_fqn_map}
+
+    def public_names(module: str) -> list[str]:
+        """What `from <module> import *` brings in: its __all__, else its public
+        top-level classes and functions."""
+        source = by_module.get(module)
+        if source is None:
+            return public_names_of(module) if public_names_of else []
+        if source.exports:
+            return list(source.exports)
+        names = [c.name for c in source.classes if "." not in c.qualname]
+        names += [f.name for f in source.functions if f.qualname == f.name]
+        return [name for name in names if not name.startswith("_")]
+
+    result: dict[str, tuple[list[ReexportEntry], set[str]]] = {}
+    for pf in parsed_files:
+        if not pf.file_path.endswith("__init__.py") or pf.file_path not in module_fqn_map:
+            continue
+        pkg_module = module_fqn_map[pf.file_path]   # e.g. "django.db.models"
+        entries: list[ReexportEntry] = []
+        stars: set[str] = set()
+        for imp in pf.imports:
+            if imp.imported_name is None:
+                continue
+            if imp.imported_name == "*":
+                stars.add(imp.module)
+                entries += [(f"{pkg_module}.{name}", f"{imp.module}.{name}", imp.module)
+                            for name in public_names(imp.module)]
+            else:
+                entries.append((f"{pkg_module}.{imp.alias or imp.imported_name}",
+                                f"{imp.module}.{imp.imported_name}", None))
+        result[pf.file_path] = (entries, stars)
+    return result
+
+
+def reexport_map_from(entries: Iterable[ReexportEntry], modules: set[str]) -> dict[str, str]:
+    """alias fqn → canonical fqn. An explicit import wins over a star import of the
+    same name, and a name that is a real module is never an alias: without that, an
+    import inside a function of django/__init__.py (`from django.apps import apps`)
+    made "django.apps" mean "django.apps.apps", and every name under the package was
+    rewritten round after round."""
+    entries = list(entries)
+    reexport_map: dict[str, str] = {}
+    for explicit in (True, False):
+        for alias_fqn, canonical_fqn, star in entries:
+            if (star is None) != explicit or alias_fqn == canonical_fqn or alias_fqn in modules:
+                continue
+            if explicit:
+                reexport_map[alias_fqn] = canonical_fqn
+            else:
+                reexport_map.setdefault(alias_fqn, canonical_fqn)
+    return reexport_map
+
+
 def build_reexport_map(
     parsed_files: list["ParsedFile"],
     module_fqn_map: dict[str, str],
@@ -315,20 +418,9 @@ def build_reexport_map(
     Example output:
         {"django.db.models.Model": "django.db.models.base.Model"}
     """
-    reexport_map: dict[str, str] = {}
-    for pf in parsed_files:
-        if not pf.file_path.endswith("__init__.py"):
-            continue
-        pkg_module = module_fqn_map[pf.file_path]   # e.g. "django.db.models"
-        for imp in pf.imports:
-            if imp.imported_name is None or imp.imported_name == "*":
-                continue
-            alias_name    = imp.alias if imp.alias else imp.imported_name
-            alias_fqn     = f"{pkg_module}.{alias_name}"
-            canonical_fqn = f"{imp.module}.{imp.imported_name}"
-            if alias_fqn != canonical_fqn:
-                reexport_map[alias_fqn] = canonical_fqn
-    return reexport_map
+    per_file = barrel_reexports(parsed_files, module_fqn_map)
+    return reexport_map_from((entry for entries, _ in per_file.values() for entry in entries),
+                             set(module_fqn_map.values()))
 
 
 def canonicalize_fqn(fqn: str, reexport_map: dict[str, str]) -> str:
@@ -449,6 +541,14 @@ def resolve_callee(
     if not callee_expr:
         return None
 
+    # `Notifier().send`, `sessions.Session(config).request`: a method on an object
+    # built right there, so its type is in the text.
+    on_new = _method_on_new_object(callee_expr)
+    if on_new is not None:
+        constructor, method = on_new
+        cls = resolve_callee(constructor, caller_qualname, table, known_fqns)
+        return f"{cls}.{method}" if cls in known_fqns else None
+
     parts = callee_expr.split(".", maxsplit=1)
     head = parts[0]
     tail = parts[1] if len(parts) > 1 else None
@@ -479,6 +579,28 @@ def resolve_callee(
         return local_candidate
 
     # --- Unresolvable → Jedi ---
+    return None
+
+
+_DOTTED = re.compile(r"[A-Za-z_][\w.]*")
+_METHOD = re.compile(r"\.([A-Za-z_]\w*)")
+
+
+def _method_on_new_object(expr: str) -> Optional[tuple[str, str]]:
+    """("Notifier", "send") for "Notifier(x).send"; None for anything else, including
+    chains (`a(b).c(d).e`) and calls on a call's result that is not a constructor."""
+    start = expr.find("(")
+    if start <= 0 or not _DOTTED.fullmatch(expr[:start]) or expr[:start] == "super":
+        return None                    # super().method has its own rule
+    depth = 0
+    for position in range(start, len(expr)):
+        if expr[position] == "(":
+            depth += 1
+        elif expr[position] == ")":
+            depth -= 1
+            if depth == 0:
+                method = _METHOD.fullmatch(expr[position + 1:])
+                return (expr[:start], method.group(1)) if method else None
     return None
 
 

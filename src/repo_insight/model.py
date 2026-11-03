@@ -162,6 +162,7 @@ NODE_KINDS = ("repo", "directory", "module", "class", "function")
 
 EDGE_KINDS = (
     "CALLS",        # function → function/class     control flow
+    "REFERS",       # function/module → function/class   used as a value, not called (callbacks, views)
     "INHERITS",     # class    → class
     "IMPORTS",      # module   → module
     "READS",        # function → module/value       data flow in

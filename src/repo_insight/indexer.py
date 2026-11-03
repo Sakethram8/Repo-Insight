@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from .dataflow import build_dataflow_edges, resolve_call_via_param_type, resolve_type_name
-from .hierarchy import REPO_ID, build_hierarchy
+from .hierarchy import REPO_ID, adopt_orphans, build_hierarchy
 from .logic_flow import aggregate_onto_edges, make_site, number_sites, outline
 from .model import Edge, Node, ParsedFile
 from .parse import iter_source_files, language_of, parse_file
@@ -27,26 +30,24 @@ from .resolve import (
     SymbolTable,
     _file_path_to_module_fqn,
     build_module_fqn_map,
-    build_reexport_map,
+    barrel_reexports,
     build_symbol_table,
     canonicalize_fqn,
     enrich_star_imports,
     find_package_dirs,
+    reexport_map_from,
     remap_python_imports,
     resolve_base_class,
     resolve_callee,
     resolve_js_imports,
 )
+from .boundaries import BOUNDARIES_VERSION, build_boundaries
+from .reading_tree import TREE_VERSION, build_reading_tree
 from .store import GraphStore
 from .summarize.skeleton import build_fingerprint
 
 logger = logging.getLogger(__name__)
 
-# Files that re-export their package's contents; always parsed so that
-# canonical FQNs stay correct even on incremental runs.
-_BARREL_NAMES = frozenset({
-    "__init__.py", "index.js", "index.ts", "index.jsx", "index.tsx", "index.mjs",
-})
 
 
 @dataclass
@@ -63,6 +64,9 @@ class IndexReport:
     skipped: list[str] = field(default_factory=list)      # oversized or minified, with why
     summaries_kept: int = 0
     elapsed_seconds: float = 0.0
+    stage_seconds: dict[str, float] = field(default_factory=dict)   # where the time went
+    boundaries: dict[str, int] = field(default_factory=dict)        # "entry:route" → count
+    structure_changed: bool = True     # False: whole-repo passes skipped (bodies changed only)
 
     def summary_line(self) -> str:
         return (
@@ -95,8 +99,16 @@ def index_repository(
         if progress:
             progress(message)
 
+    lap = [started]
+
+    def stage(name: str) -> None:
+        """Close the stage that ends here, timed since the previous one."""
+        now = time.perf_counter()
+        report.stage_seconds[name] = report.stage_seconds.get(name, 0.0) + now - lap[0]
+        lap[0] = now
+
     if rebuild:
-        store.wipe()
+        store.wipe(compact=False)        # refilled straight away
 
     # -- 1. discover, and diff against what is already indexed ---------------
     source_files = list(iter_source_files(repo_root, extensions, skipped=report.skipped))
@@ -115,10 +127,16 @@ def index_repository(
     removed = set(previous) - set(current)
     report.files_unchanged = len(current) - len(changed)
     report.files_removed = len(removed)
+    stage("discover")
 
     if not changed and not removed:
         if store.get_node(REPO_ID) is None and previous:
             build_hierarchy(store, repo_root)
+        stale_boundaries = store.get_meta("boundaries_version") != BOUNDARIES_VERSION
+        if previous and stale_boundaries:
+            report.boundaries = build_boundaries(store, repo_root)
+        if previous and (stale_boundaries or store.get_meta("tree_version") != TREE_VERSION):
+            build_reading_tree(store)
         say("index is up to date")
         report.elapsed_seconds = time.perf_counter() - started
         if owns_store:
@@ -126,44 +144,72 @@ def index_repository(
         return report
 
     # -- 2. parse ------------------------------------------------------------
-    # Barrel files are parsed even when unchanged: the re-export map they define
-    # decides the canonical FQN of names defined elsewhere.
+    # The re-export map that package files define decides the canonical FQN of
+    # names defined elsewhere. A Python package's re-exports are stored, so an
+    # unchanged __init__.py is re-read only when a module it star-imports changed
+    # (re-reading all of them cost Home Assistant 2,900 files on a one-line edit).
+    # JavaScript index files are not re-read either: nothing reads their re-exports
+    # yet, and re-reading Sentry's 490 cost 20 s on every one-file edit.
+    package_dirs = find_package_dirs(current)
+    path_modules = {rel: _file_path_to_module_fqn(rel, package_dirs) for rel in current}
+    stored_reexports = store.get_meta("reexports_version") == REEXPORTS_VERSION
     to_parse = set(changed)
     for rel in current:
-        if Path(rel).name in _BARREL_NAMES:
+        name = Path(rel).name
+        if name == "__init__.py" and not stored_reexports:
             to_parse.add(rel)
+    if stored_reexports:
+        moved = {path_modules[rel] for rel in changed if rel in path_modules}
+        moved |= {row["module_fqn"] for row in store.conn.execute(
+            f"SELECT module_fqn FROM files WHERE path IN ({','.join('?' * len(removed))})",
+            sorted(removed))} if removed else set()
+        for row in store.conn.execute("SELECT DISTINCT path, star FROM reexports WHERE star IS NOT NULL"):
+            if row["star"] in moved and row["path"] in current:
+                to_parse.add(row["path"])
 
     say(f"parsing {len(to_parse)} files")
     parsed: list[ParsedFile] = []
-    for rel in sorted(to_parse):
-        path, _ = current[rel]
-        try:
-            pf = parse_file(path, repo_root)
-        except (ValueError, OSError) as exc:
-            report.parse_errors.append(f"{rel}: {exc}")
+    for rel, pf, error in _parse_all([(rel, current[rel][0]) for rel in sorted(to_parse)], repo_root):
+        if pf is None:
+            report.parse_errors.append(f"{rel}: {error}")
             continue
         if pf.parse_error:
             report.parse_errors.append(f"{rel}: {pf.parse_error}")
-        _drop_unresolvable_reads(pf)
         parsed.append(pf)
+    stage("parse")
 
     # -- 3. resolve ----------------------------------------------------------
     # Module FQNs are pure path arithmetic, so the whole repo is mapped even
     # though only a subset was parsed.
-    package_dirs = find_package_dirs(current)
-    module_fqn_map = {rel: _file_path_to_module_fqn(rel, package_dirs) for rel in current}
+    module_fqn_map = dict(path_modules)
     module_fqn_map.update(build_module_fqn_map(parsed, package_dirs))
     known_modules = set(module_fqn_map.values())
 
-    resolve_js_imports(parsed, module_fqn_map)
+    if any(pf.language != "python" for pf in parsed):
+        from .parse.js_aliases import js_aliases
+        resolve_js_imports(parsed, module_fqn_map, js_aliases(repo_root))
     remap_python_imports(parsed, module_fqn_map)
-    reexport_map = build_reexport_map(parsed, module_fqn_map)
+    def public_names_of(module: str) -> list[str]:
+        """A star-imported module that was not re-read: its public names, stored."""
+        return [row["name"] for row in store.conn.execute(
+            "SELECT name FROM nodes WHERE module = ? AND parent = ? AND kind IN ('class', 'function') "
+            "AND is_exported = 1 AND is_test = 0", (module, module))
+            if not row["name"].startswith("_")]
+
+    fresh_reexports = barrel_reexports(parsed, module_fqn_map, public_names_of)
+    entries = [entry for found, _ in fresh_reexports.values() for entry in found]
+    if stored_reexports:
+        entries += [(row["alias"], row["canonical"], row["star"]) for row in store.conn.execute(
+            "SELECT path, alias, canonical, star FROM reexports WHERE alias != ''")
+            if row["path"] in current and row["path"] not in fresh_reexports]
+    reexport_map = reexport_map_from(entries, known_modules)
 
     symbol_tables: dict[str, SymbolTable] = {
         pf.file_path: build_symbol_table(pf, module_fqn_map[pf.file_path], module_fqn_map)
         for pf in parsed
     }
     enrich_star_imports(parsed, symbol_tables, module_fqn_map)
+    stage("resolve")
 
     # -- 4. build nodes ------------------------------------------------------
     say("building nodes")
@@ -236,6 +282,8 @@ def index_repository(
     known_fqns = set(nodes) | {
         row["id"] for row in store.conn.execute("SELECT id FROM nodes")
     }
+
+    stage("nodes")
 
     # -- 5. build edges ------------------------------------------------------
     say("building edges")
@@ -340,8 +388,10 @@ def index_repository(
             sites.append(make_site(src_id, dst, exit_site.kind, pf.file_path, exit_site.line,
                                    exit_site.column, exit_site.flow, resolved=resolved))
 
+    _resolve_inherited_calls(store, nodes, edges, sites)
     sites = number_sites(sites)
     aggregate_onto_edges(edges, sites)
+    stage("edges")
 
     # -- 6. write ------------------------------------------------------------
     say("writing to store")
@@ -353,6 +403,11 @@ def index_repository(
         # delete-and-reinsert that reparsing a file requires. Anything whose body
         # actually changed fails the body-hash check and is queued afresh.
         touched = sorted(changed | removed)
+        store.defer_search_rows()                # written once, before the commit
+        rewritten = sorted(set(touched) | {pf.file_path for pf in parsed})
+        # A first index or a rebuild has nothing to compare with: the passes run.
+        structure_before = _structure(store, rewritten) if previous else None
+        hierarchy_before = _hierarchy_fields(store, rewritten) if previous else []
         summary_snapshot = store.snapshot_summaries(touched)
         flow_snapshot = store.snapshot_flow_summaries(touched)
         edge_summary_snapshot = store.snapshot_edge_summaries(touched)
@@ -375,24 +430,52 @@ def index_repository(
         report.summaries_kept = store.restore_summaries(summary_snapshot)
         store.restore_edge_summaries(edge_summary_snapshot)
         store.recompute_degrees()
+        stage("write")
 
         # Fingerprints need the finished edge picture, so they come last.
         store.set_fingerprints(_fingerprints(store, nodes, edges))
+        stage("fingerprints")
 
         # Docstrings are a free summary tier; applying them here means a freshly
         # indexed repo is readable before any LLM pass is run.
         from .summarize import apply_docstring_summaries
 
         apply_docstring_summaries(store, commit=False)
+        stage("docstrings")
 
-        say("building hierarchy")
-        build_hierarchy(store, repo_root, commit=False)
+        # The folder tree, entry and exit points and reading tree are rebuilt from
+        # the whole graph (15 s for Home Assistant). An edit that leaves the
+        # structure as it was (the usual one: a function body changes) cannot
+        # change them.
+        adopt_orphans(store, rewritten)          # as the hierarchy pass would
+        same_structure = (
+            previous and not removed and structure_before == _structure(store, rewritten)
+            and store.get_node(REPO_ID) is not None
+            and store.get_meta("boundaries_version") == BOUNDARIES_VERSION
+            and store.get_meta("tree_version") == TREE_VERSION)
+        report.structure_changed = not same_structure
+        if same_structure:
+            _restore_hierarchy_fields(store, hierarchy_before)
+        else:
+            say("building hierarchy")
+            build_hierarchy(store, repo_root, commit=False)
+            stage("hierarchy")
+            report.boundaries = build_boundaries(store, repo_root, commit=False)
+            stage("boundaries")
+            build_reading_tree(store, commit=False)
+            stage("reading tree")
 
+        _store_reexports(store, fresh_reexports, removed, replace_all=not stored_reexports)
+
+        store.flush_search_rows()
+        stage("search rows")
         store.set_meta("indexed_at", str(time.time()))
         store.commit()
+        stage("commit")
 
     except BaseException:
         store.conn.rollback()
+        store.discard_search_rows()
         raise
 
     for edge in edges.values():
@@ -442,6 +525,259 @@ def _fingerprints(
     ]
 
 
+def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
+                             edges: dict[tuple[str, str, str], Edge], sites: list) -> int:
+    """Point `self.method()` calls at the base class that defines the method.
+
+    The resolver sends `self.get_response()` to the caller's own class. When the
+    method is inherited (Django's WSGIHandler gets get_response from BaseHandler)
+    that name matches nothing, the call looked external, and everything behind it
+    looked unreachable. Bases are searched breadth-first, nearest first, through
+    first-party classes only. Returns how many calls were repointed."""
+    classes = {node_id for node_id, node in nodes.items() if node.kind == "class"}
+    classes.update(row["id"] for row in store.conn.execute("SELECT id FROM nodes WHERE kind = 'class'"))
+    bases: dict[str, list[str]] = {}
+    for edge in edges.values():
+        if edge.kind == "INHERITS" and not edge.external:
+            bases.setdefault(edge.src, []).append(edge.dst)
+    for row in store.conn.execute("SELECT src, dst FROM edges WHERE kind = 'INHERITS' AND external = 0"):
+        if row["src"] not in nodes:           # stored rows of files not reparsed this run
+            bases.setdefault(row["src"], []).append(row["dst"])
+    known = set(nodes)
+    stored_ids: Optional[set[str]] = None
+
+    def defined(node_id: str) -> bool:
+        nonlocal stored_ids
+        if node_id in known:
+            return True
+        if stored_ids is None:
+            stored_ids = {row["id"] for row in store.conn.execute(
+                "SELECT id FROM nodes WHERE kind = 'function'")}
+        return node_id in stored_ids
+
+    def inherited(owner: str, name: str) -> Optional[str]:
+        queue, seen = list(bases.get(owner, ())), {owner}
+        while queue:
+            base = queue.pop(0)
+            if base in seen:
+                continue
+            seen.add(base)
+            if defined(f"{base}.{name}"):
+                return f"{base}.{name}"
+            queue.extend(bases.get(base, ()))
+        return None
+
+    remap: dict[str, str] = {}
+    for key, edge in list(edges.items()):
+        if edge.kind != "CALLS" or not edge.external:
+            continue
+        owner, _, name = edge.dst.rpartition(".")
+        if owner not in classes or not name:
+            continue
+        target = remap.get(edge.dst) or inherited(owner, name)
+        if target is None or target == edge.src:
+            continue
+        remap[edge.dst] = target
+        del edges[key]
+        new_key = (edge.src, target, "CALLS")
+        if new_key in edges:
+            edges[new_key].count += edge.count
+        else:
+            edge.dst, edge.external, edge.resolved = target, False, True
+            edges[new_key] = edge
+    for site in sites:
+        if site.kind == "CALLS" and site.dst in remap:
+            # Keep the class it was called on: `SomeEndpoint.as_view()` lands on the
+            # base class's as_view, but the route is SomeEndpoint's.
+            site.detail = site.detail or site.dst.rpartition(".")[0]
+            site.dst, site.resolved = remap[site.dst], True
+    return len(remap)
+
+
+REEXPORTS_VERSION = "1"
+
+
+def _hierarchy_fields(store: GraphStore, paths: list[str]) -> list[tuple]:
+    """What the hierarchy pass wrote on the nodes of *paths*: a module's folder parent
+    and generated summary, every node's depth and child count. A rewrite loses them;
+    when the pass is skipped they are put back."""
+    rows = []
+    for start in range(0, len(paths), 400):
+        chunk = paths[start:start + 400]
+        rows += [tuple(row) for row in store.conn.execute(
+            "SELECT id, kind, parent, depth, child_count, summary, summary_source "
+            f"FROM nodes WHERE file_path IN ({','.join('?' * len(chunk))})", chunk)]
+    return rows
+
+
+def _restore_hierarchy_fields(store: GraphStore, rows: list[tuple]) -> None:
+    from .hierarchy import HEURISTIC
+
+    conn = store.conn
+    conn.executemany("UPDATE nodes SET depth = ?, child_count = ? WHERE id = ?",
+                     [(depth, kids, node_id) for node_id, _, _, depth, kids, _, _ in rows])
+    modules = [row for row in rows if row[1] == "module"]
+    conn.executemany("UPDATE nodes SET parent = ? WHERE id = ?",
+                     [(parent, node_id) for node_id, _, parent, _, _, _, _ in modules])
+    generated = [(node_id, summary) for node_id, _, _, _, _, summary, source in modules
+                 if summary and source == HEURISTIC]
+    if generated:
+        store.set_summaries([(node_id, summary, HEURISTIC, store.conn.execute(
+            "SELECT body_hash FROM nodes WHERE id = ?", (node_id,)).fetchone()[0])
+            for node_id, summary in generated])
+
+
+def _structure(store: GraphStore, paths: list[str]) -> tuple:
+    """What the whole-repo passes read from *paths*: their functions and classes
+    (kind, parent, decorators, docstring, summary), the links leaving them (with
+    count and call order, not line numbers), and module-level calls with their
+    guards (the `__main__` guard is how a script is found). Equal before and after
+    an edit means those passes would produce what they already have."""
+    if not paths:
+        return ((), (), ())
+    conn = store.conn
+    nodes, ids = [], []
+    for start in range(0, len(paths), 400):
+        chunk = paths[start:start + 400]
+        for row in conn.execute(
+                "SELECT id, kind, parent, decorators, docstring, summary, is_exported, is_test "
+                f"FROM nodes WHERE file_path IN ({','.join('?' * len(chunk))})", chunk):
+            # A module's folder parent and summary belong to the hierarchy pass:
+            # a rewrite clears them until it runs, so they are not structure.
+            module = row["kind"] == "module"
+            nodes.append((row["id"], row["kind"], None if module else row["parent"],
+                          row["decorators"], row["docstring"], None if module else row["summary"],
+                          row["is_exported"], row["is_test"]))
+            ids.append(row["id"])
+    edges, sites = [], []
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        marks = ",".join("?" * len(chunk))
+        edges += [tuple(row) for row in conn.execute(
+            "SELECT src, dst, kind, external, count, first_seq FROM edges "
+            f"WHERE src IN ({marks})", chunk)]
+        sites += [tuple(row) for row in conn.execute(
+            "SELECT s.src, s.dst, s.guard FROM flow_sites s JOIN nodes n ON n.id = s.src "
+            f"WHERE n.kind = 'module' AND s.src IN ({marks})", chunk)]
+    return (sorted(nodes, key=repr), sorted(edges, key=repr), sorted(sites, key=repr))
+
+
+def _store_reexports(store: GraphStore, fresh: dict, removed: set[str], replace_all: bool) -> None:
+    """Keep each package file's re-exports for the next run (see the parse step)."""
+    conn = store.conn
+    if replace_all:
+        conn.execute("DELETE FROM reexports")
+    else:
+        gone = sorted(set(fresh) | removed)
+        for start in range(0, len(gone), 400):
+            chunk = gone[start:start + 400]
+            conn.execute(f"DELETE FROM reexports WHERE path IN ({','.join('?' * len(chunk))})", chunk)
+    rows = []
+    for path, (entries, stars) in fresh.items():
+        rows += [(path, alias, canonical, star) for alias, canonical, star in entries]
+        covered = {star for _, _, star in entries if star}
+        rows += [(path, "", "", star) for star in stars - covered]   # keep the dependency
+    conn.executemany("INSERT INTO reexports (path, alias, canonical, star) VALUES (?, ?, ?, ?)", rows)
+    store.set_meta("reexports_version", REEXPORTS_VERSION)
+
+
+# Below this many files a process pool costs more to start than it saves.
+PARALLEL_MIN_FILES = 64
+
+
+def parse_workers() -> int:
+    """How many processes parse in parallel: REPO_INSIGHT_WORKERS, else one per
+    core but one, at most 16. 1 parses in this process."""
+    configured = os.environ.get("REPO_INSIGHT_WORKERS", "").strip()
+    if configured.isdigit() and int(configured) >= 1:
+        return int(configured)
+    return max(1, min((os.cpu_count() or 2) - 1, 16))
+
+
+def _parse_one(job: tuple[str, Path, Path]) -> tuple[str, Optional[ParsedFile], Optional[str]]:
+    rel, path, repo_root = job
+    try:
+        pf = parse_file(path, repo_root)
+    except (ValueError, OSError) as exc:
+        return rel, None, str(exc)
+    _drop_unresolvable_reads(pf)          # before the result crosses the process boundary
+    return rel, pf, None
+
+
+WORKER_COMMAND = [sys.executable, "-m", "repo_insight.parse.worker"]
+
+
+def _parse_all(files: list[tuple[str, Path]], repo_root: Path):
+    """Parse *files*, yielding (rel, ParsedFile or None, error) in the given order.
+
+    Each file parses on its own, so this is the stage that spreads over cores (it
+    was over half of a full index: 76 s of Home Assistant's 142). With enough files
+    it runs in worker subprocesses (parse/worker.py says why not multiprocessing).
+    Anything a worker did not hand back, because it crashed or could not start, is
+    parsed here, so a failure costs time, never files."""
+    workers = parse_workers()
+    results: dict[str, tuple] = {}
+    if workers > 1 and len(files) >= PARALLEL_MIN_FILES:
+        count = min(workers, max(1, len(files) // 16))
+        # Interleaved, so the big files spread across workers.
+        chunks = [[(rel, str(path)) for rel, path in files[i::count]] for i in range(count)]
+        try:
+            results = _run_workers(chunks, repo_root)
+        except OSError as exc:
+            logger.warning("parallel parsing unavailable (%s); parsing in one process", exc)
+    for rel, path in files:
+        yield results.pop(rel, None) or _parse_one((rel, path, repo_root))
+
+
+def _run_workers(chunks: list[list[tuple[str, str]]], repo_root: Path) -> dict[str, tuple]:
+    import pickle
+    import subprocess
+    import threading
+
+    import repo_insight
+
+    env = dict(os.environ)
+    package_root = str(Path(repo_insight.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+    env["REPO_INSIGHT_WORKERS"] = "1"          # a worker never starts workers of its own
+    results: dict[str, tuple] = {}
+    lock = threading.Lock()
+
+    def read(stream) -> None:
+        while header := stream.read(8):
+            if len(header) < 8:
+                return
+            data = stream.read(int.from_bytes(header, "little"))
+            try:
+                result = pickle.loads(data)
+            except Exception:                  # a truncated last frame from a crash
+                return
+            with lock:
+                results[result[0]] = result
+
+    processes, readers = [], []
+    for chunk in chunks:
+        process = subprocess.Popen([*WORKER_COMMAND, str(repo_root)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+        reader = threading.Thread(target=read, args=(process.stdout,), daemon=True)
+        reader.start()
+        processes.append(process)
+        readers.append(reader)
+        try:
+            process.stdin.write(pickle.dumps(chunk))
+            process.stdin.close()
+        except OSError:
+            pass                               # it died at start: its files are parsed here
+    for process, reader in zip(processes, readers):
+        process.wait()
+        reader.join()
+        process.stdout.close()
+        if process.returncode != 0:
+            logger.warning("a parse worker exited with %s; its unfinished files are parsed "
+                           "in this process", process.returncode)
+    return results
+
+
 def _drop_unresolvable_reads(pf: ParsedFile) -> None:
     """Keep only the identifier reads that could become a READS edge.
 
@@ -456,7 +792,16 @@ def _drop_unresolvable_reads(pf: ParsedFile) -> None:
         return
     names = {(imp.alias or imp.imported_name or imp.module).split(".")[0] for imp in pf.imports}
     names.update(alias for alias, _ in pf.top_level_aliases)
-    pf.variable_refs = [ref for ref in pf.variable_refs if ref.name.split(".")[0] in names]
+    # This file's own functions and classes, handed on as values (`func = cli`,
+    # `register(handler)`): Sentry's runner reaches its whole CLI that way.
+    names.update(func.name for func in pf.functions if func.qualname == func.name)
+    names.update(cls.name for cls in pf.classes if "." not in cls.qualname)
+    # `self.method` used as a value (a callback), for a method this file defines.
+    methods = {func.name for func in pf.functions if func.is_method}
+    pf.variable_refs = [ref for ref in pf.variable_refs
+                        if ref.name.split(".")[0] in names
+                        or (ref.name.startswith(("self.", "cls.")) and ref.name.count(".") == 1
+                            and ref.name.split(".", 1)[1] in methods)]
 
 
 def _write_outlines(store: GraphStore, nodes: dict[str, Node], sites: list,
@@ -470,15 +815,16 @@ def _write_outlines(store: GraphStore, nodes: dict[str, Node], sites: list,
     by_src: dict[str, list] = {}
     for site in sites:
         by_src.setdefault(site.src, []).append(site)
+    rows = []
     for node_id, node in nodes.items():
         if node.kind != "function":
             continue
         text, source, body_hash = written.get(node_id, (None, None, None))
         if text and body_hash == node.body_hash:
-            store.set_flow_summary(node_id, text, source, body_hash)
-            continue
-        store.set_flow_summary(node_id, outline(by_src.get(node_id, [])), "heuristic",
-                               node.body_hash)
+            rows.append((node_id, text, source, body_hash))
+        else:
+            rows.append((node_id, outline(by_src.get(node_id, [])), "heuristic", node.body_hash))
+    store.set_flow_summaries(rows)
 
 
 def _read_lines(path: Path) -> list[str]:
@@ -495,13 +841,18 @@ def _slice_hash(lines: list[str], start: int, end: int) -> str:
     return hashlib.sha1(chunk.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
+_JS_TEST_FILE = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$")
+
+
 def _is_test_path(rel_path: str) -> bool:
     lowered = rel_path.lower()
     parts = Path(lowered).parts
     return (
         any(part in ("test", "tests", "__tests__", "spec") for part in parts)
         or Path(lowered).name.startswith("test_")
-        or lowered.endswith(("_test.py", ".test.js", ".test.ts", ".spec.js", ".spec.ts"))
+        or lowered.endswith("_test.py")
+        # .spec.tsx, .test.jsx, .test.mjs …: React projects keep tests beside the code
+        or bool(_JS_TEST_FILE.search(lowered))
     )
 
 

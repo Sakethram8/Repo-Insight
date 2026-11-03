@@ -166,6 +166,24 @@ class TestResolveCallee:
         result = resolve_callee("self.connect", "DB.some_method", table, known)
         assert result == "mymod.DB.connect"
 
+    def test_a_method_on_an_object_built_in_place(self):
+        known = {"shop.notify.Notifier", "shop.sessions.Session"}
+        table = self._table("shop.pricing", {"Notifier": "shop.notify.Notifier",
+                                             "sessions": "shop.sessions"})
+        assert resolve_callee("Notifier().send", "checkout", table, known) == "shop.notify.Notifier.send"
+        assert resolve_callee('sessions.Session(cfg, retries=(1, 2)).request', "get", table, known) \
+            == "shop.sessions.Session.request"
+
+    @pytest.mark.parametrize("expr", [
+        "make_notifier().send",       # a factory's result: its type is not in the text
+        "Notifier().send().strip",    # a chain
+        "Notifier()",                 # no method
+    ])
+    def test_not_a_method_on_a_new_object(self, expr):
+        known = {"shop.notify.Notifier"}
+        table = self._table("shop.pricing", {"Notifier": "shop.notify.Notifier"})
+        assert resolve_callee(expr, "checkout", table, known) in (None, "shop.notify.Notifier")
+
     def test_cls_method(self):
         known = {"mymod.Repo.create"}
         table = self._table("mymod", {})
@@ -306,6 +324,45 @@ class TestBuildReexportMap:
         fqn_map = {"pkg/__init__.py": "pkg"}
         rmap = build_reexport_map([init_pf], fqn_map)
         assert rmap == {}
+
+    def test_star_import_in_init_reexports_the_modules_public_names(self):
+        from repo_insight.model import ClassDef, FunctionDef, ImportRef, ParsedFile
+        init_pf = self._make_pf("db/models/__init__.py", [
+            ImportRef(file_path="db/models/__init__.py", module="db.models.fields",
+                      alias=None, imported_name="*")])
+        fields = ParsedFile(file_path="db/models/fields.py", classes=[
+            ClassDef(name="CharField", file_path="db/models/fields.py", start_line=1, end_line=2,
+                     docstring=None, qualname="CharField"),
+            ClassDef(name="_Hidden", file_path="db/models/fields.py", start_line=3, end_line=4,
+                     docstring=None, qualname="_Hidden")],
+            functions=[FunctionDef(name="validate", file_path="db/models/fields.py", start_line=5,
+                                   end_line=6, docstring=None, is_method=False, class_name=None,
+                                   qualname="validate")])
+        fqn_map = {"db/models/__init__.py": "db.models", "db/models/fields.py": "db.models.fields"}
+        assert build_reexport_map([init_pf, fields], fqn_map) == {
+            "db.models.CharField": "db.models.fields.CharField",
+            "db.models.validate": "db.models.fields.validate"}
+        fields.exports = ["CharField"]        # __all__ decides when present
+        assert build_reexport_map([init_pf, fields], fqn_map) == {
+            "db.models.CharField": "db.models.fields.CharField"}
+
+    def test_a_reexport_never_renames_a_real_module(self):
+        # django/__init__.py imports `apps` from django.apps inside a function. That
+        # once made "django.apps" an alias of "django.apps.apps", and canonicalising
+        # any name under the package grew it round after round.
+        from repo_insight.model import ImportRef
+        init_pf = self._make_pf("django/__init__.py", [
+            ImportRef(file_path="django/__init__.py", module="django.apps",
+                      alias=None, imported_name="apps")])
+        apps_init = self._make_pf("django/apps/__init__.py", [
+            ImportRef(file_path="django/apps/__init__.py", module="django.apps.registry",
+                      alias=None, imported_name="apps")])
+        fqn_map = {"django/__init__.py": "django", "django/apps/__init__.py": "django.apps",
+                   "django/apps/config.py": "django.apps.config"}
+        rmap = build_reexport_map([init_pf, apps_init], fqn_map)
+        assert "django.apps" not in rmap
+        assert canonicalize_fqn("django.apps.config.AppConfig", rmap) == "django.apps.config.AppConfig"
+        assert canonicalize_fqn("django.apps.apps", rmap) == "django.apps.registry.apps"
 
     def test_real_pkg_fixture(self):
         # Parse from project root so FQNs match absolute imports (tests.fixtures.pkg.*)
@@ -498,3 +555,18 @@ class TestAssignmentAliasesInSymbolTable:
         table = build_symbol_table(pf, "regular", fqn_map)
         # Alias should NOT appear (only processed for __init__.py)
         assert "Alias" not in table.names
+
+
+
+def test_a_folder_without_init_inside_a_package_is_part_of_it():
+    from repo_insight.resolve import _file_path_to_module_fqn, find_package_dirs
+    files = ["src/sentry/__init__.py", "src/sentry/seer/__init__.py",
+             "src/sentry/seer/endpoints/group_ai.py",            # no __init__.py here
+             "src/sentry/seer/endpoints/deep/handler.py",
+             "scripts/tool.py", "scripts/sub/helper.py"]         # no package at all
+    packages = find_package_dirs(files)
+    assert _file_path_to_module_fqn("src/sentry/seer/endpoints/group_ai.py", packages) == \
+        "sentry.seer.endpoints.group_ai"
+    assert _file_path_to_module_fqn("src/sentry/seer/endpoints/deep/handler.py", packages) == \
+        "sentry.seer.endpoints.deep.handler"
+    assert _file_path_to_module_fqn("scripts/sub/helper.py", packages) == "scripts.sub.helper"

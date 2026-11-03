@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 
+import pytest
+
 from repo_insight.viewer import build_payload, build_viewer
 
 
@@ -155,3 +157,94 @@ class TestPacking:
 
         ids, radii, weights = self.discs(80, 150)
         assert _pack_discs(ids, radii, weights) == _pack_discs(list(reversed(ids)), radii, weights)
+
+
+def test_no_field_of_a_node_overwrites_its_position(tmp_path):
+    # Exits once shared the key "x" with the position: every node with an exit
+    # lost its place and the whole map drew nothing.
+    import textwrap
+    from repo_insight.indexer import index_repository
+    from repo_insight.store import GraphStore
+    root = tmp_path / "repo"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "io.py").write_text(textwrap.dedent('''
+        import subprocess
+
+        def save(path):
+            with open(path, "w") as handle:
+                handle.write("x")
+            subprocess.run(["sync"])
+    '''))
+    with GraphStore.open(root) as store:
+        index_repository(root, store)
+        nodes = {n["id"]: n for n in build_payload(store)["nodes"]}
+    save = nodes["pkg.io.save"]
+    assert isinstance(save["x"], (int, float)) and isinstance(save["y"], (int, float))
+    assert "filesystem: open" in save["ex"]
+    assert all(isinstance(n["x"], (int, float)) for n in nodes.values())
+
+
+class TestReadingOnTheMap:
+    """The reading tree in the page: Start here, stories, and "you are here"."""
+
+    @pytest.fixture
+    def shop(self, tmp_path):
+        import textwrap
+        from repo_insight.indexer import index_repository
+        from repo_insight.store import GraphStore
+        from tests.test_hierarchy import write
+        from tests.test_reading_tree import FILES
+        repo = write(tmp_path / "shop", {rel: textwrap.dedent(text) for rel, text in FILES.items()})
+        store = GraphStore.open(repo)
+        index_repository(repo, store)
+        yield store
+        store.close()
+
+    def _story(self, payload, node_id):
+        index = {n["id"]: i for i, n in enumerate(payload["nodes"])}
+        steps = payload["walks"][index[node_id]]
+        return [(payload["nodes"][i]["id"], depth, flags, hidden) for i, depth, flags, hidden in steps]
+
+    def test_start_here_lists_entry_points_by_kind(self, shop):
+        payload = build_payload(shop)
+        kinds = {group["kind"]: [payload["nodes"][e["i"]]["id"] for e in group["top"]]
+                 for group in payload["start"]["entries"]}
+        assert kinds["console"] == ["shop.cli.main"]
+        assert "shop.web.total" in kinds["route"]
+
+    def test_an_entry_points_story_matches_the_agents_walk(self, shop):
+        from repo_insight.reading_tree import walk
+        payload = build_payload(shop)
+        story = self._story(payload, "shop.cli.main")
+        expected = walk(shop, "shop.cli.main", max_nodes=60, max_depth=6)
+        assert [(node, depth) for node, depth, _, _ in story] == [(s.node_id, s.depth) for s in expected]
+        seen = [flags for node, _, flags, _ in story if node == "shop.pricing._round"]
+        assert seen[0] & 2 == 0 and seen[1] & 2        # told once, then "seen above"
+
+    def test_every_function_knows_where_it_is(self, shop):
+        payload = build_payload(shop)
+        nodes = payload["nodes"]
+        node = next(n for n in nodes if n["id"] == "shop.pricing._round")
+        assert [nodes[i]["id"] if isinstance(i, int) else i for i in node["rt"]] == [
+            "shop.cli.main", "shop.pricing.checkout", "shop.pricing.basket_total", "shop.pricing._round"]
+        assert node["rk"] == "console"
+        dead = next(n for n in nodes if n["id"] == "shop.legacy.old_helper")
+        assert dead["rk"] == "unreached: nothing in the code calls it"
+        main = next(n for n in nodes if n["id"] == "shop.cli.main")
+        assert main["role"] == "console"
+
+    def test_entry_stories_stay_whole_on_a_small_map(self, shop):
+        payload = build_payload(shop, max_nodes=3)
+        ids = {n["id"] for n in payload["nodes"]}
+        assert {"shop.cli.main", "shop.cli.load", "shop.cli.read_file",
+                "shop.pricing.checkout", "shop.pricing._round"} <= ids
+        assert all(hidden == 0 for _, _, _, hidden in self._story(payload, "shop.cli.main"))
+
+    def test_a_story_counts_the_calls_it_cannot_show(self, shop):
+        from repo_insight.viewer import _reading
+        kept = [n for n in shop.iter_nodes() if n.id != "shop.cli.read_file"]
+        index = {n.id: i for i, n in enumerate(kept)}
+        walks = _reading(shop, kept, index, [])["walks"]
+        load = [step for step in walks[index["shop.cli.main"]] if kept[step[0]].id == "shop.cli.load"][0]
+        assert load[3] == 1                            # read_file is off the map, and said so

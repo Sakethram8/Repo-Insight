@@ -21,6 +21,7 @@ from ..search import Searcher
 from ..store import GraphStore, StoreError
 from ..summarize import store_agent_summary
 from ..summarize.skeleton import extract_source
+from .reading import exits_of, you_are_here
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ class RepoInsightService:
     def invalidate(self) -> None:
         self._graph = None
         self._searcher = None
+        self.__dict__.pop("_reading_nodes", None)    # mcp/reading.py's node cache
 
     # -- helpers ------------------------------------------------------------
 
@@ -131,6 +133,10 @@ def search_code(service: RepoInsightService, query: str, limit: int = 10,
     for hit in hits:
         entry = hit.to_dict()
         entry["breadcrumb"] = service.breadcrumb(hit.node.id)
+        if hit.node.kind in ("function", "class"):
+            route = you_are_here(service, hit.node.id)
+            if route:
+                entry["you_are_here"] = route
         results.append(entry)
     result = {
         "query": query,
@@ -297,6 +303,13 @@ def get_node(service: RepoInsightService, fqn: str, include_edges: bool = True) 
         "callers": node.fan_in,
         "callees": node.fan_out,
     }
+    if node.kind in ("function", "class"):
+        route = you_are_here(service, node.id)
+        if route:
+            result["you_are_here"] = route
+        exits = exits_of(service, node.id)
+        if exits:
+            result["exits"] = exits
     if node.flow_summary:
         result["flow"] = node.flow_summary
     if node.decorators:

@@ -40,17 +40,22 @@ RUNGS = [   # (rung, model, effort, share of the full turn budget)
 ]
 
 
-def arms(rungs: list[int], max_budget_usd: float = 2.0, full_turns: int = FULL_TURNS) -> list[Arm]:
-    """Both arms of each requested rung. Rung 0 without the map is the fixed opponent."""
+def arms(rungs: list[int], max_budget_usd: float = 2.0, full_turns: int = FULL_TURNS,
+         model: str | None = None) -> list[Arm]:
+    """Both arms of each requested rung. Rung 0 without the map is the fixed opponent.
+
+    *model* puts every rung on one model, such as an open-weights one served
+    locally; the rungs then differ only in turns and effort."""
     result = []
-    for rung, model, effort, share in RUNGS:
+    for rung, ladder_model, effort, share in RUNGS:
         if rung not in rungs:
             continue
-        # Haiku 4.5 rejects the effort setting; leave it at the CLI's default there.
-        effort = "" if model.startswith("claude-haiku") else effort
+        name = model or ladder_model
+        # Haiku 4.5 rejects the effort setting, and other providers' models have none.
+        effort = "" if name.startswith("claude-haiku") or not name.startswith("claude") else effort
         for with_map in (False, True):
             result.append(Arm(name=f"r{rung}-{'map' if with_map else 'plain'}", rung=rung,
-                              with_map=with_map, model=model, effort=effort,
+                              with_map=with_map, model=name, effort=effort,
                               max_turns=max(3, round(full_turns * share)),
                               max_budget_usd=max_budget_usd))
     return result

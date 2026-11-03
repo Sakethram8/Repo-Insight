@@ -148,3 +148,36 @@ def test_an_existing_ignore_file_in_the_index_folder_is_left_alone(tmp_path):
     (folder / ".gitignore").write_text("graph.db\n")
     GraphStore.open(tmp_path).close()
     assert (folder / ".gitignore").read_text() == "graph.db\n"
+
+
+def test_a_v12_map_moves_its_edges_into_key_order(tmp_path):
+    import sqlite3
+    from repo_insight.indexer import index_repository
+    from repo_insight.store import SCHEMA_VERSION, store_path
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "__init__.py").write_text("")
+    (repo / "pkg" / "a.py").write_text("def f():\n    return g()\n\ndef g():\n    return 1\n")
+    with GraphStore.open(repo) as store:
+        index_repository(repo, store)
+        before = sorted(tuple(r) for r in store.conn.execute("SELECT src, dst, kind, line FROM edges"))
+    conn = sqlite3.connect(store_path(repo))
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'edges'").fetchone()[0]
+    conn.execute("ALTER TABLE edges RENAME TO edges_new")
+    conn.execute(sql.replace(") WITHOUT ROWID", ")"))           # v12: a rowid table
+    conn.execute("INSERT INTO edges SELECT * FROM edges_new")
+    conn.execute("DROP TABLE edges_new")
+    conn.execute("CREATE INDEX idx_edges_src ON edges(src, kind)")
+    conn.execute("CREATE INDEX idx_edges_file ON edges(file_path)")
+    conn.execute("UPDATE meta SET value = '12' WHERE key = 'schema_version'")
+    conn.commit()
+    conn.close()
+    with GraphStore.open(repo) as store:
+        assert store.get_meta("schema_version") == SCHEMA_VERSION
+        after = sorted(tuple(r) for r in store.conn.execute("SELECT src, dst, kind, line FROM edges"))
+        sql = store.conn.execute("SELECT sql FROM sqlite_master WHERE name = 'edges'").fetchone()[0]
+        indexes = {r[0] for r in store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'edges'")}
+    assert after == before and before
+    assert "WITHOUT ROWID" in sql
+    assert not {"idx_edges_src", "idx_edges_file"} & indexes

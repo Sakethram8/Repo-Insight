@@ -145,6 +145,7 @@ def main() -> int:
     parser.add_argument("--mcp-config")
     parser.add_argument("--max-turns", type=int, default=40)
     parser.add_argument("--model", default="standin")
+    parser.add_argument("--tools", default="")
     parser.add_argument("--version", action="store_true")
     arguments, _ = parser.parse_known_args()
     if arguments.version:
@@ -170,6 +171,12 @@ def main() -> int:
         files, functions = without_map(Path.cwd(), issue, log, budget)
 
     answer = "Most likely places:\n\n```json\n" + json.dumps({"files": files, "functions": functions}) + "\n```"
+    if "Edit" in arguments.tools.split(",") and files:
+        # End to end: a stand-in "fix", so the patch, reset and evaluation steps are exercised.
+        target = Path.cwd() / files[0]
+        log.call("Edit", {"file_path": str(target)}, "edited")
+        target.write_text(target.read_text() + "\n# looked at by the stand-in agent\n")
+        answer = f"Edited {files[0]}."
     log.emit({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": answer}]}})
     log.emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": log.calls + 1,
               "total_cost_usd": 0.0, "result": answer, "permission_denials": [],

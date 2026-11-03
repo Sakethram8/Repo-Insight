@@ -9,12 +9,16 @@ from pathlib import Path
 
 from .score import MEASURES, SCORED, arm_means, paired_difference, per_task
 
-RATES = {"recall", "all_found", "hit1", "precision", "function_recall", "answered"}
+RATES = {"resolved", "recall", "all_found", "hit1", "precision", "function_recall", "answered"}
 
 
 def load(run_dir: Path) -> tuple[dict, list[dict], dict[str, dict]]:
     manifest = json.loads((run_dir / "manifest.json").read_text())
     runs = _latest(_jsonl(run_dir / "results.jsonl"))
+    verdicts = {(e["task"], e["arm"], e["repeat"]): e["resolved"] for e in _jsonl(run_dir / "evaluations.jsonl")}
+    for run in runs:
+        if (run["task"], run["arm"], run["repeat"]) in verdicts:
+            run["resolved"] = verdicts[(run["task"], run["arm"], run["repeat"])]
     gold = {task["instance_id"]: dict(task) for task in manifest["tasks"]}
     for extra in _jsonl(run_dir / "gold.jsonl"):
         gold.setdefault(extra["instance_id"], {}).update(extra)
@@ -58,8 +62,9 @@ def shakedown(manifest: dict, runs: list[dict]) -> list[tuple[str, bool, str]]:
         ("answers were parsable", bool(scored) and sum(r["answered"] for r in scored) >= 0.9 * len(scored), f"{sum(r['answered'] for r in scored)} of {len(scored)} runs gave one"),
     ]
     if real:
-        checks.append(("cost and tokens were recorded", all(r["cost_usd"] > 0 and r["input_tokens"] > 0 for r in real),
-                       f"{sum(r['cost_usd'] > 0 for r in real)} of {len(real)} runs"))
+        recorded = [r for r in real if (r["cost_usd"] > 0 or r.get("self_hosted")) and r["input_tokens"] > 0]
+        checks.append(("cost and tokens were recorded", len(recorded) == len(real),
+                       f"{len(recorded)} of {len(real)} runs"))
     return checks
 
 

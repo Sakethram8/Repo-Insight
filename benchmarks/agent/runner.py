@@ -25,7 +25,9 @@ from .tasks import Task
 SERVER_NAME = "repo-insight"
 MAP_TOOL_PREFIX = f"mcp__{SERVER_NAME}__"
 READ_ONLY_TOOLS = ["Read", "Grep", "Glob"]      # no shell, no edits, no web: the fix is on GitHub
+EDIT_TOOLS = [*READ_ONLY_TOOLS, "Edit", "Write"]
 MAX_FILES = 5
+STAGES = ("localisation", "end-to-end")
 
 LOCALISE_PROMPT = """\
 You are in a checkout of the {repo} repository, as it was just before the issue below was fixed.
@@ -37,6 +39,20 @@ You have at most {max_turns} turns, so answer before they run out. End your repl
 one JSON object in a ```json block, most likely file first, at most {max_files} files:
 
 {{"files": ["path/from/repo/root.py"], "functions": ["path/from/repo/root.py::ClassName.method"]}}
+
+<issue>
+{issue}
+</issue>
+"""
+
+FIX_PROMPT = """\
+You are in a checkout of the {repo} repository, as it was just before the issue below was fixed.
+
+Resolve the issue by editing the repository's source files. Make the smallest change that fixes \
+it, in keeping with the surrounding code. Do not add or change tests; hidden tests will check \
+your fix. You cannot run code here, so read carefully before you edit.
+
+You have at most {max_turns} turns. Your edits are what counts: make them before the turns run out.
 
 <issue>
 {issue}
@@ -63,6 +79,7 @@ class RunRecord:
     answer_functions: list[str] = field(default_factory=list)
     turns: int = 0
     cost_usd: float = 0.0
+    self_hosted: bool = False      # our own model server: paid by the hour, so cost_usd stays 0
     input_tokens: int = 0          # everything the model read: fresh, cache writes and cache reads
     output_tokens: int = 0
     wall_seconds: float = 0.0
@@ -75,6 +92,7 @@ class RunRecord:
     first_gold_opened: Optional[int] = None   # tool call in which the agent itself named one
     model: str = ""
     transcript: str = ""
+    patch_file: str = ""           # end to end: the agent's edits, as a diff against the base commit
 
     @property
     def key(self) -> tuple:
@@ -86,9 +104,10 @@ class RunRecord:
 
 # -- the prompt and the answer ----------------------------------------------
 
-def localise_prompt(task: Task, arm: Arm) -> str:
-    return LOCALISE_PROMPT.format(repo=task.repo, max_turns=arm.max_turns, max_files=MAX_FILES,
-                                  issue=task.problem_statement.strip())
+def localise_prompt(task: Task, arm: Arm, stage: str = "localisation") -> str:
+    template = FIX_PROMPT if stage == "end-to-end" else LOCALISE_PROMPT
+    return template.format(repo=task.repo, max_turns=arm.max_turns, max_files=MAX_FILES,
+                           issue=task.problem_statement.strip())
 
 
 def parse_answer(text: str, worktree: Optional[Path] = None) -> tuple[list[str], list[str], bool]:
@@ -144,10 +163,33 @@ class ClaudeCode:
     # keeps the file tools inside the checkout. The same for both arms.
     isolation = ["--restricted", "--strict-mcp-config", "--no-session-persistence"]
 
-    def __init__(self, binary: Optional[list[str]] = None, embed: bool = False, name: str = "claude-code"):
+    def __init__(self, binary: Optional[list[str]] = None, embed: bool = False, name: str = "claude-code",
+                 base_url: Optional[str] = None, stage: str = "localisation"):
         self.binary = binary or ["claude"]
         self.embed = embed
         self.name = name
+        self.base_url = base_url
+        self.stage = stage
+        self.tools = EDIT_TOOLS if stage == "end-to-end" else READ_ONLY_TOOLS
+
+    def environment(self, arm: Arm, environ: Optional[dict] = None) -> dict:
+        """The agent's environment. With a base URL, every request goes to that
+        server and none to Anthropic: the sign-in is dropped, and the background
+        model Claude Code uses for small jobs is the arm's model too."""
+        env = agent_environment(environ)
+        if not self.base_url:
+            return env
+        for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+                    "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+            env.pop(key, None)
+        env.update({"ANTHROPIC_BASE_URL": self.base_url,
+                    "ANTHROPIC_AUTH_TOKEN": env.get("ANTHROPIC_AUTH_TOKEN") or "local",
+                    "ANTHROPIC_SMALL_FAST_MODEL": arm.model,
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": arm.model,
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": arm.model,
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": arm.model,
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"})
+        return env
 
     def version(self) -> str:
         try:
@@ -172,8 +214,8 @@ class ClaudeCode:
                 "--model", arm.model, "--max-turns", str(arm.max_turns),
                 "--max-budget-usd", f"{arm.max_budget_usd:g}",
                 "--mcp-config", str(config_path), *self.isolation,
-                "--tools", ",".join(READ_ONLY_TOOLS),
-                "--allowedTools", ",".join([*READ_ONLY_TOOLS, f"mcp__{SERVER_NAME}"])]
+                "--tools", ",".join(self.tools),
+                "--allowedTools", ",".join([*self.tools, f"mcp__{SERVER_NAME}"])]
         if arm.effort:
             argv += ["--effort", arm.effort]
         return argv
@@ -206,9 +248,9 @@ def run_once(agent: ClaudeCode, task: Task, arm: Arm, repeat: int, worktree: Pat
     started = time.perf_counter()
     try:
         with transcript.open("w") as log, (out_dir / f"{stem}.stderr").open("w") as errors:
-            subprocess.run(agent.command(arm, config_path), input=localise_prompt(task, arm),
+            subprocess.run(agent.command(arm, config_path), input=localise_prompt(task, arm, agent.stage),
                            stdout=log, stderr=errors, text=True, cwd=worktree, timeout=timeout,
-                           env=agent_environment())
+                           env=agent.environment(arm))
     except subprocess.TimeoutExpired:
         record.status, record.detail = "timeout", f"killed after {timeout}s"
     except OSError as exc:
@@ -219,7 +261,34 @@ def run_once(agent: ClaudeCode, task: Task, arm: Arm, repeat: int, worktree: Pat
     read_transcript(transcript, record, task.gold_files, worktree)
     if timed_out:
         record.status = "timeout"
+    if agent.stage == "end-to-end":
+        keep_patch(record, worktree, out_dir / f"{stem}.diff")
+    if agent.base_url:
+        # Claude Code prices a model it does not know at its own rates, but our own
+        # server bills by the hour, not the token: that figure is not money spent.
+        record.self_hosted, record.cost_usd = True, 0.0
     return record
+
+
+def keep_patch(record: RunRecord, worktree: Path, target: Path) -> None:
+    """Save the agent's edits as a diff, score the files and functions it changed
+    as its answer, and put the checkout back for the next run."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True,
+                              check=True).stdout
+    # The map's folder keeps its own .gitignore visible on purpose, so it is left
+    # out by name: it is not part of the fix, and it must survive the clean-up.
+    outside_map = ["--", ".", ":(exclude).repo-insight"]
+    git("add", "--all", "--intent-to-add", *outside_map)     # new files show up in the diff too
+    patch = git("diff", "--no-color", "--no-ext-diff", *outside_map)
+    git("reset", "--quiet", "--hard")
+    git("clean", "-fdq", "--exclude", ".repo-insight")
+    target.write_text(patch)
+    record.patch_file = str(target)
+    from .tasks import _is_test_path, changed_lines, gold_functions
+    record.answered = bool(patch.strip())
+    record.answer_files = [path for path in changed_lines(patch) if not _is_test_path(path)]
+    record.answer_functions = gold_functions(worktree, patch)
 
 
 # -- reading a transcript ------------------------------------------------------

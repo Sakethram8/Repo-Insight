@@ -126,6 +126,22 @@ class TestFirstUse:
         settle(workspace, git_repo)
         assert call(workspace, "get_node", {"fqn": "app.auth.login"})["fqn"] == "app.auth.login"
 
+    def test_calls_while_a_first_index_runs_answer_quickly(self, git_repo, gate):
+        # On a large repository every call used to wait the full first-index time.
+        import time
+        workspace = Workspace(cwd=git_repo, embed=False, first_index_wait=1.0, follow_up_wait=0.1)
+        started = time.monotonic()
+        assert call(workspace, "search_code", {"query": "x"})["status"] == "indexing"
+        assert time.monotonic() - started >= 0.9            # the starter waits its turn
+        started = time.monotonic()
+        assert call(workspace, "index_status", {})["status"] == "indexing"
+        assert time.monotonic() - started < 0.5             # progress at once
+        started = time.monotonic()
+        assert call(workspace, "get_node", {"fqn": "app.auth.login"})["status"] == "indexing"
+        assert time.monotonic() - started < 0.6             # a short wait, not the long one
+        gate.set()
+        settle(workspace, git_repo)
+
     def test_a_failed_index_is_reported(self, workspace, monkeypatch):
         def explode(*args, **kwargs):
             raise RuntimeError("disk on fire")

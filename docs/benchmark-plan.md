@@ -271,6 +271,43 @@ hours" and "15 min - 1 hour" bands, or post-cutoff tasks), shrink the tool
 descriptions, and use the budget rungs, where an agent with fewer turns has less
 room to find things by grep.
 
+## Open-weights models against Claude's published score (from 1 November 2026)
+
+The goal changed: an open-weights model with the map should match or beat
+Claude. Claude's published SWE-bench Verified score is the bar; we do not rerun
+Claude. Aggregators report 96% for Claude Opus 5 (no official figure for Opus 5.5
+was found), against roughly 49–60% for Qwen3-Coder-30B depending on the agent
+setup. A map is unlikely to close that gap, so the run measures how much of it
+the map closes: the open model runs with the map and without, on the same tasks,
+and Claude's figure is the reference line.
+
+- **Benchmark:** SWE-bench Verified, end to end, scored as resolve rate by
+  SWE-bench's own evaluator in Docker, which is what published scores report.
+  Tasks are drawn from all 500 so the figure is comparable; they run in a seeded
+  random order, so stopping at the time limit still leaves a fair sample.
+- **Not like for like with published scores:** published agents run code and
+  tests; ours can read and edit but not run anything (`--restricted`, no Bash).
+  That costs points, and it costs both of our arms the same.
+- **Models:** Qwen3-Coder-Next (80B, 3B active; 70.6% on Verified in Qwen's own
+  SWE-Agent setup; about 45 GB at 4 bits) first, served as the FP8 release, then
+  Qwen3-Coder-30B-A3B-Instruct (fits one 24 GB card at 4 bits). The script falls
+  back down that list if vLLM cannot serve a model on ROCm.
+- **Where it runs:** AMD MI300X droplets (AMD Developer Cloud, $2 an hour) on a
+  $100 AMD credit, about 50 hours. vLLM serves the model. Claude Code reaches it
+  through `ANTHROPIC_BASE_URL`, either directly or through a LiteLLM proxy if vLLM
+  does not accept the Anthropic format. `benchmarks/agent/mi300x.sh` does the
+  setup, checks the evaluator on two gold patches, runs the agents while scoring
+  finished patches alongside, and copies everything back.
+- **Harness:** `prepare --stage end-to-end --model NAME`, `run --base-url URL
+  --stop-after-minutes N`, then `evaluate`. With a base URL, the Anthropic sign-in
+  is removed from the agent's environment, and Claude Code's background model is
+  the same open model, so no request reaches Anthropic. There is no spending
+  ceiling and cost is recorded as zero, because the cost is the hour. Each run's
+  edits are kept as a diff, and the checkout is reset before the next run.
+- **Tool descriptions** were cut from about 2,550 tokens to about 1,650 (tools and
+  server instructions, estimated from characters), before Claude Code's own
+  wrapping is added.
+
 ## Decisions needed before Stage 0
 
 1. The fixed opponent: Claude Code with `claude-opus-5`, or something else?

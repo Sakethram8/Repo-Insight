@@ -17,6 +17,7 @@ from typing import Iterable, Optional
 
 SCORED = ("ok", "max_turns", "max_budget", "timeout", "agent_error")   # real outcomes
 MEASURES = [   # key, label, whether higher is better
+    ("resolved", "issues fixed (hidden tests pass)", True),
     ("recall", "gold files named", True),
     ("all_found", "every gold file named", True),
     ("hit1", "first file named is right", True),
@@ -50,6 +51,8 @@ def score_run(run: dict, gold_files: list[str], gold_functions: Optional[list[st
         "cost_usd": float(run.get("cost_usd") or 0.0),
         "wall_seconds": float(run.get("wall_seconds") or 0.0),
     }
+    if run.get("resolved") is not None:
+        scores["resolved"] = float(run["resolved"])
     if run.get("first_gold_seen") is not None:
         scores["first_gold_seen"] = float(run["first_gold_seen"])
     if gold_functions:

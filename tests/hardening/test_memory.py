@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import os
 import threading
+import time
 import tracemalloc
 from pathlib import Path
 
@@ -76,6 +77,12 @@ class TestALongRunningServer:
             edit(git_repo, round_)
             call("search_code", {"query": "login"})
             state.job.done.wait(30)
+        # A job's thread signals done just before it exits; give it a moment, or the
+        # count can catch it on its way out (1 failure in 30 runs). A leaked thread
+        # never exits, so this still fails on a real leak.
+        deadline = time.monotonic() + 5
+        while threading.active_count() > threads and time.monotonic() < deadline:
+            time.sleep(0.05)
         assert threading.active_count() <= threads
         assert open_files() <= files + 1            # SQLite may hold its WAL file open
 

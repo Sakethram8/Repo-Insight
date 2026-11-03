@@ -446,6 +446,73 @@ def cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tool_error(result: dict) -> bool:
+    if "error" not in result:
+        return False
+    print(yellow(result["error"]))
+    for candidate in result.get("did_you_mean", []):
+        print(dim(f"   did you mean: {candidate}"))
+    if result.get("hint"):
+        print(dim(f"   {result['hint']}"))
+    return True
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    result = dispatch("start_here", {"per_kind": args.per_kind}, RepoInsightService(_repo(args)))
+    if _tool_error(result):
+        return 1
+    print(bold("Where to start reading"))
+    for kind, group in result["entry_points"].items():
+        print(f"\n{cyan(kind)} " + dim(f"({group['count']})"))
+        for item in group["top"]:
+            print(f"  {item['fqn']}   " + dim(f"leads to {item['leads_to']}"))
+            if item.get("why"):
+                print(dim(f"      {item['why']}"))
+            if item.get("summary"):
+                print(f"      {item['summary']}")
+    if result["shared"]:
+        print(f"\n{cyan('shared')} {dim('(reached from several entry points)')}")
+        for item in result["shared"]:
+            print(f"  {item['fqn']}   " + dim(f"holds {item['holds']}"))
+    unreached = result["unreached"]
+    print(f"\n{cyan('unreached')} "
+          + dim(f"{unreached['functions']} of {unreached['of']} functions and classes"))
+    for item in unreached["largest"]:
+        print(f"  {item['fqn']}   {dim(item['why'] or '')}")
+    if result["exits"]:
+        print(f"\n{cyan('exits')}  " + ", ".join(f"{k} {v}" for k, v in sorted(result["exits"].items())))
+    return 0
+
+
+def cmd_locate(args: argparse.Namespace) -> int:
+    issue = " ".join(args.issue) if args.issue else sys.stdin.read()
+    result = dispatch("locate", {"issue": issue, "limit": args.limit}, RepoInsightService(_repo(args)))
+    if _tool_error(result):
+        return 1
+    for place in result["start_at"]:
+        print(bold(place["fqn"]) + dim(f"   {place['file']}"))
+        if place.get("you_are_here"):
+            print(f"  {place['you_are_here']}")
+        if place.get("summary"):
+            print(dim(f"  {place['summary']}"))
+    if result.get("also"):
+        print(dim("also: " + ", ".join(result["also"])))
+    return 0
+
+
+def cmd_walk(args: argparse.Namespace) -> int:
+    result = dispatch("walk", {"fqn": args.fqn, "depth": args.depth, "limit": args.limit},
+                      RepoInsightService(_repo(args)))
+    if _tool_error(result):
+        return 1
+    if result.get("you_are_here"):
+        print(dim(result["you_are_here"]))
+    print(result["story"])
+    if result.get("truncated"):
+        print(dim("… more (--limit, --depth)"))
+    return 0
+
+
 def cmd_browse(args: argparse.Namespace) -> int:
     service = RepoInsightService(_repo(args))
     arguments = {"limit": args.limit}
@@ -820,6 +887,23 @@ def build_parser() -> argparse.ArgumentParser:
                                help="folder or file path, or a module/class name (default: root)")
     browse_parser.add_argument("--limit", type=int, default=60)
     browse_parser.set_defaults(func=cmd_browse)
+
+    start_parser = subparsers.add_parser(
+        "start", help="where to start reading: entry points, shared code, what nothing reaches")
+    start_parser.add_argument("--per-kind", type=int, default=6)
+    start_parser.set_defaults(func=cmd_start)
+
+    locate_parser = subparsers.add_parser(
+        "locate", help="an issue in plain words → where to start, with routes")
+    locate_parser.add_argument("issue", nargs="*", help="the issue text (default: stdin)")
+    locate_parser.add_argument("--limit", type=int, default=3)
+    locate_parser.set_defaults(func=cmd_locate)
+
+    walk_parser = subparsers.add_parser("walk", help="what happens from a function, as a story")
+    walk_parser.add_argument("fqn")
+    walk_parser.add_argument("--depth", type=int, default=4)
+    walk_parser.add_argument("--limit", type=int, default=40)
+    walk_parser.set_defaults(func=cmd_walk)
 
     flow_parser = subparsers.add_parser("flow", help="what data moves in and out")
     flow_parser.add_argument("fqn")

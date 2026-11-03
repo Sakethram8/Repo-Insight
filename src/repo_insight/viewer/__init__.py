@@ -9,6 +9,12 @@ modules and subfolders into a disc of its own, placing the most connected
 neighbours side by side. Discs never overlap, and the same repo always draws the
 same way. Zoomed out, the page shows only folders and the dependencies between them.
 
+It also carries the reading tree (reading_tree.py), so a person can walk the
+code the way an agent does: "Start here" lists the entry points; picking one plays
+its story step by step on the map; any function shows its route from an entry
+point ("you are here"). Stories are computed here, with the same `walk` the agents
+use, over the nodes the page shows; the page only plays them.
+
 Output is one self-contained HTML file: no server, no CDN, no build step.
 """
 
@@ -22,6 +28,7 @@ from pathlib import Path
 from typing import Optional
 
 
+from ..reading_tree import ENTRY_ORDER, ROOT as TREE_ROOT, SHARED, UNREACHED, place, walk
 from ..store import GraphStore
 
 logger = logging.getLogger(__name__)
@@ -31,9 +38,15 @@ _PLACEHOLDER = "/*__GRAPH_DATA__*/"
 
 # Edge kinds worth drawing, in draw order (later kinds paint on top).
 _VISIBLE_EDGE_KINDS = (
-    "IMPORTS", "CONTAINS", "CALLS", "READS", "MUTATES", "RETURNS", "ACCEPTS",
+    "IMPORTS", "CONTAINS", "CALLS", "REFERS", "READS", "MUTATES", "RETURNS", "ACCEPTS",
     "RAISES", "INHERITS", "DEPENDS_ON",
 )
+ENTRIES_PER_KIND = 8
+ENTRY_WALK = {"max_nodes": 60, "max_depth": 6}    # an entry point's story: kept whole on the map
+NODE_WALK = {"max_nodes": 30, "max_depth": 4}     # any other function's, over what the map shows
+EFFECT_EXITS = ("network", "database", "filesystem", "process")
+# Walk step flags, as bits.
+IF, SEEN, GUESS, IMPLIED = 1, 2, 4, 8
 FOLDER_PADDING = 26.0   # space between a folder's contents and its drawn edge
 GAP = 14.0              # space between neighbouring discs inside a folder
 ROOT = "<repo>"
@@ -67,7 +80,13 @@ def _script_safe(data: str) -> str:
 def build_payload(store: GraphStore, *, max_nodes: int = 2500,
                   repo_name: str = "repository") -> dict:
     """Assemble nodes, edges, layout and metadata for the page."""
-    kept = _select_nodes(store, max_nodes)
+    entries = _entry_points(store)
+    must: set[str] = set()
+    for group in entries:
+        for item in group["top"]:
+            must.add(item["id"])
+            must.update(step.node_id for step in walk(store, item["id"], **ENTRY_WALK))
+    kept = _select_nodes(store, max_nodes, must)
     kept_ids = {node.id for node in kept}
 
     edges = [
@@ -81,6 +100,8 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
     tests_only = _tests_only(kept)
     stats = store.stats()
 
+    index = {node.id: i for i, node in enumerate(kept)}
+    reading = _reading(store, kept, index, entries)
     node_payload = []
     for node in kept:
         (x, y), r = positions[node.id], radii.get(node.id, 0.0)
@@ -104,6 +125,7 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
             "x": round(x, 1),
             "y": round(y, 1),
             **({"r": round(r, 1), "c": node.child_count} if node.kind == "directory" else {}),
+            **reading["per_node"].get(node.id, {}),
         })
 
     edge_payload = [
@@ -114,6 +136,10 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
             **({"c": 1} if edge.conditional else {}),
         }
         for edge in edges
+        # A class named in a type annotation is a REFERS edge too; only a function
+        # handed on as a value (a callback, a view) is worth a line.
+        if edge.kind != "REFERS" or (index.get(edge.dst) is not None
+                                     and kept[index[edge.dst]].kind == "function")
     ]
 
     return {
@@ -121,6 +147,8 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
         "nodes": node_payload,
         "edges": edge_payload,
         "modules": sorted({node.module for node in kept if node.module}),
+        "start": reading["start"],
+        "walks": reading["walks"],
         "stats": {
             "files": stats["files"],
             "directories": len(folders),
@@ -136,13 +164,117 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
     }
 
 
-def _select_nodes(store: GraphStore, max_nodes: int) -> list:
-    """Keep every folder and module, then the most connected classes and functions."""
+def _select_nodes(store: GraphStore, max_nodes: int, must: set[str] = frozenset()) -> list:
+    """Keep every folder and module, the entry points and their stories (*must*), then
+    the most connected classes and functions."""
     structure = list(store.iter_nodes(kind="directory")) + list(store.iter_nodes(kind="module"))
     others = [n for n in store.iter_nodes() if n.kind in ("class", "function")]
-    others.sort(key=lambda n: (-(n.fan_in * 2 + n.fan_out), n.is_test, n.id))
-    budget = max(max_nodes - len(structure), 0)
+    others.sort(key=lambda n: (n.id not in must, -(n.fan_in * 2 + n.fan_out), n.is_test, n.id))
+    budget = max(max_nodes - len(structure), len([n for n in others if n.id in must]))
     return structure + others[:budget]
+
+
+def _has_tree(store: GraphStore) -> bool:
+    return store.conn.execute("SELECT 1 FROM reading_tree LIMIT 1").fetchone() is not None
+
+
+def _entry_points(store: GraphStore) -> list[dict]:
+    """Entry points by kind, each ranked by how much code its routes lead to."""
+    if not _has_tree(store):
+        return []
+    conn = store.conn
+    reach = {row["origin"]: row["n"] for row in conn.execute(
+        "SELECT origin, count(*) AS n FROM reading_tree WHERE origin IS NOT NULL GROUP BY origin")}
+    why = {}
+    for row in conn.execute("SELECT node_id, kind, evidence FROM boundaries "
+                            "WHERE direction = 'entry' AND kind != 'test'"):
+        why.setdefault((row["node_id"], row["kind"]), row["evidence"])
+    by_kind: dict[str, list[str]] = defaultdict(list)
+    for row in conn.execute("SELECT node_id, role FROM reading_tree WHERE parent = ?", (TREE_ROOT,)):
+        by_kind[row["role"]].append(row["node_id"])
+    groups = []
+    for kind in ENTRY_ORDER:
+        members = sorted(by_kind.get(kind, ()), key=lambda n: (-reach.get(n, 0), n))
+        if members:
+            groups.append({"kind": kind, "count": len(members), "top": [
+                {"id": node_id, "leads": reach.get(node_id, 1), "why": why.get((node_id, kind), "")}
+                for node_id in members[:ENTRIES_PER_KIND]]})
+    return groups
+
+
+def _reading(store: GraphStore, kept: list, index: dict[str, int], entries: list[dict]) -> dict:
+    """The reading tree, shaped for the page.
+
+    per_node   "rt" its route from an entry point: node indexes, or a short name for a
+               step not on the map; "rg" which steps are guesses; "rk" how the route
+               starts ("cli", or "unreached: why"); "ex" its exits; "role" if it is an
+               entry point
+    walks      node index → its story: [node index, depth, flags, calls left off the map]
+    start      the entry points, the shared shelf and what nothing reaches
+    """
+    result: dict = {"per_node": {}, "walks": {}, "start": None}
+    if not _has_tree(store):
+        return result
+    conn = store.conn
+    kept_ids = set(index)
+    entry_ids = {item["id"] for group in entries for item in group["top"]}
+    roles = {row["node_id"]: row["role"] for row in conn.execute(
+        "SELECT node_id, role FROM reading_tree WHERE role IS NOT NULL")}
+    reasons = {row["node_id"]: row["reason"] for row in conn.execute(
+        "SELECT node_id, reason FROM reading_tree WHERE role = 'probable'")}
+    exits: dict[str, list[str]] = defaultdict(list)
+    for row in conn.execute("SELECT node_id, kind, target FROM boundaries WHERE direction = 'exit' "
+                            "ORDER BY node_id, line"):
+        if row["kind"] in EFFECT_EXITS and len(exits[row["node_id"]]) < 4:
+            exits[row["node_id"]].append(f"{row['kind']}: {row['target']}")
+
+    def label(node_id: str) -> str:
+        return ".".join(node_id.rsplit(".", 2)[-2:])
+
+    for node in kept:
+        if node.kind not in ("function", "class"):
+            continue
+        info: dict = {}
+        where = place(store, node.id)
+        if where is not None:
+            info["rt"] = [index[step] if step in kept_ids else label(step) for step in where.route]
+            guesses = [i + 1 for i, link in enumerate(where.links) if link == "by name"]
+            if guesses:
+                info["rg"] = guesses
+            info["rk"] = (roles.get(where.route[0]) or "entry") if where.reached else (
+                "unreached: " + (reasons.get(where.route[0]) or "nothing reaches it"))
+        if node.id in roles and roles[node.id] != "probable":
+            info["role"] = roles[node.id]
+        if exits.get(node.id):
+            info["ex"] = exits[node.id]       # not "x": that is the node's position
+        result["per_node"][node.id] = info
+
+        steps = walk(store, node.id, within=kept_ids,
+                     **(ENTRY_WALK if node.id in entry_ids else NODE_WALK))
+        if len(steps) > 1 or steps[0].hidden:
+            result["walks"][index[node.id]] = [
+                [index[step.node_id], step.depth,
+                 (IF if step.conditional else 0) | (SEEN if step.seen else 0)
+                 | (GUESS if step.how == "by name" else 0)
+                 | (IMPLIED if step.how and step.how != "by name" else 0),
+                 step.hidden]
+                for step in steps]
+
+    total = conn.execute("SELECT count(*) FROM reading_tree").fetchone()[0]
+    unreached = conn.execute("SELECT COALESCE(sum(subtree), 0) FROM reading_tree WHERE parent = ?",
+                             (UNREACHED,)).fetchone()[0]
+    shared = [{"i": index[row["node_id"]], "holds": row["subtree"]} for row in conn.execute(
+        "SELECT node_id, subtree FROM reading_tree WHERE parent = ? ORDER BY subtree DESC LIMIT 12",
+        (SHARED,)) if row["node_id"] in index][:5]
+    result["start"] = {
+        "entries": [{"kind": group["kind"], "count": group["count"],
+                     "top": [{"i": index[item["id"]], "leads": item["leads"], "why": item["why"]}
+                             for item in group["top"] if item["id"] in index]}
+                    for group in entries],
+        "shared": shared,
+        "unreached": {"n": unreached, "of": total},
+    }
+    return result
 
 
 def _layout(nodes: list, edges: list) -> tuple[dict[str, tuple[float, float]], dict[str, float]]:

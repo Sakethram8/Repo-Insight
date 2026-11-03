@@ -24,7 +24,7 @@ from ..model import Edge, FlowSite, Node
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "8"
+SCHEMA_VERSION = "13"
 STORE_DIRNAME = ".repo-insight"
 DB_FILENAME = "graph.db"
 
@@ -75,8 +75,18 @@ class GraphStore:
         _keep_out_of_git(self.db_path.parent)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(_SCHEMA_PATH.read_text())
-        self._check_version()
+        self._search_pending: Optional[set[str]] = None   # see defer_search_rows
+        # Indexing writes a million rows in key order the indexes do not share; with
+        # SQLite's ~2 MB default cache the B-trees thrash. Up to 128 MB, used as needed.
+        self.conn.execute("PRAGMA cache_size = -131072")
+        try:
+            self.conn.executescript(_SCHEMA_PATH.read_text())
+            self._check_version()
+        except sqlite3.OperationalError:
+            # The script indexes a column an older file's table lacks (v11's
+            # reading_tree has no `origin`): migrate first, then finish the script.
+            self._check_version()
+            self.conn.executescript(_SCHEMA_PATH.read_text())
         self._note_location()
 
     # -- lifecycle ----------------------------------------------------------
@@ -178,8 +188,7 @@ class GraphStore:
         node_ids = [r["id"] for r in self.conn.execute(
             f"SELECT id FROM nodes WHERE file_path IN ({marks})", paths)]
         if node_ids:
-            self._delete_nodes(node_ids)
-        self.conn.execute(f"DELETE FROM edges WHERE file_path IN ({marks})", paths)
+            self._delete_nodes(node_ids)       # their edges go with them, by source
         self.conn.execute(f"DELETE FROM files WHERE path IN ({marks})", paths)
         return len(node_ids)
 
@@ -214,6 +223,7 @@ class GraphStore:
                 node.summary, node.summary_source, node.summary_model, node.summary_body_hash,
                 node.fan_in, node.fan_out,
             ))
+        rows.sort(key=lambda row: row[0])        # the primary key's order: appends, not splits
 
         self.conn.executemany(
             """INSERT INTO nodes(
@@ -250,8 +260,31 @@ class GraphStore:
                    fan_in=excluded.fan_in, fan_out=excluded.fan_out""",
             rows,
         )
-        self._sync_search_rows([r[0] for r in rows])
+        if self._search_pending is None:
+            self._sync_search_rows([r[0] for r in rows])
+        else:
+            self._search_pending.update(r[0] for r in rows)
         return count
+
+    # -- search rows ----------------------------------------------------------
+
+    def defer_search_rows(self) -> None:
+        """Until flush_search_rows(), note which nodes change instead of rewriting
+        their search rows each time. An index run touches a function's row three
+        times (node, step list, docstring summary), and an FTS update is a delete and
+        a re-insert of every word: 11 s of a Home Assistant index, for one row."""
+        if self._search_pending is None:
+            self._search_pending = set()
+
+    def flush_search_rows(self) -> None:
+        """Write the search rows of every node changed since defer_search_rows()."""
+        pending, self._search_pending = self._search_pending, None
+        if pending:
+            self._sync_search_rows(sorted(pending))
+
+    def discard_search_rows(self) -> None:
+        """Forget deferred rows (the transaction they belonged to was rolled back)."""
+        self._search_pending = None
 
     def _sync_search_rows(self, node_ids: list[str]) -> None:
         """Rewrite the search rows for *node_ids* from what the nodes table now holds.
@@ -336,8 +369,26 @@ class GraphStore:
             (summary, source, model, body_hash,
              json.dumps(basis, sort_keys=True) if basis else None, node_id),
         )
+        if self._search_pending is not None:
+            self._search_pending.add(node_id)
+            return
         self.conn.execute("UPDATE nodes_fts SET summary = ? WHERE rowid = "
                           "(SELECT rowid FROM nodes WHERE id = ?)", (summary, node_id))
+
+    def set_summaries(self, rows: Iterable[tuple[str, str, str, Optional[str]]]) -> None:
+        """Many summaries at once, as set_summary would store them: (node id, summary,
+        source, body hash). No model and no roll-up basis: the free tiers."""
+        rows = list(rows)
+        self.conn.executemany(
+            "UPDATE nodes SET summary = ?, summary_source = ?, summary_model = NULL, "
+            "summary_body_hash = ?, summary_stale = 0, summary_basis = NULL WHERE id = ?",
+            [(summary, source, body_hash, node_id) for node_id, summary, source, body_hash in rows])
+        if self._search_pending is not None:
+            self._search_pending.update(node_id for node_id, _, _, _ in rows)
+            return
+        self.conn.executemany("UPDATE nodes_fts SET summary = ? WHERE rowid = "
+                              "(SELECT rowid FROM nodes WHERE id = ?)",
+                              [(summary, node_id) for node_id, summary, _, _ in rows])
 
     def mark_summary_stale(self, node_id: str, stale: bool = True) -> None:
         self.conn.execute("UPDATE nodes SET summary_stale = ? WHERE id = ?", (int(stale), node_id))
@@ -376,6 +427,9 @@ class GraphStore:
                          edge.count, int(edge.resolved), int(edge.external), edge.detail,
                          edge.summary, edge.summary_source, edge.first_seq,
                          int(edge.conditional), int(edge.in_loop), int(edge.in_handler)))
+        # In key order, the table (stored in key order) is appended to rather than
+        # split all over: denser pages, fewer of them touched.
+        rows.sort(key=lambda row: (row[0], row[1], row[2]))
         self.conn.executemany(
             """INSERT INTO edges(src, dst, kind, file_path, line, count, resolved,
                                  external, detail, summary, summary_source,
@@ -440,15 +494,19 @@ class GraphStore:
             [(fp, node_id) for node_id, fp in items],
         )
 
-    def wipe(self) -> None:
-        """Drop all indexed content, keeping the file and its schema."""
+    def wipe(self, compact: bool = True) -> None:
+        """Drop all indexed content, keeping the file and its schema. *compact* shrinks
+        the file too; a rebuild that refills it straight away passes False (VACUUM
+        of Home Assistant's map took 14 s, and the space is reused anyway)."""
         for table in ("edges", "nodes", "nodes_fts", "embeddings", "files", "flow_sites",
-                      "summary_leases"):
+                      "summary_leases", "boundaries", "reading_tree", "tree_links", "reexports"):
             self.conn.execute(f"DELETE FROM {table}")
         # What wrote the summaries and vectors that were just deleted no longer applies.
-        self.conn.execute("DELETE FROM meta WHERE key IN ('summary_model', 'embed_model')")
+        self.conn.execute("DELETE FROM meta WHERE key IN ('summary_model', 'embed_model', "
+                          "'reexports_version')")
         self.conn.commit()
-        self.conn.execute("VACUUM")               # deleting rows alone never shrinks the file
+        if compact:
+            self.conn.execute("VACUUM")           # deleting rows alone never shrinks the file
 
     def snapshot_summaries(self, paths: Iterable[str]) -> dict[str, tuple]:
         """Capture summaries for the nodes of *paths* before they are reparsed.
@@ -561,11 +619,22 @@ class GraphStore:
 
     def set_flow_summary(self, node_id: str, text: Optional[str], source: str,
                          body_hash: Optional[str]) -> None:
-        self.conn.execute(
+        self.set_flow_summaries([(node_id, text, source, body_hash)])
+
+    def set_flow_summaries(self, rows: Iterable[tuple[str, Optional[str], str, Optional[str]]]) -> None:
+        """Many step lists at once: (node id, text, source, body hash). One statement
+        per table instead of two per function (33k functions in Django)."""
+        rows = list(rows)
+        self.conn.executemany(
             "UPDATE nodes SET flow_summary = ?, flow_source = ?, flow_body_hash = ? WHERE id = ?",
-            (text, source if text else None, body_hash if text else None, node_id))
-        self.conn.execute("UPDATE nodes_fts SET flow = ? WHERE rowid = "
-                          "(SELECT rowid FROM nodes WHERE id = ?)", (text or "", node_id))
+            [(text, source if text else None, body_hash if text else None, node_id)
+             for node_id, text, source, body_hash in rows])
+        if self._search_pending is not None:
+            self._search_pending.update(node_id for node_id, _, _, _ in rows)
+            return
+        self.conn.executemany("UPDATE nodes_fts SET flow = ? WHERE rowid = "
+                              "(SELECT rowid FROM nodes WHERE id = ?)",
+                              [(text or "", node_id) for node_id, text, _, _ in rows])
 
     # -- agent work leases ---------------------------------------------------
 
@@ -760,8 +829,57 @@ def _migrate_7_to_8(store: GraphStore) -> str:
     return "8"
 
 
+def _migrate_8_to_9(store: GraphStore) -> str:
+    """v9 adds entry and exit points. They are derived from the graph, so the table
+    starts empty and the next index run fills it (even when no file changed)."""
+    store.conn.executescript(_SCHEMA_PATH.read_text())
+    return "9"
+
+
+def _migrate_9_to_10(store: GraphStore) -> str:
+    """v10 adds the reading tree: derived, filled by the next index run."""
+    store.conn.executescript(_SCHEMA_PATH.read_text())
+    return "10"
+
+
+def _migrate_10_to_11(store: GraphStore) -> str:
+    """v11 records how each route step is linked. The tree is derived: recreate it
+    and let the next index run fill it."""
+    store.conn.execute("DROP TABLE IF EXISTS reading_tree")
+    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.execute("DELETE FROM meta WHERE key = 'tree_version'")
+    return "11"
+
+
+def _migrate_11_to_12(store: GraphStore) -> str:
+    """v12 records which entry point each route starts at. Derived: recreated."""
+    store.conn.execute("DROP TABLE IF EXISTS reading_tree")
+    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.execute("DELETE FROM meta WHERE key = 'tree_version'")
+    return "12"
+
+
+def _migrate_12_to_13(store: GraphStore) -> str:
+    """v13 stores edges in key order (WITHOUT ROWID) and drops the indexes by source
+    (the key serves it) and by file (unused). Copied, not reparsed."""
+    conn = store.conn
+    columns = [row["name"] for row in conn.execute("PRAGMA table_info(edges)")]
+    conn.execute("DROP INDEX IF EXISTS idx_edges_src")
+    conn.execute("DROP INDEX IF EXISTS idx_edges_file")
+    conn.execute("DROP INDEX IF EXISTS idx_edges_dst")
+    conn.execute("DROP INDEX IF EXISTS idx_edges_kind")
+    conn.execute("ALTER TABLE edges RENAME TO edges_v12")
+    conn.executescript(_SCHEMA_PATH.read_text())          # the new edges table and indexes
+    listed = ", ".join(columns)
+    conn.execute(f"INSERT OR IGNORE INTO edges ({listed}) SELECT {listed} FROM edges_v12")
+    conn.execute("DROP TABLE edges_v12")
+    return "13"
+
+
 _MIGRATIONS = {"3": _migrate_3_to_4, "4": _migrate_4_to_5, "5": _migrate_5_to_6,
-               "6": _migrate_6_to_7, "7": _migrate_7_to_8}
+               "6": _migrate_6_to_7, "7": _migrate_7_to_8, "8": _migrate_8_to_9,
+               "9": _migrate_9_to_10, "10": _migrate_10_to_11,
+               "11": _migrate_11_to_12, "12": _migrate_12_to_13}
 
 
 def _row_to_node(row: sqlite3.Row) -> Node:

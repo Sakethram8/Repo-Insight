@@ -11,7 +11,7 @@
     --calls: #4f46e5; --imports: #94a3b8; --contains: #cbd5e1; --reads: #0d9488;
     --mutates: #d97706; --returns: #7c3aed; --accepts: #2563eb; --raises: #dc2626;
     --inherits: #db2777; --module: #64748b; --class: #7c3aed; --function: #2563eb;
-    --depends: #0f766e; --directory: #64748b;
+    --depends: #0f766e; --directory: #64748b; --refers: #0891b2; --route: #ea580c;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -20,7 +20,7 @@
       --calls: #818cf8; --imports: #475569; --contains: #334155; --reads: #2dd4bf;
       --mutates: #fbbf24; --returns: #a78bfa; --accepts: #60a5fa; --raises: #f87171;
       --inherits: #f472b6; --module: #94a3b8; --class: #a78bfa; --function: #60a5fa;
-      --depends: #5eead4; --directory: #94a3b8;
+      --depends: #5eead4; --directory: #94a3b8; --refers: #22d3ee; --route: #fb923c;
     }
   }
   * { box-sizing: border-box; }
@@ -98,6 +98,29 @@
   }
   #tip .t { font-family: ui-monospace, Menlo, monospace; font-weight: 600; }
   #tip .d { color: var(--muted); margin-top: 2px; }
+  .entry { padding: 5px 7px; border-radius: 6px; cursor: pointer; }
+  .entry:hover { background: var(--hover); }
+  .entry .n { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; word-break: break-all; }
+  .entry .s { color: var(--muted); font-size: 11px; word-break: break-word; }
+  .kind { font-size: 10.5px; font-weight: 600; color: var(--route); margin: 8px 0 2px; }
+  .crumbs { margin: 6px 0 8px; font-size: 11.5px; line-height: 1.7; }
+  .crumbs .c { font-family: ui-monospace, Menlo, monospace; cursor: pointer; color: var(--accent); }
+  .crumbs .c.off { color: var(--muted); cursor: default; }
+  .crumbs .g { color: var(--muted); }
+  .exits { margin: 4px 0 8px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--mutates); }
+  .btn { display: inline-block; padding: 4px 10px; margin: 2px 4px 2px 0; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit;
+    font-size: 12px; cursor: pointer; }
+  .btn:hover { border-color: var(--route); }
+  .btn.go { border-color: var(--route); color: var(--route); font-weight: 600; }
+  .btn:disabled { opacity: .4; cursor: default; }
+  .step { padding: 2px 6px; border-radius: 5px; cursor: pointer; font-family: ui-monospace, Menlo, monospace;
+    font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .step:hover { background: var(--hover); }
+  .step.cur { background: var(--hover); outline: 1px solid var(--route); }
+  .step.later { opacity: .55; }
+  .step .t { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 10px; color: var(--muted); margin-left: 4px; }
+  .step .x { display: block; color: var(--mutates); font-size: 10.5px; }
   #hint {
     position: absolute; left: 12px; bottom: 10px; color: var(--muted); font-size: 11px;
     background: var(--panel); border: 1px solid var(--border); padding: 4px 9px; border-radius: 6px;
@@ -108,7 +131,7 @@
 <div id="stage">
   <canvas id="cv"></canvas>
   <div id="tip"></div>
-  <div id="hint">drag to pan · scroll to zoom (out for folders) · click a node · / to search</div>
+  <div id="hint">drag to pan · scroll to zoom (out for folders) · click a node · / to search · ← → step through a story</div>
 </div>
 
 <aside id="side">
@@ -126,6 +149,7 @@ const DATA = /*__GRAPH_DATA__*/;
 
 const EDGE_STYLE = {
   CALLS:    {c: "--calls",    label: "calls"},
+  REFERS:   {c: "--refers",   label: "passes on"},
   IMPORTS:  {c: "--imports",  label: "imports"},
   CONTAINS: {c: "--contains", label: "contains"},
   READS:    {c: "--reads",    label: "reads"},
@@ -157,6 +181,11 @@ const enabled = new Set(Object.keys(EDGE_STYLE));
 enabled.delete("CONTAINS");
 let showTests = false;
 let selected = null, hovered = null;
+// A story being played: its steps ({id, d: depth, f: flags, h: calls off the map,
+// p: the step that made the call}) and the one on screen.
+let route = null;
+const IF = 1, SEEN = 2, GUESS = 4, IMPLIED = 8;
+const nodeIndex = new Map(DATA.nodes.map((n, i) => [n.id, i]));
 
 const canvas = document.getElementById("cv");
 const ctx = canvas.getContext("2d");
@@ -206,8 +235,11 @@ function draw() {
   ctx.translate(view.x, view.y);
   ctx.scale(view.k, view.k);
 
-  const focus = selected ? neighborhood(selected) : null;
-  const zoomedOut = folderView();
+  const onRoute = route ? new Set(route.steps.map(s => s.id)) : null;
+  // Steps told so far: the ones that get a label (all of them at once pile up).
+  const told = route ? new Set(route.steps.slice(0, route.i + 1).map(s => s.id)) : null;
+  const focus = route ? onRoute : (selected ? neighborhood(selected) : null);
+  const zoomedOut = route ? false : folderView();
 
   // Folders: a faint disc around their contents, biggest first so nested ones sit on top.
   for (const f of folders) {
@@ -233,6 +265,7 @@ function draw() {
     if (!a || !b || !visible(a) || !visible(b)) continue;
     const inFocus = !focus || (focus.has(e.s) && focus.has(e.t));
     if (focus && !inFocus) continue;
+    if (route) continue;                      // a story draws its own path below
     ctx.strokeStyle = css(EDGE_STYLE[e.k].c);
     if (e.k === "DEPENDS_ON") {
       ctx.globalAlpha = focus ? 0.9 : 0.5;
@@ -250,9 +283,11 @@ function draw() {
   }
   ctx.setLineDash([]);
   ctx.globalAlpha = 1;
+  if (route) drawRoute();
 
   for (const n of DATA.nodes) {
-    if (!visible(n) || n.k === "directory") continue;
+    if (!visible(n) && !(onRoute && onRoute.has(n.id))) continue;
+    if (n.k === "directory") continue;
     if (zoomedOut && n.k !== "module") continue;
     const dim = focus && !focus.has(n.id);
     ctx.globalAlpha = dim ? 0.12 : 1;
@@ -260,7 +295,13 @@ function draw() {
     ctx.beginPath();
     ctx.arc(n.x, n.y, radius(n), 0, Math.PI * 2);
     ctx.fill();
-    if (n.id === selected) {
+    if (route && n.id === route.steps[route.i].id) {
+      ctx.strokeStyle = css("--route");
+      ctx.lineWidth = 3 / view.k;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, radius(n) + 5 / view.k, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (n.id === selected) {
       ctx.strokeStyle = css("--text");
       ctx.lineWidth = 2 / view.k;
       ctx.stroke();
@@ -293,6 +334,16 @@ function draw() {
     if (!visible(n) || n.k === "directory") continue;
     if (zoomedOut) continue;
     const isModule = n.k === "module";
+    if (route && !isModule) {
+      if (!told.has(n.id) && n.id !== hovered) continue;
+      const current = n.id === route.steps[route.i].id;
+      ctx.globalAlpha = current ? 1 : 0.8;
+      ctx.fillStyle = css(current ? "--route" : "--text");
+      ctx.font = `${current ? "700 " : ""}${Math.min((current ? 14 : 12) / view.k, 15)}px ui-sans-serif, system-ui, sans-serif`;
+      ctx.fillText(n.n, n.x, n.y - radius(n) - 3 / view.k);
+      ctx.font = `${Math.min(12 / view.k, 13)}px ui-sans-serif, system-ui, sans-serif`;
+      continue;
+    }
     if (!isModule && (!showLabels || (n.in < 2 && n.id !== selected && n.id !== hovered))) continue;
     if (isModule && view.k < 0.25) continue;
     const dim = focus && !focus.has(n.id);
@@ -301,6 +352,39 @@ function draw() {
     ctx.fillText(isModule ? n.id : n.n, n.x, n.y - radius(n) - 3 / view.k);
   }
   ctx.restore();
+}
+
+// The story so far as a path: each step drawn from the step that made the call.
+function drawRoute() {
+  const color = css("--route");
+  for (let k = 1; k < route.steps.length; k++) {
+    const step = route.steps[k];
+    if (step.p < 0) continue;
+    const a = byId.get(route.steps[step.p].id), b = byId.get(step.id);
+    if (!a || !b) continue;
+    const done = k <= route.i;
+    ctx.globalAlpha = done ? 0.95 : 0.16;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = (done ? 2.6 : 1.2) / view.k;
+    ctx.setLineDash(step.f & (IF | GUESS) ? [5 / view.k, 4 / view.k] : []);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    if (done) {                                 // an arrowhead where the call lands
+      const ang = Math.atan2(b.y - a.y, b.x - a.x), r = radius(b) + 3 / view.k, s = 7 / view.k;
+      const tx = b.x - Math.cos(ang) * r, ty = b.y - Math.sin(ang) * r;
+      ctx.setLineDash([]);
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(tx - Math.cos(ang - 0.45) * s, ty - Math.sin(ang - 0.45) * s);
+      ctx.lineTo(tx - Math.cos(ang + 0.45) * s, ty - Math.sin(ang + 0.45) * s);
+      ctx.fill();
+    }
+  }
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 1;
 }
 
 function nodeAt(px, py) {
@@ -380,6 +464,7 @@ const searchEl = document.getElementById("search");
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
 function select(id, recenter) {
+  route = null;
   selected = id;
   if (id && recenter) {
     const n = byId.get(id);
@@ -461,6 +546,7 @@ function renderPanel() {
         ${esc(n.f)}:${Number(n.l) || 0}
       </div>
       <div class="meta">${Number(n.in) || 0} callers · ${Number(n.out) || 0} callees</div>
+      ${whereHtml(n)}
     </div>
     ${section("data flow", flow.map(e => relRow(e, "out")))}
     ${section("calls", calls.map(e => relRow(e, "out")))}
@@ -470,6 +556,127 @@ function renderPanel() {
     <button class="rel" data-go="">← back to overview</button>
   `;
   bindGo();
+}
+
+// "You are here": the route from an entry point, each step clickable when it is on the map.
+function crumbs(n) {
+  if (!n.rt) return "";
+  const guessed = new Set(n.rg || []);
+  const parts = n.rt.map((ref, k) => {
+    const mark = guessed.has(k) ? '<span class="g" title="matched by name: a guess">?</span>' : "";
+    if (typeof ref === "number") {
+      const other = DATA.nodes[ref];
+      return `<span class="c" data-go="${esc(other.id)}">${esc(other.n)}</span>${mark}`;
+    }
+    return `<span class="c off" title="not on this map">${esc(ref)}</span>${mark}`;
+  });
+  return `<div class="crumbs"><span class="tag">${esc(n.rk || "")}</span>${parts.join(" → ")}</div>`;
+}
+
+function whereHtml(n) {
+  const i = nodeIndex.get(n.id);
+  return `${n.role ? `<div class="meta"><span class="tag" style="color:${css("--route")}">entry point · ${esc(n.role)}</span></div>` : ""}
+    ${n.rt ? `<h2 style="margin-top:10px">you are here</h2>${crumbs(n)}` : ""}
+    ${n.ex ? `<div class="exits">${n.ex.map(x => "⇥ " + esc(x)).join("<br>")}</div>` : ""}
+    ${DATA.walks && DATA.walks[i] ? `<button class="btn go" data-walk="${i}">▶ walk from here</button>` : ""}`;
+}
+
+// -- stories -----------------------------------------------------------------
+function startRoute(i) {
+  const raw = DATA.walks[i];
+  if (!raw) return;
+  const steps = raw.map(([idx, d, f, h]) => ({id: DATA.nodes[idx].id, d, f, h, p: -1}));
+  for (let k = 1; k < steps.length; k++) {     // the step that made this call
+    for (let j = k - 1; j >= 0; j--) if (steps[j].d === steps[k].d - 1) { steps[k].p = j; break; }
+  }
+  route = {start: steps[0].id, steps, i: 0};
+  selected = null;
+  routeGo(0, true);
+}
+
+function routeGo(k, zoom) {
+  if (!route) return;
+  route.i = Math.max(0, Math.min(k, route.steps.length - 1));
+  const n = byId.get(route.steps[route.i].id);
+  if (n) {
+    if (zoom) view.k = Math.max(view.k, 2.6);
+    view.x = stage.clientWidth / 2 - n.x * view.k;
+    view.y = stage.clientHeight / 2 - n.y * view.k;
+  }
+  renderRoute();
+  draw();
+}
+
+function endRoute() { route = null; renderPanel(); draw(); }
+
+function renderRoute() {
+  const start = byId.get(route.start);
+  const rows = route.steps.map((s, k) => {
+    const n = byId.get(s.id);
+    const tags = [s.f & IF ? "if" : "", s.f & GUESS ? "guess" : "", s.f & IMPLIED ? "implied" : "",
+                  s.f & SEEN ? "seen above" : "", s.h ? `+${Number(s.h)} off map` : ""].filter(Boolean);
+    const exits = !(s.f & SEEN) && n && n.ex ? n.ex.map(x => `<span class="x">⇥ ${esc(x)}</span>`).join("") : "";
+    return `<div class="step${k === route.i ? " cur" : k > route.i ? " later" : ""}" data-step="${k}"
+      style="padding-left:${6 + s.d * 14}px" title="${esc(s.id)}">${esc(n ? n.n : s.id)}${
+      tags.length ? `<span class="t">${tags.join(" · ")}</span>` : ""}${exits}</div>`;
+  });
+  const cur = byId.get(route.steps[route.i].id);
+  bodyEl.innerHTML = `
+    <div class="section">
+      <h2>the story of</h2>
+      <div class="fqn">${esc(route.start)}</div>
+      ${start && start.s ? `<div class="summary">${esc(start.s)}</div>` : ""}
+      ${start ? crumbs(start) : ""}
+      <div>
+        <button class="btn" data-nav="-1" ${route.i === 0 ? "disabled" : ""}>← back</button>
+        <button class="btn go" data-nav="1" ${route.i === route.steps.length - 1 ? "disabled" : ""}>next →</button>
+        <button class="btn" data-nav="end">close</button>
+      </div>
+      <div class="meta" style="margin-top:6px">step ${route.i + 1} of ${route.steps.length}
+        · calls in the order the code makes them</div>
+    </div>
+    <div class="section"><h2>now</h2>
+      <div class="fqn">${esc(cur ? cur.id : "")}</div>
+      ${cur && cur.s ? `<div class="summary">${esc(cur.s)}</div>` : ""}
+      ${cur && cur.ex ? `<div class="exits">${cur.ex.map(x => "⇥ " + esc(x)).join("<br>")}</div>` : ""}
+      ${cur && cur.id !== route.start ? `<button class="btn" data-go="${esc(cur.id)}">details</button>` : ""}
+    </div>
+    <div class="section"><h2>steps</h2>${rows.join("")}</div>`;
+  bodyEl.querySelectorAll("[data-step]").forEach(el =>
+    el.addEventListener("click", () => routeGo(Number(el.getAttribute("data-step")))));
+  bodyEl.querySelectorAll("[data-nav]").forEach(el => el.addEventListener("click", () => {
+    const nav = el.getAttribute("data-nav");
+    if (nav === "end") endRoute(); else routeGo(route.i + Number(nav));
+  }));
+  bodyEl.querySelectorAll("[data-go]").forEach(el => el.addEventListener("click", () => {
+    const id = el.getAttribute("data-go");
+    route = null;
+    select(id, true);
+  }));
+  const current = bodyEl.querySelector(".step.cur");
+  if (current) current.scrollIntoView({block: "nearest"});
+}
+
+// "Start here": the entry points, by how a program is usually started.
+function startHtml() {
+  const st = DATA.start;
+  if (!st || !st.entries.length) return "";
+  const groups = st.entries.map(g => `<div class="kind">${esc(g.kind)} · ${Number(g.count) || 0}</div>` +
+    g.top.map(e => {
+      const n = DATA.nodes[e.i];
+      return `<div class="entry" data-walk="${Number(e.i)}" title="${esc(n.id)}">
+        <div class="n">▶ ${esc(n.n)} <span class="s">· leads to ${Number(e.leads) || 0}</span></div>
+        <div class="s">${esc(e.why || n.s || n.m)}</div></div>`;
+    }).join("")).join("");
+  const shared = st.shared.map(x => {
+    const n = DATA.nodes[x.i];
+    return `<div class="hit" data-go="${esc(n.id)}"><div class="n">${esc(n.n)}</div>
+      <div class="s">reached from several entry points · holds ${Number(x.holds) || 0}</div></div>`;
+  }).join("");
+  return `<div class="section"><h2>start here</h2>${groups}</div>
+    ${shared ? `<div class="section"><h2>shared by many routes</h2>${shared}</div>` : ""}
+    <div class="section"><div class="meta">${Number(st.unreached.n) || 0} of ${Number(st.unreached.of) || 0}
+      functions and classes are not reached from any entry point</div></div>`;
 }
 
 function section(title, rows) {
@@ -496,7 +703,7 @@ function renderOverview(query) {
   const top = DATA.nodes.filter(n => n.k !== "module" && n.k !== "directory" && visible(n))
     .sort((a, b) => b.in - a.in).slice(0, 18);
   const s = DATA.stats;
-  bodyEl.innerHTML = `
+  bodyEl.innerHTML = startHtml() + `
     <div class="section">
       <h2>overview</h2>
       <div class="meta">${s.files} files in ${s.directories} folders · ${s.nodes_total} nodes · ${s.edges_total} edges</div>
@@ -513,6 +720,8 @@ function renderOverview(query) {
 }
 
 function bindGo() {
+  bodyEl.querySelectorAll("[data-walk]").forEach(el =>
+    el.addEventListener("click", () => { searchEl.value = ""; startRoute(Number(el.getAttribute("data-walk"))); }));
   bodyEl.querySelectorAll("[data-go]").forEach(el => {
     el.addEventListener("click", () => {
       const id = el.getAttribute("data-go");
@@ -551,7 +760,11 @@ searchEl.addEventListener("keydown", e => {
 });
 window.addEventListener("keydown", e => {
   if (e.key === "/" && document.activeElement !== searchEl) { e.preventDefault(); searchEl.focus(); }
-  if (e.key === "Escape") select(null);
+  if (route && document.activeElement !== searchEl) {
+    if (e.key === "ArrowRight" || e.key === "j") { e.preventDefault(); routeGo(route.i + 1); return; }
+    if (e.key === "ArrowLeft" || e.key === "k") { e.preventDefault(); routeGo(route.i - 1); return; }
+  }
+  if (e.key === "Escape") { if (route) endRoute(); else select(null); }
 });
 window.addEventListener("resize", resize);
 
@@ -562,6 +775,26 @@ renderFilters();
 renderOverview();
 resize();
 fit();
+
+// A link can open a story or a node: map.html#walk=<name>&step=4, or #node=<name>.
+function openFromLink() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const walkId = params.get("walk"), nodeId = params.get("node");
+  if (walkId && nodeIndex.has(walkId) && DATA.walks[nodeIndex.get(walkId)]) {
+    startRoute(nodeIndex.get(walkId));
+    routeGo(Number(params.get("step")) || 0, true);
+  } else if (nodeId && byId.has(nodeId)) {
+    select(nodeId, true);
+  }
+}
+openFromLink();
+window.addEventListener("hashchange", openFromLink);
+// Measure again once the page is laid out: a window that gets its size late (a
+// headless browser, an embedded view) would otherwise keep a zero-sized canvas.
+window.addEventListener("load", () => {
+  resize();
+  if (route) routeGo(route.i); else if (selected) select(selected, true); else fit();
+});
 </script>
 </body>
 </html>

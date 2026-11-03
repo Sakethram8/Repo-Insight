@@ -150,10 +150,33 @@ def _value_edges(
 
         raw = getattr(ref, "name", None) or getattr(ref, "target", "")
         head, _, tail = raw.partition(".")
+        # `get_response = self._get_response`: a method of this class used as a value.
+        if kind == "READS" and head in ("self", "cls") and tail and "." in qualname:
+            method = f"{table.module_fqn}.{qualname.rsplit('.', 1)[0]}.{tail}"
+            if method in known_fqns and method != src_id:
+                key = (src_id, method, "REFERS")
+                if key in seen:
+                    seen[key].count += 1
+                else:
+                    seen[key] = Edge(src=src_id, dst=method, kind="REFERS",
+                                     file_path=pf.file_path, line=ref.line, resolved=True)
+            continue
         resolved_head = table.resolve(head)
         if resolved_head is None:
             continue
 
+        # A function or class used as a value, not called: a view in urlpatterns,
+        # a callback handed to a registry. How dynamic code wires itself up.
+        referred = f"{resolved_head}.{tail}" if tail else resolved_head
+        if kind == "READS" and referred in known_fqns and referred not in known_modules:
+            if referred != src_id:
+                key = (src_id, referred, "REFERS")
+                if key in seen:
+                    seen[key].count += 1
+                else:
+                    seen[key] = Edge(src=src_id, dst=referred, kind="REFERS",
+                                     file_path=pf.file_path, line=ref.line, resolved=True)
+            continue
         # `config.DEBUG` where config is an imported module → module + value name.
         if tail and resolved_head in known_modules:
             target, value_name = resolved_head, tail

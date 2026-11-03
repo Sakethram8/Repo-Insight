@@ -394,3 +394,168 @@ def test_a_dry_run_shows_the_command_and_starts_nothing(bench, capsys):
     out = capsys.readouterr().out
     assert "2 runs to do" in out and "--max-turns 40" in out and "--restricted" in out
     assert not (bench / "results.jsonl").exists()
+
+
+# -- open-weights models on our own server ------------------------------------------
+
+def test_an_open_model_runs_every_arm_with_no_effort_setting():
+    chosen = arms([0, 2], model="qwen3-coder:30b")
+    assert {arm.model for arm in chosen} == {"qwen3-coder:30b"}
+    assert {arm.effort for arm in chosen} == {""}
+    assert [arm.max_turns for arm in chosen] == [40, 40, 14, 14]     # the rungs still cut turns
+
+
+def test_a_self_hosted_model_gets_no_anthropic_sign_in(tmp_path):
+    arm = arms([0], model="qwen3-coder:30b")[1]
+    inherited = {"PATH": "/usr/bin", "CLAUDE_CODE_OAUTH_TOKEN": "sign-in", "ANTHROPIC_API_KEY": "key",
+                 "CLAUDE_CODE_USE_BEDROCK": "1"}
+    env = ClaudeCode(base_url="http://gpu:8000").environment(arm, inherited)
+    assert env["ANTHROPIC_BASE_URL"] == "http://gpu:8000"
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and "ANTHROPIC_API_KEY" not in env
+    assert "CLAUDE_CODE_USE_BEDROCK" not in env
+    assert env["ANTHROPIC_SMALL_FAST_MODEL"] == "qwen3-coder:30b"    # background jobs stay local too
+    assert ClaudeCode().environment(arm, inherited)["ANTHROPIC_API_KEY"] == "key"
+
+
+def test_a_self_hosted_model_needs_no_spending_ceiling(bench, capsys):
+    assert main(["run", "--run-dir", str(bench), "--base-url", "http://gpu:8000", "--dry-run"]) == 0
+    assert "ceiling" not in capsys.readouterr().out
+
+
+def test_tasks_can_be_chosen_by_how_hard_they_are_to_fix(tmp_path, monkeypatch):
+    rows = [{"instance_id": f"o__p-{n}", "repo": "o/p", "base_commit": "abc", "difficulty": level,
+             "problem_statement": "it breaks",
+             "patch": f"diff --git a/p/m{n}.py b/p/m{n}.py\n--- a/p/m{n}.py\n+++ b/p/m{n}.py\n"
+                      "@@ -1 +1 @@\n-a\n+b\n"}
+            for n, level in enumerate(["<15 min fix", "1-4 hours", "1-4 hours", "15 min - 1 hour"])]
+    monkeypatch.setattr("benchmarks.agent.__main__.fetch_verified", lambda _: rows)
+    run_dir = tmp_path / "run"
+    assert main(["prepare", "--run-dir", str(run_dir), "--tasks", "10", "--difficulty", "1-4 hours",
+                 "--model", "qwen3-coder:30b", "--no-clone"]) == 0
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert [task["instance_id"] for task in manifest["tasks"]] == ["o__p-1", "o__p-2"]
+    assert manifest["difficulty"] == ["1-4 hours"]
+    assert {arm["model"] for arm in manifest["arms"]} == {"qwen3-coder:30b"}
+
+
+def test_a_self_hosted_run_records_no_spend(bench, tmp_path):
+    fake = tmp_path / "fake-claude"
+    fake.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+        import json, sys
+        if "--version" in sys.argv:
+            print("fake 1"); sys.exit(0)
+        sys.stdin.read()
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
+                          "total_cost_usd": 0.6, "result": '```json\\n{"files": ["shop/pricing.py"]}\\n```',
+                          "usage": {"input_tokens": 10, "output_tokens": 5}}))
+        '''))
+    fake.chmod(0o755)
+    assert main(["run", "--run-dir", str(bench), "--agent-binary", str(fake), "--base-url", "http://gpu:8000"]) == 0
+    runs = report._jsonl(bench / "results.jsonl")
+    assert len(runs) == 2 and all(r["self_hosted"] and r["cost_usd"] == 0 for r in runs)
+    summary = json.loads((bench / "summary.json").read_text())
+    assert dict((c["check"], c["passed"]) for c in summary["shakedown"])["cost and tokens were recorded"]
+
+
+# -- end to end: the agent writes the fix ---------------------------------------------
+
+def test_an_end_to_end_run_keeps_each_patch_and_scores_it_with_the_evaluator(bench, tmp_path, capsys):
+    tasks_file = tmp_path / "tasks.jsonl"
+    assert main(["prepare", "--run-dir", str(bench), "--tasks-file", str(tasks_file),
+                 "--stage", "end-to-end", "--repeats", "2", "--force"]) == 0
+    assert main(["run", "--run-dir", str(bench), "--agent", "standin", "--keep-worktrees"]) == 0
+
+    runs = report._jsonl(bench / "results.jsonl")
+    assert len(runs) == 4
+    for run in runs:
+        patch = Path(run["patch_file"]).read_text()
+        assert patch.count("looked at by the stand-in agent") == 1     # each run started from a clean checkout
+        assert run["answered"] and run["answer_files"] == ["shop/pricing.py"]
+    tree = next((tmp_path / "bench" / "worktrees").rglob("w1"))
+    assert subprocess.run(["git", "-C", str(tree), "status", "--porcelain", "--", ".", ":(exclude).repo-insight"],
+                          capture_output=True, text=True).stdout == ""    # reset after the last run
+    assert (tree / ".repo-insight" / "graph.db").exists()                 # the map survives the reset
+
+    # A fake evaluator: SWE-bench's writes <model>.<run_id>.json with the resolved ids.
+    fake = tmp_path / "fake-eval"
+    fake.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+        import json, sys
+        args = sys.argv[1:]
+        value = lambda name: args[args.index(name) + 1]
+        rows = [json.loads(l) for l in open(value("--predictions_path"))]
+        model = rows[0]["model_name_or_path"]
+        resolved = [r["instance_id"] for r in rows if model.startswith("r0-map")]
+        json.dump({"resolved_ids": resolved, "error_ids": []}, open(f"{model}.{value('--run_id')}.json", "w"))
+        '''))
+    fake.chmod(0o755)
+    assert main(["evaluate", "--run-dir", str(bench), "--evaluator", str(fake)]) == 0
+    summary = json.loads((bench / "summary.json").read_text())
+    assert summary["arms"]["r0-map"]["resolved"] == 1.0 and summary["arms"]["r0-plain"]["resolved"] == 0.0
+    assert "issues fixed" in (bench / "report.md").read_text()
+
+    capsys.readouterr()
+    assert main(["evaluate", "--run-dir", str(bench), "--evaluator", str(fake)]) == 0
+    assert "nothing left to evaluate" in capsys.readouterr().out
+
+
+def test_runs_stop_starting_at_the_time_limit(bench, capsys):
+    assert main(["run", "--run-dir", str(bench), "--agent", "standin", "--stop-after-minutes", "0"]) == 0
+    assert "stopped at the time limit" in capsys.readouterr().out
+    assert not report._jsonl(bench / "results.jsonl")
+
+
+def test_the_adapter_moves_mid_conversation_system_messages_into_the_system_prompt():
+    from benchmarks.agent.adapter import fold_system_messages
+    body = {"model": "m", "system": [{"type": "text", "text": "You are an agent."}], "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "context"}]},
+        {"role": "system", "content": [{"type": "text", "text": "## repo-insight\nUse the map."}]},
+        {"role": "user", "content": "Fix the bug."}]}
+    folded = fold_system_messages(body)
+    assert [b["text"] for b in folded["system"]] == ["You are an agent.", "## repo-insight\nUse the map."]
+    assert [m["role"] for m in folded["messages"]] == ["user"]
+    assert [b["text"] for b in folded["messages"][0]["content"]] == ["context", "Fix the bug."]
+    assert fold_system_messages({"system": "s", "messages": [{"role": "user", "content": "x"}]}) == \
+        {"system": "s", "messages": [{"role": "user", "content": "x"}]}
+
+
+def test_the_adapter_passes_requests_and_streamed_replies_through(tmp_path):
+    import http.server
+    import threading
+    import urllib.request
+    from benchmarks.agent.adapter import handler
+    seen = []
+
+    class Model(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            for part in (b"event: a\ndata: 1\n\n", b"event: b\ndata: 2\n\n"):
+                self.wfile.write(part)
+                self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    adapter = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), handler(f"http://127.0.0.1:{model.server_address[1]}"))
+    for server in (model, adapter):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        body = {"system": "s", "stream": True, "messages": [
+            {"role": "system", "content": "the map"}, {"role": "user", "content": "hi"}]}
+        request = urllib.request.Request(f"http://127.0.0.1:{adapter.server_address[1]}/v1/messages",
+                                         data=json.dumps(body).encode(),
+                                         headers={"content-type": "application/json", "x-api-key": "k"})
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            assert reply.headers["content-type"] == "text/event-stream"
+            assert reply.read() == b"event: a\ndata: 1\n\nevent: b\ndata: 2\n\n"
+        assert seen[0]["system"] == [{"type": "text", "text": "s"}, {"type": "text", "text": "the map"}]
+        assert [m["role"] for m in seen[0]["messages"]] == ["user"]
+    finally:
+        model.shutdown()
+        adapter.shutdown()

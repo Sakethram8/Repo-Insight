@@ -272,6 +272,32 @@ def build_hierarchy(store: GraphStore, repo_root: str | Path, commit: bool = Tru
     return report
 
 
+def adopt_orphans(store: GraphStore, paths: list[str]) -> int:
+    """The adoption build_hierarchy does, for the symbols of *paths* only: a symbol
+    whose recorded parent is not a node goes under its module. Lets an index run
+    that skips the full pass (nothing structural changed) leave the same tree."""
+    conn = store.conn
+    symbols = []
+    for start in range(0, len(paths), 400):
+        chunk = paths[start:start + 400]
+        symbols += conn.execute(
+            "SELECT id, parent, module, file_path, start_line FROM nodes "
+            f"WHERE kind IN ('class', 'function') AND file_path IN ({','.join('?' * len(chunk))})",
+            chunk).fetchall()
+    wanted = sorted({row["parent"] for row in symbols if row["parent"]} | {row["module"] for row in symbols})
+    existing: set[str] = set()
+    for start in range(0, len(wanted), 400):
+        chunk = wanted[start:start + 400]
+        existing |= {row["id"] for row in conn.execute(
+            f"SELECT id FROM nodes WHERE id IN ({','.join('?' * len(chunk))})", chunk)}
+    orphans = [row for row in symbols if row["parent"] not in existing and row["module"] in existing]
+    conn.executemany("UPDATE nodes SET parent = ? WHERE id = ?",
+                     [(row["module"], row["id"]) for row in orphans])
+    store.upsert_edges([Edge(src=row["module"], dst=row["id"], kind="CONTAINS",
+                             file_path=row["file_path"], line=row["start_line"]) for row in orphans])
+    return len(orphans)
+
+
 # ---------------------------------------------------------------------------
 # Depth and child counts, for every node
 # ---------------------------------------------------------------------------

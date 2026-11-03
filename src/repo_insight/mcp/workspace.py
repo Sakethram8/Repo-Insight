@@ -50,7 +50,8 @@ from .service import RepoInsightService
 
 logger = logging.getLogger(__name__)
 
-FIRST_INDEX_WAIT = 20.0     # seconds a call waits for a first index before reporting progress
+FIRST_INDEX_WAIT = 20.0     # seconds the call that starts a first index waits for it
+FOLLOW_UP_WAIT = 2.0        # seconds later calls wait while that index is still running
 REFRESH_WAIT = 3.0          # seconds a call waits for a refresh before answering from the old index
 STALE_CHECK_INTERVAL = 5.0  # minimum seconds between checks for changed files
 
@@ -228,12 +229,14 @@ class Workspace:
     def __init__(self, default_repo: Optional[str | Path] = None, *,
                  cwd: Optional[Path] = None, embed: bool = True,
                  first_index_wait: float = FIRST_INDEX_WAIT,
+                 follow_up_wait: float = FOLLOW_UP_WAIT,
                  refresh_wait: float = REFRESH_WAIT,
                  stale_check_interval: float = STALE_CHECK_INTERVAL):
         self.cwd = (cwd or Path.cwd()).resolve()
         self.default_repo = self._absolute(default_repo) if default_repo else None
         self.embed = embed
         self.first_index_wait = first_index_wait
+        self.follow_up_wait = follow_up_wait
         self.refresh_wait = refresh_wait
         self.stale_check_interval = stale_check_interval
         self._states: dict[Path, RepoState] = {}
@@ -318,8 +321,18 @@ class Workspace:
             if unsafe_to_index(root):
                 return {"error": f"refusing to index {root} as one project",
                         "hint": "pass a project directory as the `repo` argument"}
+            # The call that starts the index waits for it (a small repository is done
+            # in that time). Calls made while it runs answer with progress almost at
+            # once: on Sentry every call took 20 s, index_status included.
+            already_running = state.busy
             job = state.start("initial")
-            await self._wait(job, self.first_index_wait)
+            if name == "index_status" and already_running:
+                wait = 0.0
+            elif already_running:
+                wait = self.follow_up_wait
+            else:
+                wait = self.first_index_wait
+            await self._wait(job, wait)
             if not job.done.is_set():
                 return job.status(root)
             if job.error:

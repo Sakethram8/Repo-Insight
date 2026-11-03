@@ -428,11 +428,15 @@ def _visit(
                 file_path=rel_path,
                 line=node.start_point[0] + 1,
                 column=col,
-                flow=_flow_context(node, ancestors) if func_stack else FlowContext(),
+                # Module-level code has guards too: `if __name__ == "__main__":`.
+                flow=(_flow_context(node, ancestors) if func_stack or not class_stack
+                      else FlowContext()),
             ))
 
-    elif node.type == "attribute" and func_stack:
+    elif node.type == "attribute" and (func_stack or not class_stack):
         # Fix C: collect compound attribute reads like `config.DATABASE_URL`.
+        # Module-level code counts too (`urlpatterns = [path("x/", views.checkout)]`),
+        # class bodies don't.
         # Only simple obj.attr where obj is a plain identifier — not calls, not
         # nested attributes like os.path.join (outer node has attribute as object).
         obj  = node.child_by_field_name("object")
@@ -453,7 +457,9 @@ def _visit(
                 and fn.start_point == node.start_point and fn.end_point == node.end_point
             )
             if not is_callee and not is_write_target:
-                if class_stack:
+                if not func_stack:
+                    user_qualname = "<module>"
+                elif class_stack:
                     user_qualname = ".".join(class_stack + [func_stack[-1]])
                 else:
                     user_qualname = func_stack[-1]
@@ -506,9 +512,10 @@ def _visit(
                     (left_name, right.text.decode("utf-8"))
                 )
 
-    elif node.type == "identifier" and func_stack:
-        # Collect non-call identifier reads for READS edge tracking.
-        # Only collected inside function bodies (func_stack non-empty).
+    elif node.type == "identifier" and (func_stack or not class_stack):
+        # Collect non-call identifier reads for READS and REFERS edge tracking:
+        # inside function bodies, and in module-level code (a view listed in
+        # urlpatterns, a handler passed to a registry). Not in class bodies.
         # Filtered against the symbol table in ingest.py — only cross-module
         # imported names that are actually read survive to become READS edges.
         name = node.text.decode("utf-8")
@@ -531,6 +538,14 @@ def _visit(
                 "aliased_import", "as_pattern",
                 "for_statement",   # loop variable
             ))
+            # A name in an import: `from a.b import c` nests each one in a dotted_name.
+            or (parent and parent.type == "dotted_name" and parent.parent is not None
+                and parent.parent.type in ("import_statement", "import_from_statement",
+                                           "aliased_import"))
+            # The name an assignment binds, not a read of it.
+            or (parent and parent.type == "assignment"
+                and (lhs := parent.child_by_field_name("left")) is not None
+                and lhs.start_point == node.start_point and lhs.end_point == node.end_point)
         )
         if not skip:
             if func_stack:

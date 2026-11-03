@@ -138,17 +138,18 @@ def apply_docstring_summaries(store: GraphStore, commit: bool = True) -> int:
     """Give every documented node a summary for free. Returns how many.
 
     The indexer passes commit=False: its whole write is one transaction."""
-    applied = 0
     rows = store.conn.execute(
         "SELECT id, docstring, body_hash FROM nodes WHERE kind IN ('function', 'class', 'module') "
         "AND docstring IS NOT NULL AND docstring <> '' AND (summary IS NULL OR summary = '' "
         "OR summary_body_hash IS NULL OR summary_body_hash <> body_hash)").fetchall()
+    summaries = []
     for row in rows:
         summary = _first_sentence(row["docstring"])
         if not summary or looks_like_instructions(row["docstring"]):
             continue
-        store.set_summary(row["id"], summary, source="docstring", body_hash=row["body_hash"])
-        applied += 1
+        summaries.append((row["id"], summary, "docstring", row["body_hash"]))
+    store.set_summaries(summaries)           # one statement per table, not two per node
+    applied = len(summaries)
     if commit:
         store.commit()
     return applied
