@@ -559,3 +559,68 @@ def test_the_adapter_passes_requests_and_streamed_replies_through(tmp_path):
     finally:
         model.shutdown()
         adapter.shutdown()
+
+
+def test_the_adapter_asks_again_when_a_reply_neither_says_nor_does_anything(tmp_path):
+    import http.server
+    import threading
+    import urllib.request
+    from benchmarks.agent.adapter import acts, handler
+    empty = (b'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
+             b'"content_block":{"type":"thinking","thinking":"Let us inspect the file."}}\n\n')
+    useful = (b'event: content_block_start\ndata: {"type":"content_block_start","index":0,'
+              b'"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}\n\n')
+    assert not acts(empty, True) and acts(useful, True)
+    replies = [empty, empty, useful]
+
+    class Model(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(replies.pop(0))
+
+        def log_message(self, *args):
+            pass
+
+    log = tmp_path / "retries.jsonl"
+    model = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    adapter = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), handler(f"http://127.0.0.1:{model.server_address[1]}", 2, log))
+    for server in (model, adapter):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        request = urllib.request.Request(f"http://127.0.0.1:{adapter.server_address[1]}/v1/messages",
+                                         data=b'{"messages": []}', headers={"content-type": "application/json"})
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            assert reply.read() == useful
+        assert log.read_text().count("retry") == 2
+    finally:
+        model.shutdown()
+        adapter.shutdown()
+
+
+def test_delivery_arms_differ_only_in_how_the_map_reaches_the_agent(tmp_path):
+    from benchmarks.agent.ladder import delivery_arms
+    from benchmarks.agent.runner import ClaudeCode
+    plain, lean, brief, push = delivery_arms("gpt-oss-120b")
+    assert [a.name for a in (plain, lean, brief, push)] == ["r0-plain", "r0-lean", "r0-brief", "r0-push"]
+    assert {(a.model, a.max_turns, a.effort) for a in (plain, lean, brief, push)} == {("gpt-oss-120b", 40, "")}
+    agent = ClaudeCode(base_url="http://127.0.0.1:1")
+    assert agent.mcp_config(tmp_path, True, lean.tools)["mcpServers"]["repo-insight"]["env"]["REPO_INSIGHT_TOOLS"] == "lean"
+    assert agent.settings(lean) is None
+    assert set(agent.settings(brief)["hooks"]) == {"UserPromptSubmit"}
+    assert set(agent.settings(push)["hooks"]) == {"UserPromptSubmit", "PostToolUse"}
+    argv = agent.command(push, tmp_path / "mcp.json", tmp_path / "s.json")
+    assert argv[argv.index("--settings") + 1] == str(tmp_path / "s.json")
+
+
+def test_a_self_hosted_model_has_no_per_run_dollar_cap(tmp_path):
+    from benchmarks.agent.ladder import delivery_arms
+    from benchmarks.agent.runner import ClaudeCode
+    arm = delivery_arms("gpt-oss-120b")[1]
+    assert "--max-budget-usd" not in ClaudeCode(base_url="http://127.0.0.1:1").command(arm, tmp_path / "m.json")
+    assert "--max-budget-usd" in ClaudeCode().command(arm, tmp_path / "m.json")      # metered: kept

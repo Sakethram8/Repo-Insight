@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import http.server
 import json
+from pathlib import Path
 import sys
 import urllib.error
 import urllib.request
@@ -54,7 +55,41 @@ def fold_system_messages(body: dict) -> dict:
             "messages": kept}
 
 
-def handler(upstream: str) -> type[http.server.BaseHTTPRequestHandler]:
+def acts(reply: bytes, streamed: bool) -> bool:
+    """Whether a /v1/messages reply says or does anything: some text, or a tool call.
+
+    gpt-oss served through a chat-completions bridge sometimes ends a turn with only
+    its reasoning ("…Let's inspect the HTML writer.") and no tool call: Claude Code
+    takes that as the end of the task. Such a reply can never be a real ending."""
+    if streamed:
+        for line in reply.decode("utf-8", "replace").splitlines():
+            if not line.startswith("data:"):
+                continue
+            try:
+                event = json.loads(line[5:])
+            except ValueError:
+                continue
+            block = event.get("content_block") or {}
+            delta = event.get("delta") or {}
+            if block.get("type") == "tool_use" or delta.get("type") == "input_json_delta":
+                return True
+            if (block.get("type") == "text" and block.get("text", "").strip()) or (
+                    delta.get("type") == "text_delta" and delta.get("text", "").strip()):
+                return True
+        return False
+    try:
+        content = json.loads(reply).get("content") or []
+    except (ValueError, AttributeError):
+        return True                              # not something we can judge: pass it on
+    return any(block.get("type") == "tool_use" or (block.get("type") == "text" and block.get("text", "").strip())
+               for block in content if isinstance(block, dict))
+
+
+def handler(upstream: str, retry_empty: int = 0,
+            retries_log: "Path | None" = None) -> type[http.server.BaseHTTPRequestHandler]:
+    """With *retry_empty*, a /v1/messages reply that neither says nor does anything is
+    asked for again (up to that many times), each retry logged to *retries_log*. The
+    reply is then buffered rather than streamed through."""
     upstream = upstream.rstrip("/")
 
     class Adapter(http.server.BaseHTTPRequestHandler):
@@ -70,16 +105,29 @@ def handler(upstream: str) -> type[http.server.BaseHTTPRequestHandler]:
                     body = json.dumps(fold_system_messages(json.loads(body))).encode()
                 except (ValueError, TypeError):
                     pass   # not JSON we understand: let the server judge it
-            request = urllib.request.Request(
-                upstream + self.path, data=body, method=self.command,
-                headers={k: v for k, v in self.headers.items() if k.lower() not in _HOP_BY_HOP})
-            try:
-                reply = urllib.request.urlopen(request, timeout=3600)
-            except urllib.error.HTTPError as error:
-                reply = error
-            except (urllib.error.URLError, OSError) as error:
-                self.send_error(502, f"upstream unreachable: {error}")
-                return
+            messages_call = bool(body) and self.path.split("?")[0].endswith("/v1/messages")
+            attempts = 1 + (retry_empty if messages_call else 0)
+            for attempt in range(attempts):
+                request = urllib.request.Request(
+                    upstream + self.path, data=body, method=self.command,
+                    headers={k: v for k, v in self.headers.items() if k.lower() not in _HOP_BY_HOP})
+                try:
+                    reply = urllib.request.urlopen(request, timeout=3600)
+                except urllib.error.HTTPError as error:
+                    reply = error
+                except (urllib.error.URLError, OSError) as error:
+                    self.send_error(502, f"upstream unreachable: {error}")
+                    return
+                if attempts == 1 or reply.status != 200:
+                    break
+                buffered = reply.read()
+                streamed = "event-stream" in (reply.headers.get("content-type") or "")
+                if acts(buffered, streamed) or attempt == attempts - 1:
+                    self._send(reply, buffered)
+                    return
+                if retries_log is not None:
+                    with open(retries_log, "a") as log:
+                        log.write(json.dumps({"retry": attempt + 1}) + "\n")
             with reply:
                 self.send_response(reply.status)
                 for key, value in reply.headers.items():
@@ -89,6 +137,15 @@ def handler(upstream: str) -> type[http.server.BaseHTTPRequestHandler]:
                 while chunk := reply.read1(65536) if hasattr(reply, "read1") else reply.read(65536):
                     self.wfile.write(chunk)
                     self.wfile.flush()
+
+        def _send(self, reply, data: bytes) -> None:
+            self.send_response(reply.status)
+            for key, value in reply.headers.items():
+                if key.lower() not in _HOP_BY_HOP:
+                    self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
 
         do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = _forward
 
@@ -104,8 +161,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--upstream", required=True, help="the model server, e.g. http://localhost:11434")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=11500)
+    parser.add_argument("--retry-empty", type=int, default=0,
+                        help="ask again, up to this many times, when a reply neither says nor does anything")
+    parser.add_argument("--retries-log", type=Path, help="one line per retry, to count them afterwards")
     args = parser.parse_args(argv)
-    server = http.server.ThreadingHTTPServer((args.host, args.port), handler(args.upstream))
+    server = http.server.ThreadingHTTPServer(
+        (args.host, args.port), handler(args.upstream, args.retry_empty, args.retries_log))
     print(f"adapter on http://{args.host}:{args.port} -> {args.upstream}", file=sys.stderr, flush=True)
     server.serve_forever()
 

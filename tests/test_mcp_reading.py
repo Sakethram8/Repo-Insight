@@ -117,3 +117,28 @@ def test_a_map_from_before_routes_had_an_origin_opens_and_upgrades(tmp_path):
         assert store.get_meta("schema_version") == SCHEMA_VERSION
         index_repository(repo, store)
         assert store.conn.execute("SELECT origin FROM reading_tree LIMIT 1").fetchone() is not None
+
+
+class TestLeanTools:
+    def test_search_code_with_an_issues_text_leads_with_places_to_start(self, service):
+        issue = "Totals come out wrong: basket rounding gives float noise like 0.30000000000000004"
+        result = dispatch("search_code", {"query": issue, "limit": 5}, service)
+        leading = [r for r in result["results"] if r["kind"] == "start here"]
+        assert leading and result["results"][0]["kind"] == "start here"
+        assert all(r["you_are_here"] for r in leading)
+        assert len({r["fqn"] for r in result["results"]}) == len(result["results"])   # no repeats
+
+    def test_a_name_query_is_plain_search(self, service):
+        result = dispatch("search_code", {"query": "basket_total"}, service)
+        assert all(r["kind"] != "start here" for r in result["results"])
+
+    def test_get_source_says_where_the_code_sits(self, service):
+        result = dispatch("get_source", {"fqn": "shop.cli.read_file"}, service)
+        assert result["you_are_here"] == "[console] cli.main → load → read_file"
+        assert result["callers"] == 1 and "filesystem: open" in result["exits"]
+        assert "def read_file" in result["source"]
+
+    def test_who_calls_names_the_tests_that_cover_it(self, service):
+        result = dispatch("who_calls", {"fqn": "shop.legacy.only_tested"}, service)
+        assert any("test_only_tested" in test for test in result["tests"])
+        assert all("test_" not in caller["fqn"] for caller in result["callers"])

@@ -19,7 +19,7 @@ import re
 from typing import Iterable, Optional
 
 from .model import AttrWrite, Edge, FunctionDef, ParsedFile, VariableRef
-from .resolve import SymbolTable, canonicalize_fqn
+from .resolve import SymbolTable, canonicalize_fqn, enclosing_local
 
 # Identifier-ish pieces of a type annotation: Optional[User], list[User],
 # Promise<User>, User | None, dict[str, Session].
@@ -118,7 +118,8 @@ def build_dataflow_edges(
     edges: list[Edge] = []
 
     edges.extend(_value_edges(pf.variable_refs, "READS", pf, table,
-                              known_modules, known_fqns, function_ids))
+                              known_modules, known_fqns, function_ids,
+                              reexport_map=reexport_map))
     edges.extend(_value_edges(pf.attr_writes, "MUTATES", pf, table,
                               known_modules, known_fqns, function_ids, mutations))
     edges.extend(_type_edges(pf, module_fqn, table, known_fqns, reexport_map, function_ids))
@@ -134,6 +135,7 @@ def _value_edges(
     known_fqns: set[str],
     function_ids: dict[str, str],
     resolved_refs: Optional[list] = None,
+    reexport_map: Optional[dict[str, str]] = None,
 ) -> list[Edge]:
     """READS / MUTATES edges from raw name references.
 
@@ -161,13 +163,17 @@ def _value_edges(
                     seen[key] = Edge(src=src_id, dst=method, kind="REFERS",
                                      file_path=pf.file_path, line=ref.line, resolved=True)
             continue
-        resolved_head = table.resolve(head)
+        # `on_commit(_do_schedule)`: a function defined in an enclosing one.
+        nested = enclosing_local(head, qualname, table.module_fqn, known_fqns) if kind == "READS" else None
+        resolved_head = nested or table.resolve(head)
         if resolved_head is None:
             continue
 
         # A function or class used as a value, not called: a view in urlpatterns,
         # a callback handed to a registry. How dynamic code wires itself up.
         referred = f"{resolved_head}.{tail}" if tail else resolved_head
+        if reexport_map and referred not in known_fqns:
+            referred = canonicalize_fqn(referred, reexport_map)   # `<Page/>`: mod.default → mod.Page
         if kind == "READS" and referred in known_fqns and referred not in known_modules:
             if referred != src_id:
                 key = (src_id, referred, "REFERS")

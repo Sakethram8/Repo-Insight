@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import repos, report
-from .ladder import Arm, arms
+from .ladder import Arm, arms, delivery_arms
 from .runner import STAGES, ClaudeCode, RunRecord, run_once
 from .score import SCORED
 from .tasks import Task, fetch_verified, gold_functions, select, to_task
@@ -71,8 +71,14 @@ def prepare(args: argparse.Namespace) -> int:
     if not tasks:
         print("no usable tasks", file=sys.stderr)
         return 1
-    chosen = arms(args.rung, max_budget_usd=args.max_run_usd, full_turns=args.full_turns,
-                  model=args.model)
+    if args.arms == "delivery":
+        if not args.model:
+            print("--arms delivery needs --model", file=sys.stderr)
+            return 1
+        chosen = delivery_arms(args.model, max_budget_usd=args.max_run_usd, full_turns=args.full_turns)
+    else:
+        chosen = arms(args.rung, max_budget_usd=args.max_run_usd, full_turns=args.full_turns,
+                      model=args.model)
     manifest = {
         "stage": args.stage, "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "seed": args.seed, "difficulty": args.difficulty, "repeats": args.repeats, "embed": args.embed, "full_turns": args.full_turns,
@@ -306,6 +312,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo", action="append", help="only these projects, e.g. django/django")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--rung", type=int, action="append", help="ladder rungs to run (default 0)")
+    p.add_argument("--arms", choices=("ladder", "delivery"), default="ladder",
+                   help="ladder: each rung with the map and without; delivery: one model with no map, "
+                        "lean tools, lean + briefing, lean + briefing + annotations")
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--full-turns", type=int, default=40, help="the unconstrained turn cap")
     p.add_argument("--max-run-usd", type=float, default=2.0, help="hard cap on any single run")

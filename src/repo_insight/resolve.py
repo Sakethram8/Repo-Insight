@@ -367,13 +367,23 @@ def barrel_reexports(
 
     result: dict[str, tuple[list[ReexportEntry], set[str]]] = {}
     for pf in parsed_files:
-        if not pf.file_path.endswith("__init__.py") or pf.file_path not in module_fqn_map:
+        if pf.file_path not in module_fqn_map:
+            continue
+        python = pf.language == "python"
+        if python and not pf.file_path.endswith("__init__.py"):
             continue
         pkg_module = module_fqn_map[pf.file_path]   # e.g. "django.db.models"
         entries: list[ReexportEntry] = []
         stars: set[str] = set()
+        if not python and pf.default_export:
+            # `import Page from './page'` binds page.default: name the real node.
+            entries.append((f"{pkg_module}.default", _local_target(pf, pkg_module, pf.default_export), None))
         for imp in pf.imports:
+            if not python and not imp.reexport:
+                continue                             # JS: only `export … from` re-exports
             if imp.imported_name is None:
+                if not python and imp.alias:         # export * as ns from 'm'
+                    entries.append((f"{pkg_module}.{imp.alias}", imp.module, None))
                 continue
             if imp.imported_name == "*":
                 stars.add(imp.module)
@@ -384,6 +394,15 @@ def barrel_reexports(
                                 f"{imp.module}.{imp.imported_name}", None))
         result[pf.file_path] = (entries, stars)
     return result
+
+
+def _local_target(pf: "ParsedFile", module: str, name: str) -> str:
+    """What *name* means at the top of *pf*: an import's target, else its own node."""
+    for imp in pf.imports:
+        if (imp.alias or imp.imported_name) == name and imp.imported_name not in (None, "*") \
+                and not imp.reexport:
+            return f"{imp.module}.{imp.imported_name}"
+    return f"{module}.{name}"
 
 
 def reexport_map_from(entries: Iterable[ReexportEntry], modules: set[str]) -> dict[str, str]:
@@ -553,6 +572,12 @@ def resolve_callee(
     head = parts[0]
     tail = parts[1] if len(parts) > 1 else None
 
+    # --- Case 0: a function defined inside an enclosing function ---
+    # `def _inner(): …` then `_inner()`: the nested definition shadows any import.
+    nested = enclosing_local(head, caller_qualname, table.module_fqn, known_fqns)
+    if nested is not None:
+        return f"{nested}.{tail}" if tail else nested
+
     # --- Case 1: self / cls / super().method ---
     if head in ("self", "cls") or head.startswith("super("):
         if not tail:
@@ -604,6 +629,23 @@ def _method_on_new_object(expr: str) -> Optional[tuple[str, str]]:
     return None
 
 
+def enclosing_local(name: str, scope_qualname: str, module_fqn: str,
+                    known_fqns: set[str]) -> Optional[str]:
+    """The node id of *name* defined inside the function *scope_qualname* or one
+    enclosing it: `outer.<locals>._inner` for `_inner()` called in `outer` (or in
+    `outer.<locals>.other`). None when no enclosing function defines it."""
+    if not name or not scope_qualname or "." in name or scope_qualname.startswith("<"):
+        return None
+    parts = scope_qualname.split(".")
+    while parts:
+        if parts[-1] != "<locals>" and not parts[-1].startswith("__classbody__"):
+            candidate = f"{module_fqn}.{'.'.join(parts)}.<locals>.{name}"
+            if candidate in known_fqns:
+                return candidate
+        parts.pop()
+    return None
+
+
 def _extract_class_from_qualname(qualname: str) -> Optional[str]:
     """Extract the class name from a method's qualname.
 
@@ -616,6 +658,8 @@ def _extract_class_from_qualname(qualname: str) -> Optional[str]:
     """
     if not qualname or qualname in ("<module>", "<locals>"):
         return None
+    # `self` inside a closure in a method is the method's `self`.
+    qualname = qualname.split(".<locals>.", 1)[0]
     parts = qualname.rsplit(".", maxsplit=1)
     if len(parts) < 2:
         return None  # top-level function, no enclosing class

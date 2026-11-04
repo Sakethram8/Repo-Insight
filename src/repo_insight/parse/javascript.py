@@ -223,9 +223,7 @@ def _flow_context(site, ancestors) -> FlowContext:
 
 def _scope_qualname(class_stack: list[str], func_stack: list[str]) -> str:
     if func_stack:
-        if class_stack:
-            return ".".join(class_stack + [func_stack[-1]])
-        return func_stack[-1]
+        return func_stack[-1]              # the stack holds full qualnames
     if class_stack:
         return ".".join(class_stack) + ".__classbody__"
     return "<module>"
@@ -264,6 +262,68 @@ def _import_from_statement(node, rel_path: str) -> list[ImportRef]:
 
     if not refs:                                              # bare `import 'polyfill'`
         refs.append(ImportRef(rel_path, module, alias=None, imported_name=None))
+    return refs
+
+
+def _is_dynamic_import(call) -> bool:
+    func = call.child_by_field_name("function")
+    return func is not None and func.type == "import"
+
+
+def _string_argument(call) -> Optional[str]:
+    args = call.child_by_field_name("arguments")
+    literal = next((c for c in args.named_children if c.type == "string"), None) if args else None
+    return _text(literal).strip("'\"`") if literal is not None else None
+
+
+def _default_export_name(node) -> Optional[str]:
+    """The local name `export default` hands out: `export default function Page`,
+    `export default Page`, `export default withApi(withTheme(Page))`. None for an
+    anonymous value."""
+    for child in node.named_children:
+        if child.type in _CLASS_NODES or child.type in _FUNCTION_NODES:
+            name = child.child_by_field_name("name")
+            return _text(name) if name is not None else None
+        value = child
+        for _ in range(8):                        # through wrappers: hoc(hoc2(Page))
+            if value.type == "identifier":
+                return _text(value)
+            if value.type in ("parenthesized_expression", "as_expression", "satisfies_expression",
+                              "non_null_expression"):
+                value = value.named_children[0] if value.named_children else value
+                continue
+            if value.type == "call_expression":
+                args = value.child_by_field_name("arguments")
+                first = args.named_children[0] if args is not None and args.named_children else None
+                if first is None:
+                    return None
+                value = first
+                continue
+            return None
+    return None
+
+
+def _reexport_statement(node, rel_path: str) -> list[ImportRef]:
+    """`export {a, b as c} from 'm'`, `export * from 'm'`, `export * as ns from 'm'`."""
+    module = _text(node.child_by_field_name("source")).strip("'\"`")
+    refs: list[ImportRef] = []
+    for child in node.named_children:
+        if child.type == "export_clause":
+            for spec in child.named_children:
+                if spec.type != "export_specifier":
+                    continue
+                name = spec.child_by_field_name("name")
+                alias = spec.child_by_field_name("alias")
+                if name is not None:
+                    refs.append(ImportRef(rel_path, module, alias=_text(alias) if alias is not None else None,
+                                          imported_name=_text(name), reexport=True))
+        elif child.type == "namespace_export":
+            ident = next((c for c in child.named_children if c.type in ("identifier", "string")), None)
+            if ident is not None:
+                refs.append(ImportRef(rel_path, module, alias=_text(ident).strip("'\""),
+                                      imported_name=None, reexport=True))
+    if not refs:
+        refs.append(ImportRef(rel_path, module, alias=None, imported_name="*", reexport=True))
     return refs
 
 
@@ -333,6 +393,20 @@ def _visit(
     """Record what *node* is, and return its children with the scope they are in."""
 
     if node.type == "export_statement":
+        if node.child_by_field_name("source") is not None:     # export … from 'm'
+            result.imports.extend(_reexport_statement(node, rel_path))
+            return []
+        if any(child.type == "default" for child in node.children) and not func_stack:
+            result.default_export = result.default_export or _default_export_name(node)
+        for clause in (c for c in node.named_children if c.type == "export_clause"):
+            for spec in (c for c in clause.named_children if c.type == "export_specifier"):
+                name, alias = spec.child_by_field_name("name"), spec.child_by_field_name("alias")
+                if name is None:
+                    continue
+                if alias is not None and _text(alias) == "default":     # export {Page as default}
+                    result.default_export = result.default_export or _text(name)
+                else:
+                    result.exports.append(_text(name))
         return [(child, class_stack, func_stack, True) for child in node.named_children]
 
     if node.type in _CLASS_NODES:
@@ -380,8 +454,7 @@ def _visit(
 
         if func_name is not None:
             if func_stack:
-                base = class_stack + [func_stack[-1]] if class_stack else [func_stack[-1]]
-                qualname = ".".join(base + ["<locals>", func_name])
+                qualname = f"{func_stack[-1]}.<locals>.{func_name}"
             else:
                 qualname = ".".join(class_stack + [func_name])
 
@@ -403,7 +476,7 @@ def _visit(
             if exported and not class_stack:
                 result.exports.append(func_name)
 
-            inner = func_stack + [func_name]
+            inner = func_stack + [qualname]
             return [(child, class_stack, inner, False) for child in node.children]
 
     if node.type == "import_statement":
@@ -418,6 +491,31 @@ def _visit(
             name_node = node.child_by_field_name("name")
             if name_node is not None and name_node.type == "identifier":
                 result.exports.append(_text(name_node))
+
+    if node.type == "new_expression":
+        constructor = node.child_by_field_name("constructor")
+        if constructor is not None and constructor.type in ("identifier", "member_expression"):
+            name = constructor.child_by_field_name("property") if constructor.type == "member_expression" else constructor
+            result.calls.append(CallEdge(
+                caller_qualname=_scope_qualname(class_stack, func_stack),
+                callee_expr=_text(constructor),
+                file_path=rel_path,
+                line=node.start_point[0] + 1,
+                column=(name or constructor).start_point[1],
+                flow=_flow_context(node, ancestors) if func_stack else FlowContext(),
+            ))
+
+    if node.type == "call_expression" and _is_dynamic_import(node):
+        # `lazy(() => import('./page'))`: the page's default export is used here.
+        module = _string_argument(node)
+        if module:
+            alias = f"import#{len(result.imports)}"      # a name no code can write
+            result.imports.append(ImportRef(rel_path, module, alias=alias, imported_name="default"))
+            if func_stack:
+                result.variable_refs.append(VariableRef(
+                    user_qualname=_scope_qualname(class_stack, func_stack), name=alias,
+                    file_path=rel_path, line=node.start_point[0] + 1))
+        return [(child, class_stack, func_stack, exported) for child in node.children]
 
     if node.type == "call_expression":
         resolved = _callee_expr(node)

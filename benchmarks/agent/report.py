@@ -85,18 +85,25 @@ def summarise(run_dir: Path) -> dict:
     }
     opponent = table.get("r0-plain")
     for rung in sorted({arm["rung"] for arm in arms.values()}):
-        treatment, control = table.get(f"r{rung}-map"), table.get(f"r{rung}-plain")
-        if treatment and control:
-            summary["comparisons"].append(_compare(f"rung {rung}: with the map − without", treatment, control))
+        control = table.get(f"r{rung}-plain")
+        # Every map arm of the rung against its plain arm: r{n}-map on the ladder, or
+        # the delivery arms (lean, brief, push) of one model.
+        for name in sorted((n for n, a in arms.items() if a["rung"] == rung and a["with_map"]),
+                           key=lambda n: list(arms).index(n)):
+            treatment = table.get(name)
+            if not (treatment and control):
+                continue
+            what = "with the map" if name.endswith("-map") else name.split("-", 1)[1]
+            summary["comparisons"].append(_compare(f"rung {rung}: {what} − without", treatment, control))
             for label, keep in (("issue names a gold file", True), ("issue does not", False)):
                 subset = {t for t in treatment if bool(gold.get(t, {}).get("names_a_gold_file")) == keep}
                 if subset and len(subset) < len(treatment):
                     summary["comparisons"].append(_compare(
-                        f"rung {rung}, {label} ({len(subset)} tasks)",
+                        f"rung {rung}, {what}, {label} ({len(subset)} tasks)",
                         {t: s for t, s in treatment.items() if t in subset},
                         {t: s for t, s in control.items() if t in subset}))
-        if rung and treatment and opponent:
-            summary["comparisons"].append(_compare(f"rung {rung} with the map − the fixed opponent", treatment, opponent))
+            if rung and opponent:
+                summary["comparisons"].append(_compare(f"rung {rung} {what} − the fixed opponent", treatment, opponent))
     return summary
 
 

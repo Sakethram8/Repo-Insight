@@ -272,9 +272,13 @@ class TestNodeAndSearch:
         result = dispatch("get_node", {"fqn": "dir:app"}, service)
         assert result["kind"] == "directory" and result["file"] == "app/"
 
-    def test_search_results_carry_breadcrumbs(self, service):
-        result = dispatch("search_code", {"query": "authenticate"}, service)
-        assert result["results"][0]["breadcrumb"] == "sample › app › auth › login"
+    def test_search_results_are_compact(self, service):
+        # Every answer goes to the model: the fqn says where it lives, so no breadcrumb,
+        # and scores or match labels are left out. get_node keeps the breadcrumb.
+        first = dispatch("search_code", {"query": "authenticate"}, service)["results"][0]
+        assert first["fqn"] == "app.auth.login" and first["file"].startswith("app/auth.py:")
+        assert not {"breadcrumb", "score", "matched", "distance"} & set(first)
+        assert dispatch("get_node", {"fqn": "app.auth.login"}, service)["breadcrumb"] == "sample › app › auth › login"
 
     def test_search_can_be_scoped_to_a_folder_or_file(self, indexed, sample_repo):
         searcher = Searcher(indexed, backend=BagOfWordsBackend())

@@ -145,7 +145,7 @@ def apply_docstring_summaries(store: GraphStore, commit: bool = True) -> int:
     summaries = []
     for row in rows:
         summary = _first_sentence(row["docstring"])
-        if not summary or looks_like_instructions(row["docstring"]):
+        if not summary or not_prose(summary) or looks_like_instructions(row["docstring"]):
             continue
         summaries.append((row["id"], summary, "docstring", row["body_hash"]))
     store.set_summaries(summaries)           # one statement per table, not two per node
@@ -156,6 +156,18 @@ def apply_docstring_summaries(store: GraphStore, commit: bool = True) -> int:
 
 
 _RST_UNDERLINE = re.compile(r"^[=\-~^\"'`#*+_:.]{3,}$")
+# A comment above code that says nothing about it: a note to self, a lint
+# directive, a bare link, a divider. Such a "summary" misleads search.
+_NOT_PROSE = re.compile(
+    r"^(?:TODO|FIXME|XXX|HACK|NOTE\(|eslint|@ts-|prettier-ignore|biome-ignore|noqa|type: ?ignore"
+    r"|pragma|istanbul|\[\d+\]|https?://\S+$)", re.I)
+
+
+def not_prose(summary: str) -> bool:
+    """Whether a docstring's first sentence is not a description of the code."""
+    letters = sum(ch.isalpha() for ch in summary)
+    return (bool(_NOT_PROSE.match(summary)) or letters < 6
+            or letters < len(summary) * 0.5)          # dividers, box drawing, numbers
 
 
 def _first_sentence(text: str) -> str:

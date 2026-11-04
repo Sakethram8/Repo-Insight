@@ -60,6 +60,7 @@ class ImportRef:
     module: str                            # absolute module path after relative resolution
     alias: Optional[str]                   # as-alias for the imported name or module
     imported_name: Optional[str] = None    # name FROM module; None for plain `import X`
+    reexport: bool = False                 # JS `export {a} from 'm'` / `export * from 'm'`
 
 
 @dataclass(slots=True)
@@ -149,6 +150,7 @@ class ParsedFile:
     attr_writes: list[AttrWrite] = field(default_factory=list)
     exits: list[ExitSite] = field(default_factory=list)
     exports: list[str] = field(default_factory=list)          # names in __all__ / JS exports
+    default_export: Optional[str] = None                      # JS: the local name `export default` gives
     top_level_aliases: list[tuple[str, str]] = field(default_factory=list)
     docstring: Optional[str] = None                           # the module's own
     parse_error: Optional[str] = None

@@ -220,7 +220,8 @@ class TestServer:
         tools, prompts, _, _ = self.exchange(git_repo, {"XDG_CONFIG_HOME": str(tmp_path / "cfg")})
         assert "summary_work" not in tools and "summarize_repo" not in prompts
         assert "onboard" in prompts
-        assert {t["name"] for t in TOOL_DEFINITIONS} <= tools
+        from repo_insight.mcp import LEAN_TOOLS
+        assert set(LEAN_TOOLS) <= tools
 
     def test_agent_mode_offers_both_and_records_the_client(self, git_repo, tmp_path):
         set_value(project_config_path(git_repo), "summaries.mode", "agent")

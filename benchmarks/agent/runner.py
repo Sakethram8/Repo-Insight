@@ -198,7 +198,7 @@ class ClaudeCode:
         except (OSError, subprocess.TimeoutExpired):
             return ""
 
-    def mcp_config(self, worktree: Path, with_map: bool) -> dict:
+    def mcp_config(self, worktree: Path, with_map: bool, tools: str = "full") -> dict:
         if not with_map:
             return {"mcpServers": {}}
         return {"mcpServers": {SERVER_NAME: {
@@ -206,18 +206,36 @@ class ClaudeCode:
             "args": ["-m", "repo_insight.mcp", "--repo", str(worktree)],
             # The operator's own Repo-Insight settings must not leak into a run.
             "env": {"XDG_CONFIG_HOME": str(worktree / ".repo-insight" / "no-user-config"),
+                    "REPO_INSIGHT_TOOLS": tools,
                     "REPO_INSIGHT_EMBED_BACKEND": "auto" if self.embed else "none"},
         }}}
 
-    def command(self, arm: Arm, config_path: Path) -> list[str]:
+    def settings(self, arm: Arm) -> Optional[dict]:
+        """Claude Code hooks for the arms that deliver the map without a tool call."""
+        hooks: dict = {}
+        command = f"{sys.executable} -m repo_insight.hooks"
+        if arm.brief:
+            hooks["UserPromptSubmit"] = [{"hooks": [{"type": "command", "command": f"{command} brief"}]}]
+        if arm.annotate:
+            hooks["PostToolUse"] = [{"matcher": "Read|Grep",
+                                     "hooks": [{"type": "command", "command": f"{command} annotate"}]}]
+        return {"hooks": hooks} if hooks else None
+
+    def command(self, arm: Arm, config_path: Path, settings_path: Optional[Path] = None) -> list[str]:
+        # A model we serve ourselves has no budget the agent CLI can judge: it prices
+        # unknown models at Claude's rates, and its $2 cap stopped 8 gpt-oss runs (all
+        # with the map) before they answered. The turn limit still bounds every run.
+        budget = [] if self.base_url else ["--max-budget-usd", f"{arm.max_budget_usd:g}"]
         argv = [*self.binary, "-p", "--output-format", "stream-json", "--verbose",
-                "--model", arm.model, "--max-turns", str(arm.max_turns),
-                "--max-budget-usd", f"{arm.max_budget_usd:g}",
+                "--model", arm.model, "--max-turns", str(arm.max_turns), *budget,
                 "--mcp-config", str(config_path), *self.isolation,
                 "--tools", ",".join(self.tools),
                 "--allowedTools", ",".join([*self.tools, f"mcp__{SERVER_NAME}"])]
         if arm.effort:
             argv += ["--effort", arm.effort]
+        if settings_path is not None:
+            # Hook events in the transcript: a record of what each hook gave the agent.
+            argv += ["--settings", str(settings_path), "--include-hook-events"]
         return argv
 
 
@@ -241,14 +259,20 @@ def run_once(agent: ClaudeCode, task: Task, arm: Arm, repeat: int, worktree: Pat
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{arm.name}-{repeat}"
     config_path = out_dir / f"{stem}.mcp.json"
-    config_path.write_text(json.dumps(agent.mcp_config(worktree, arm.with_map), indent=2))
+    config_path.write_text(json.dumps(agent.mcp_config(worktree, arm.with_map, arm.tools), indent=2))
+    settings = agent.settings(arm) if arm.with_map else None
+    settings_path = None
+    if settings:
+        settings_path = out_dir / f"{stem}.settings.json"
+        settings_path.write_text(json.dumps(settings, indent=2))
     transcript = out_dir / f"{stem}.jsonl"
     record = RunRecord(task=task.instance_id, arm=arm.name, rung=arm.rung, with_map=arm.with_map,
                        repeat=repeat, agent=agent.name, transcript=str(transcript))
     started = time.perf_counter()
     try:
         with transcript.open("w") as log, (out_dir / f"{stem}.stderr").open("w") as errors:
-            subprocess.run(agent.command(arm, config_path), input=localise_prompt(task, arm, agent.stage),
+            subprocess.run(agent.command(arm, config_path, settings_path),
+                           input=localise_prompt(task, arm, agent.stage),
                            stdout=log, stderr=errors, text=True, cwd=worktree, timeout=timeout,
                            env=agent.environment(arm))
     except subprocess.TimeoutExpired:

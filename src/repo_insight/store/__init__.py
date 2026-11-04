@@ -10,6 +10,7 @@ Nothing here knows about parsing or LLMs — it stores and returns model objects
 
 from __future__ import annotations
 
+import re
 import json
 import logging
 import sqlite3
@@ -24,7 +25,7 @@ from ..model import Edge, FlowSite, Node
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "13"
+SCHEMA_VERSION = "14"
 STORE_DIRNAME = ".repo-insight"
 DB_FILENAME = "graph.db"
 
@@ -32,10 +33,30 @@ _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
 _NODE_JSON_FIELDS = ("params", "decorators", "raises", "bases")
 
+# Names are searched by their words as well as whole (`SlackActionEndpoint` also
+# as slack, action, endpoint) and the qualname column carries the module path, so
+# "fix(slack): …" finds the code in sentry/integrations/slack/. See identifier_words.
 _FILL_SEARCH_ROWS = (
     "INSERT INTO nodes_fts(rowid, node_id, name, qualname, docstring, summary, flow) "
-    "SELECT rowid, id, name, COALESCE(qualname, ''), COALESCE(docstring, ''), "
-    "COALESCE(summary, ''), COALESCE(flow_summary, '') FROM nodes")
+    "SELECT rowid, id, ri_words(name), ri_words(COALESCE(module, '') || ' ' || COALESCE(qualname, '')), "
+    "COALESCE(docstring, ''), COALESCE(summary, ''), COALESCE(flow_summary, '') FROM nodes")
+
+_IDENTIFIER = re.compile(r"[A-Za-z0-9]+")
+_WORD_PART = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+
+
+def identifier_words(text: Optional[str]) -> str:
+    """*text* with every identifier's words added: `getReplayById` → `getReplayById
+    get replay by id`; `static.app.views.replays` → `static app views replays`."""
+    if not text:
+        return ""
+    words: list[str] = []
+    for token in _IDENTIFIER.findall(text):
+        words.append(token)
+        parts = _WORD_PART.findall(token)
+        if len(parts) > 1:
+            words += [part.lower() for part in parts]
+    return " ".join(dict.fromkeys(words))
 _NODE_BOOL_FIELDS = ("is_method", "is_async", "is_exported", "is_test", "summary_stale")
 
 
@@ -75,6 +96,7 @@ class GraphStore:
         _keep_out_of_git(self.db_path.parent)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("ri_words", 1, identifier_words, deterministic=True)
         self._search_pending: Optional[set[str]] = None   # see defer_search_rows
         # Indexing writes a million rows in key order the indexes do not share; with
         # SQLite's ~2 MB default cache the B-trees thrash. Up to 128 MB, used as needed.
@@ -523,7 +545,9 @@ class GraphStore:
             marks = ",".join("?" * len(chunk))
             for row in self.conn.execute(
                 "SELECT id, summary, summary_source, summary_model, summary_body_hash "
-                f"FROM nodes WHERE file_path IN ({marks}) AND summary IS NOT NULL", chunk
+                f"FROM nodes WHERE file_path IN ({marks}) AND summary IS NOT NULL "
+                # a docstring's summary costs nothing to make again, by the current rules
+                "AND COALESCE(summary_source, '') <> 'docstring'", chunk
             ):
                 snapshot[row["id"]] = (row["summary"], row["summary_source"],
                                        row["summary_model"], row["summary_body_hash"])
@@ -876,10 +900,20 @@ def _migrate_12_to_13(store: GraphStore) -> str:
     return "13"
 
 
+def _migrate_13_to_14(store: GraphStore) -> str:
+    """v14 searches identifiers by their words and modules by their path. The search
+    table is derived: refilled from the nodes."""
+    store.conn.execute("DROP TABLE IF EXISTS nodes_fts")
+    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.execute(_FILL_SEARCH_ROWS)
+    return "14"
+
+
 _MIGRATIONS = {"3": _migrate_3_to_4, "4": _migrate_4_to_5, "5": _migrate_5_to_6,
                "6": _migrate_6_to_7, "7": _migrate_7_to_8, "8": _migrate_8_to_9,
                "9": _migrate_9_to_10, "10": _migrate_10_to_11,
-               "11": _migrate_11_to_12, "12": _migrate_12_to_13}
+               "11": _migrate_11_to_12, "12": _migrate_12_to_13,
+               "13": _migrate_13_to_14}
 
 
 def _row_to_node(row: sqlite3.Row) -> Node:
@@ -921,21 +955,39 @@ def _chunks(items: list[Any], size: int) -> Iterator[list[Any]]:
         yield items[i:i + size]
 
 
+# Words that say nothing about where code is: English glue, and the words every
+# issue and pull-request template uses.
+_STOPWORDS = frozenset("""
+a an and are as at be been but by can could did do does doesn for from had has have
+how i if in into is it its may might more most no not of on or our should so some
+such than that the their them then there these they this those to too was we were
+what when where which while who why will with would you your also just only very via
+fix fixes fixed bug issue issues pr description ticket summary changes change please
+see ai agents agent comment commentary section here below above
+""".split())
+_MAX_TERMS = 40
+
+
 def _fts_query(query: str) -> str:
     """Turn free text into a safe FTS5 MATCH expression.
 
     User queries are natural language, not FTS syntax, so every token is quoted
-    and OR-joined; a bare quote or dash would otherwise be a syntax error.
+    and OR-joined; a bare quote or dash would otherwise be a syntax error. An
+    identifier is searched whole and by its words (`replayContext`: also replay,
+    context), as the index stores it; words that only glue a sentence are dropped.
     """
     tokens = [t for t in "".join(c if c.isalnum() or c in "_." else " " for c in query).split() if t]
-    if not tokens:
-        return ""
-    parts = []
-    for token in tokens[:12]:
-        parts.append(f'"{token}"')
-        if "." in token:
-            parts.extend(f'"{piece}"' for piece in token.split(".") if len(piece) > 2)
-    return " OR ".join(parts)
+    terms: list[str] = []
+    for token in tokens:
+        pieces = [token] + [piece for piece in token.split(".") if len(piece) > 2] if "." in token else [token]
+        for piece in pieces:
+            terms.append(piece.strip("._"))
+            parts = _WORD_PART.findall(piece)
+            if len(parts) > 1:
+                terms += [part.lower() for part in parts if len(part) > 2]
+    unique = [t for t in dict.fromkeys(terms) if t and t.lower() not in _STOPWORDS
+              and not (len(t) < 2 and not t.isdigit())]
+    return " OR ".join(f'"{term}"' for term in unique[:_MAX_TERMS])
 
 
 __all__ = ["GraphStore", "StoreError", "store_path", "SCHEMA_VERSION", "STORE_DIRNAME"]

@@ -293,6 +293,21 @@ class Workspace:
             root = None
         return load_settings(root).mode == "agent"
 
+    def tool_profile(self) -> str:
+        """Which tools agents are shown: "lean" (the default, five) or "full" (all).
+        Set `server.tools` in config, or REPO_INSIGHT_TOOLS."""
+        from ..config import ConfigError, load_config
+
+        try:
+            root = self.resolve()
+        except RepoNotFound:
+            root = None
+        try:
+            value = str(load_config(root).get("server.tools", "lean")).lower()
+        except ConfigError:
+            value = "lean"
+        return value if value in ("lean", "full") else "lean"
+
     async def call(self, name: str, arguments: Optional[dict[str, Any]] = None,
                    client: Optional[str] = None) -> dict[str, Any]:
         """Run one tool call against the right repository, indexing it if needed."""

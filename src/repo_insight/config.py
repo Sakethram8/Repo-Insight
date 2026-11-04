@@ -34,6 +34,7 @@ ENVIRONMENT: dict[str, str] = {
     "REPO_INSIGHT_AGENT_SCOPE": "agents.scope",
     "REPO_INSIGHT_EMBED_BACKEND": "embeddings.backend",
     "REPO_INSIGHT_SUMMARY_MODEL": "summaries.api.model",
+    "REPO_INSIGHT_TOOLS": "server.tools",     # lean (default) | full
 }
 
 _SECRET_KEY = re.compile(r"(^|[._])(api_?key|key|token|secret|password)$", re.I)

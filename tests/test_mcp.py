@@ -162,8 +162,29 @@ class TestStdioServer:
                     return {t.name for t in tools.tools}, json.loads(call.content[0].text)
 
         names, node = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
-        assert names == {tool["name"] for tool in TOOL_DEFINITIONS}
-        assert node["fqn"] == "app.auth.login"
+        from repo_insight.mcp import LEAN_TOOLS
+        assert names == set(LEAN_TOOLS)                 # agents see five by default
+        assert node["fqn"] == "app.auth.login"         # a tool not shown still answers by name
+
+    def test_the_full_tool_set_is_one_setting_away(self, sample_repo):
+        import asyncio
+        import sys
+
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        params = StdioServerParameters(
+            command=sys.executable, args=["-m", "repo_insight.mcp", "--repo", str(sample_repo)],
+            env={**os.environ, "REPO_INSIGHT_TOOLS": "full"})
+
+        async def exchange() -> set[str]:
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    return {t.name for t in (await session.list_tools()).tools}
+
+        assert asyncio.run(asyncio.wait_for(exchange(), timeout=30)) == {
+            tool["name"] for tool in TOOL_DEFINITIONS}
 
     def test_a_fresh_repository_works_with_no_repo_setting_and_no_index(self, git_repo):
         """What a user-scope registration looks like: the agent starts the server in

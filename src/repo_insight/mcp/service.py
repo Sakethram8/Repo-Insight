@@ -119,7 +119,23 @@ class RepoInsightService:
 # ---------------------------------------------------------------------------
 
 
-def search_code(service: RepoInsightService, query: str, limit: int = 10,
+# What a search result keeps: in the gpt-oss tests a call cost ~1,300 tokens, five times
+# grep's matching lines, and the map arms read up to 82% more. The fqn already says
+# where it lives (no breadcrumb); scores and match labels say nothing to an agent.
+_RESULT_FIELDS = ("fqn", "kind", "file", "signature", "summary", "you_are_here")
+SUMMARY_CHARS = 120
+
+
+def _compact(entry: dict) -> dict:
+    kept = {k: entry[k] for k in _RESULT_FIELDS if entry.get(k)}
+    if kept.get("signature") == kept["fqn"].rsplit(".", 1)[-1]:
+        kept.pop("signature")
+    if len(kept.get("summary", "")) > SUMMARY_CHARS:
+        kept["summary"] = kept["summary"][:SUMMARY_CHARS - 1].rstrip() + "…"
+    return kept
+
+
+def search_code(service: RepoInsightService, query: str, limit: int = 6,
                 kind: Optional[str] = None, include_tests: bool = False,
                 scope: Optional[str] = None) -> dict:
     scope_id = None
@@ -130,6 +146,18 @@ def search_code(service: RepoInsightService, query: str, limit: int = 10,
     hits = service.searcher.search(query, k=min(limit, MAX_RESULTS), kind=kind,
                                    include_tests=include_tests, scope=scope_id)
     results = []
+    # An issue's text, not a name: lead with locate's ranking (on 80 SWE-bench tasks its
+    # top three held a changed file 49 times to plain search's 38). Agents reach for
+    # search_code, and rarely chose locate when it was a tool of its own.
+    if _issue_like(query) and kind in (None, "function", "class") and not scope_id:
+        from .reading import locate
+        found = locate(service, query, limit=min(limit, 5)).get("start_at", [])
+        for place in found:
+            results.append({"fqn": place["fqn"], "kind": "start here", "file": place["file"],
+                            **({"summary": place["summary"]} if place.get("summary") else {}),
+                            "you_are_here": place.get("you_are_here")})
+        led = {place["fqn"] for place in found}
+        hits = [hit for hit in hits if hit.node.id not in led][:max(0, min(limit, MAX_RESULTS) - len(found))]
     for hit in hits:
         entry = hit.to_dict()
         entry["breadcrumb"] = service.breadcrumb(hit.node.id)
@@ -140,12 +168,17 @@ def search_code(service: RepoInsightService, query: str, limit: int = 10,
         results.append(entry)
     result = {
         "query": query,
-        "results": results,
+        "results": [_compact(entry) for entry in results],
         "semantic_search": service.searcher.matrix is not None,
     }
     if scope_id:
         result["scope"] = scope_id
     return result
+
+
+def _issue_like(query: str) -> bool:
+    """Prose about a problem rather than a name to look up."""
+    return len(query.split()) >= 8 or "\n" in query.strip()
 
 
 def logic_flow(service: RepoInsightService, fqn: str, include_noise: bool = False) -> dict:
@@ -363,11 +396,18 @@ def get_source(service: RepoInsightService, fqn: str) -> dict:
     source = extract_source(node, service.repo_root)
     if source is None:
         return {"error": f"could not read {node.file_path}"}
-    return {
-        "fqn": node.id,
-        "file": f"{node.file_path}:{node.start_line}",
-        "source": source,
-    }
+    result = {"fqn": node.id, "file": f"{node.file_path}:{node.start_line}"}
+    # The map's one line about it, so reading the code also says where it sits.
+    if node.kind in ("function", "class"):
+        route = you_are_here(service, node.id)
+        if route:
+            result["you_are_here"] = route
+        result["callers"] = node.fan_in
+        exits = exits_of(service, node.id, limit=4)
+        if exits:
+            result["exits"] = exits
+    result["source"] = source
+    return result
 
 
 def who_calls(service: RepoInsightService, fqn: str, depth: int = 2,
@@ -376,11 +416,14 @@ def who_calls(service: RepoInsightService, fqn: str, depth: int = 2,
     if error:
         return error
     hits = service.graph.blast_radius(node_id, max_depth=depth)
+    tests = [hit for hit in service.graph.blast_radius(node_id, max_depth=max(depth, 3))
+             if hit.node is not None and hit.node.is_test]
     return {
         "fqn": node_id,
         "depth": depth,
         "count": len(hits),
-        "callers": [hit.to_dict() for hit in hits[:limit]],
+        "callers": [hit.to_dict() for hit in hits[:limit] if not (hit.node and hit.node.is_test)],
+        "tests": [f"{hit.id} ({hit.node.file_path}:{hit.node.start_line})" for hit in tests[:15]],
     }
 
 

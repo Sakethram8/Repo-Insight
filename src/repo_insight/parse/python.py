@@ -260,9 +260,13 @@ def _text(node) -> str:
 
 
 def _owner(class_stack: list[str], func_stack: list[str]) -> str:
+    """The qualname of the scope code sits in. *func_stack* holds full qualnames, so
+    a closure's body is `C.m.<locals>.cb`, the name its node has."""
+    if func_stack:
+        return func_stack[-1]
     if class_stack:
-        return ".".join(class_stack + [func_stack[-1]])
-    return func_stack[-1]
+        return ".".join(class_stack) + ".__classbody__"
+    return "<module>"
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +303,9 @@ def _visit(
         name_node = node.child_by_field_name("name")
         if name_node:
             class_name = name_node.text.decode("utf-8")
-            qualname = ".".join(class_stack + [class_name])
+            # A class inside a function is `outer.<locals>.Local`, as Python names it.
+            qualname = (f"{func_stack[-1]}.<locals>.{class_name}" if func_stack
+                        else ".".join(class_stack + [class_name]))
 
             # Base classes
             bases = []
@@ -320,8 +326,8 @@ def _visit(
             ))
 
             # The class body is walked with the class on the scope stack
-            inner = class_stack + [class_name]
-            return [(child, inner, func_stack) for child in node.children]
+            inner = class_stack + [class_name] if not func_stack else [qualname]
+            return [(child, inner, []) for child in node.children]
         return []
 
     elif node.type == "function_definition":
@@ -331,15 +337,12 @@ def _visit(
 
             # qualname: use <locals> whenever inside another function (Python __qualname__ convention)
             if func_stack:
-                # Nested inside another function — class context (if any) + enclosing func + <locals>
-                if class_stack:
-                    qualname = ".".join(class_stack + [func_stack[-1], "<locals>", func_name])
-                else:
-                    qualname = ".".join(func_stack + ["<locals>", func_name])
+                # Nested inside another function: `outer.<locals>.inner`, at any depth
+                qualname = f"{func_stack[-1]}.<locals>.{func_name}"
             else:
                 qualname = ".".join(class_stack + [func_name])
 
-            immediate_class = class_stack[-1] if class_stack else None
+            immediate_class = class_stack[-1].rsplit(".", 1)[-1] if class_stack and not func_stack else None
 
             # Parameters
             params = []
@@ -398,7 +401,7 @@ def _visit(
             ))
 
             # The body is walked with the function on the scope stack (for <locals> nesting)
-            inner = func_stack + [func_name]
+            inner = func_stack + [qualname]
             return [(child, class_stack, inner) for child in node.children]
         return []
 
@@ -411,16 +414,7 @@ def _visit(
         if resolved:
             callee_expr, col = resolved
             # Determine caller context from stacks
-            if func_stack:
-                if class_stack:
-                    caller_qualname = ".".join(class_stack + [func_stack[-1]])
-                else:
-                    # Inside a nested function — use innermost function
-                    caller_qualname = func_stack[-1]
-            elif class_stack:
-                caller_qualname = ".".join(class_stack) + ".__classbody__"
-            else:
-                caller_qualname = "<module>"
+            caller_qualname = _owner(class_stack, func_stack)
 
             result.calls.append(CallEdge(
                 caller_qualname=caller_qualname,
@@ -457,12 +451,7 @@ def _visit(
                 and fn.start_point == node.start_point and fn.end_point == node.end_point
             )
             if not is_callee and not is_write_target:
-                if not func_stack:
-                    user_qualname = "<module>"
-                elif class_stack:
-                    user_qualname = ".".join(class_stack + [func_stack[-1]])
-                else:
-                    user_qualname = func_stack[-1]
+                user_qualname = _owner(class_stack, func_stack) if func_stack else "<module>"
                 compound = f"{obj.text.decode('utf-8')}.{attr.text.decode('utf-8')}"
                 result.variable_refs.append(VariableRef(
                     user_qualname=user_qualname,
@@ -481,10 +470,7 @@ def _visit(
             if obj is not None and attr is not None and obj.type == "identifier":
                 obj_text = obj.text.decode("utf-8")
                 if obj_text not in ("self", "cls"):
-                    if class_stack:
-                        writer_qualname = ".".join(class_stack + [func_stack[-1]])
-                    else:
-                        writer_qualname = func_stack[-1]
+                    writer_qualname = _owner(class_stack, func_stack)
                     result.attr_writes.append(AttrWrite(
                         writer_qualname=writer_qualname,
                         target=f"{obj_text}.{attr.text.decode('utf-8')}",
@@ -548,13 +534,7 @@ def _visit(
                 and lhs.start_point == node.start_point and lhs.end_point == node.end_point)
         )
         if not skip:
-            if func_stack:
-                if class_stack:
-                    user_qualname = ".".join(class_stack + [func_stack[-1]])
-                else:
-                    user_qualname = func_stack[-1]
-            else:
-                user_qualname = "<module>"
+            user_qualname = _owner(class_stack, func_stack) if func_stack else "<module>"
             result.variable_refs.append(VariableRef(
                 user_qualname=user_qualname,
                 name=name,

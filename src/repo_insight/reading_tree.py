@@ -31,6 +31,8 @@ callback), plus three the parser cannot see:
                                                         inherited ones included
     base method → each override in a subclass           a call may land in any
     class → its other dunder methods                    run implicitly (str(), ==, with)
+    class on a framework base → its uncalled public      the framework calls them by name
+        methods                                         (validate_x, render): a guess
     class → its properties                              read, not called (obj.total)
     untyped call `x.name()` → the methods called `name`  only when there are ≤ 3, and not a
                                                         name built-in types define: a guess
@@ -51,7 +53,7 @@ from .store import GraphStore
 
 logger = logging.getLogger(__name__)
 
-TREE_VERSION = "10"
+TREE_VERSION = "11"
 
 ROOT = "<root>"            # links to every entry point; never shown
 SHARED = "<shared>"        # code several entry points reach with nothing in common
@@ -60,10 +62,18 @@ PSEUDO = (ROOT, SHARED, UNREACHED)
 
 # The order entry points are listed in: how a program is usually started first.
 ENTRY_ORDER = ("console", "script", "cli", "route", "handler", "api", "probable")
-_CONSTRUCTORS = ("__new__", "__init__", "__post_init__")
+_CONSTRUCTORS = ("__new__", "__init__", "__post_init__", "constructor")
+# Bases a class extends for typing or plumbing, not to be called back by a framework.
+_PLAIN_BASES = frozenset({
+    "object", "ABC", "Generic", "Protocol", "NamedTuple", "TypedDict", "Enum", "IntEnum",
+    "StrEnum", "IntFlag", "Flag", "dict", "list", "set", "str", "int", "float", "tuple",
+    "Exception", "BaseException", "Error", "Warning",
+})
 # An untyped call `x.name()` is linked to the methods called `name` when there are
 # at most this many; more and the guess says nothing.
 _NAME_MATCH_LIMIT = 3
+# Implied links that are guesses, not facts: shown with a `?`, never walked through.
+GUESSED_LINKS = frozenset({"by name", "framework"})
 # Names the built-in types and files define: `items.append(x)`, `data.get(k)` are
 # almost always calls on a list, dict, str or file. Matched by name they landed on
 # whatever project method shared the name (Django's version check "called" a GIS
@@ -166,6 +176,32 @@ def build_reading_tree(store: GraphStore, commit: bool = True) -> TreeReport:
             if (name.startswith("__") and name.endswith("__") and name not in _CONSTRUCTORS
                     and name != "__call__" and link(index[cls], index[method], 60_000, "dunder")):
                 implied["dunder"] += 1
+
+    # A class built on a framework's base (a DRF serializer, a Django field, a
+    # React component, an Arroyo strategy) has methods the framework calls by name:
+    # `validate_<field>`, `to_representation`, `render`. Nothing in the code calls
+    # them, so link each uncalled public one to its class.
+    framework_base: dict[str, bool] = {}
+    for row in conn.execute("SELECT src, dst FROM edges WHERE kind = 'INHERITS' AND external = 1"):
+        base = row["dst"].split("[", 1)[0].rsplit(".", 1)[-1]
+        if base not in _PLAIN_BASES and not base.endswith(("Error", "Exception", "Mixin")) \
+                and row["src"] in info:
+            framework_base[row["src"]] = True
+
+    def on_framework(cls: str, depth: int = 0) -> bool:
+        if cls not in framework_base:
+            framework_base[cls] = False          # cycle guard while it is worked out
+            framework_base[cls] = depth < 12 and any(
+                on_framework(base, depth + 1) for base in bases_of.get(cls, ()))
+        return framework_base[cls]
+
+    for cls, members in methods.items():
+        if not on_framework(cls):
+            continue
+        for name, method in members.items():
+            b = index[method]
+            if not pred[b] and not name.startswith("_") and link(index[cls], b, 65_000, "framework"):
+                implied["framework"] += 1
 
     # A call the resolver could not type (`interface.save_session(...)`) most likely
     # lands on a method of that name, when the codebase has only a few. Calls on a
@@ -503,7 +539,7 @@ def walk(store: GraphStore, start: str, max_nodes: int = 40, max_depth: int = 4,
         out.append(step)
         # A guess (a name match) is shown, not followed: a wrong one would fill the
         # story with code that never runs here.
-        if depth >= max_depth or how == "by name":
+        if depth >= max_depth or how in GUESSED_LINKS:
             continue
         # Calls in source order; functions passed as values (callbacks) after them —
         # a class named in a type annotation is not a step. Then implied links.

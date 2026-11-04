@@ -314,3 +314,92 @@ and Claude's figure is the reference line.
 2. A spending ceiling for Stages 0 and 1 together.
 3. Docker on this machine, or a cloud runner, for Stage 2 onward.
 4. Budget rungs first, as proposed, or model rungs first?
+
+## Agent A/B tests with an open model (3–4 November 2026)
+
+Claude Code with gpt-oss-120b (Azure, pay per token) through LiteLLM and the Repo-Insight
+adapter, SWE-bench Verified localisation stage, criteria written before each run
+(`criteria.md` in each run folder). Azure spend for both: about $6.60 (estimated from
+token counts; the deployment has been deleted).
+
+| Test | Arms | Gold file named | Tokens read | Verdict |
+|---|---|---|---|---|
+| 1 (`azure-gptoss-final`, 40 tasks) | no map / all 19 tools | 78.8% / 80.0% (+1.2, CI −11 to +14) | 63k / 79k (+25%) | fail |
+| 2 (`azure-delivery-final`, 40 new tasks) | no map / 5 lean tools / + briefing hook / + Read-Grep annotation hook | 76.1% / 72.1% / 71.5% / 70.2% (primary −6.6, CI −17 to +3) | 63k / 87k / 97k / 113k | fail |
+
+What the transcripts show:
+
+- Test 1: the extra tokens were the tool list itself (~2,011 tokens re-sent each turn ×
+  7.8 turns ≈ 15.8k; measured +15.5k). Agents opened with `search_code` 25 times and
+  `locate` 9 times.
+- Test 2: delivering the map without a tool choice worked on behaviour — the full-
+  delivery arm made 297 map calls and 43 Grep/Read calls, against 263 Grep/Read calls
+  without the map — but not on accuracy. Map answers are bulkier than grep lines, so
+  runs read more. All 8 runs that hit Claude Code's per-run budget (it prices gpt-oss at
+  Claude rates) were map runs; on the 35 tasks where both arms finished normally, both
+  named a gold file 30 times.
+- gpt-oss-120b on Azure drops about half its tool calls after the first turn (the call
+  ends up inside its reasoning text, with an empty answer); the adapter retried those
+  replies, identically for every arm (602 and 1,636 retries).
+- The control already finds the file about 77–80% of the time: on SWE-bench
+  localisation, grep is usually enough, so there is little room to improve.
+
+Conclusion: no agent-level gain on this benchmark with this model. The tool-level result
+stands (`locate` against search: 49 vs 38 of 80 SWE-bench tasks; 21 vs 13 of 40 Sentry fix
+commits).
+
+## Open-source agent: mini-swe-agent on Sentry (4 November 2026)
+
+mini-swe-agent 2.4.6 (text-based, bash only), gpt-oss-120b on Azure called directly (no
+proxy, no adapter), on the laptop; `benchmarks/agent/mini.py`. Repo-Insight reached through
+its shell commands. 40 Sentry fix commits (map at each parent, commit message as the issue),
+localisation, 40 steps, no dollar cap. Criteria in `mini-sentry40/criteria.md`. Spent $1.12.
+
+| Arm | Right file | Right function (22 Python fixes) | Steps | Input tokens |
+|---|---|---|---|---|
+| plain (shell only) | 77.5% | 63.6% | 12.1 | 37k |
+| map (shell + Repo-Insight commands) | 70.0% (−7.5, CI −22 to +8) | 72.7% | 16.6 | 66k (+77%, clear) |
+| brief (map + `locate` briefing), primary | 72.5% (−5.0, CI −25 to +15) | 72.7% | 11.0 | 38k (±0) |
+
+Verdict: fail (no file gain; tokens equal for the primary arm, not 20% fewer).
+
+Exploratory, split after the fact: the map helps when it is right and misleads when it is
+wrong, and the agent follows it either way.
+
+| Tasks | plain | map | brief |
+|---|---|---|---|
+| 21 where `locate`'s top three held a fixed file | 17 | 19 | 20 |
+| 19 where it did not | 14 | 9 | 9 |
+
+So the lever is `locate`'s accuracy (here embeddings were off: lexical search only) and how
+the agent is told to treat it (a hint to verify, not an answer). Also seen: Sentry's
+`testutils` is not recognised as test code, so test helpers can lead a briefing.
+
+## Map and search fixes, measured with `benchmarks/locate_eval.py` (4 November 2026)
+
+Same 40 Sentry fix commits as the mini-swe-agent test, each mapped at its base commit; no model.
+
+| | committed | + graph fixes | + search words | + title, no template comments |
+|---|---|---|---|---|
+| fixed file ranked 1st | 14 | 13 | 22 | **25** |
+| fixed file in top 3 | 21 | 21 | 25 | **28** |
+| fixed file in top 10 | 23 | 23 | 29 | **30** |
+| fixed function in top 3 (of 39) | 15 | 15 | 18 | **20** |
+| changed functions unreached (of 121) | 30 | 19 | 19 | 19 |
+
+Caveat: the fixes were found by studying these tasks' misses, so this set is not held out. Confirm on fresh commits before quoting.
+
+### Held-out check: Home Assistant core (4 November 2026) — PASS
+
+40 fix commits picked by a fixed rule (criteria in `~/.cache/repo-insight/bench/runs/ha-locate/criteria.md`, written before running); problem = PR title + body. None seen while making the fixes.
+
+| | committed | all fixes |
+|---|---|---|
+| fixed file ranked 1st | 17 | 19 |
+| fixed file in top 3 (primary) | 20 | **28** |
+| fixed file in top 10 | 26 | 31 |
+| fixed function in top 3 | 14 | 22 |
+| fixed function in top 10 | 19 | 29 |
+| changed functions unreached (of 227) | 21 | 16 |
+
+Paired: 9 tasks gained a top-3 file, 1 lost (sign test p ≈ 0.02). Criteria: +8 ≥ +4 and no metric worse → PASS.

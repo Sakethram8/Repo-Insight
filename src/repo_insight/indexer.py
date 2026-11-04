@@ -124,6 +124,8 @@ def index_repository(
 
     previous = store.file_hashes()
     changed = {rel for rel, (_, digest) in current.items() if previous.get(rel) != digest}
+    if previous and store.get_meta("parse_version") != PARSE_VERSION:
+        changed = set(current)           # the parser learned something: read every file again
     removed = set(previous) - set(current)
     report.files_unchanged = len(current) - len(changed)
     report.files_removed = len(removed)
@@ -240,7 +242,7 @@ def index_repository(
 
         for cls in pf.classes:
             node_id = canonicalize_fqn(f"{module_fqn}.{cls.qualname}", reexport_map)
-            parent = f"{module_fqn}.{cls.qualname.rsplit('.', 1)[0]}" if "." in cls.qualname else module_fqn
+            parent = f"{module_fqn}.{_enclosing(cls.qualname)}" if "." in cls.qualname else module_fqn
             nodes[node_id] = Node(
                 id=node_id, kind="class", name=cls.name, qualname=cls.qualname,
                 module=module_fqn, parent=canonicalize_fqn(parent, reexport_map),
@@ -257,7 +259,7 @@ def index_repository(
         for func in pf.functions:
             node_id = canonicalize_fqn(f"{module_fqn}.{func.qualname}", reexport_map)
             if func.qualname != func.name and "." in func.qualname:
-                parent_qual = func.qualname.rsplit(".", 1)[0].replace(".<locals>", "")
+                parent_qual = _enclosing(func.qualname)
                 parent = canonicalize_fqn(f"{module_fqn}.{parent_qual}", reexport_map)
             else:
                 parent = module_fqn
@@ -470,6 +472,7 @@ def index_repository(
         store.flush_search_rows()
         stage("search rows")
         store.set_meta("indexed_at", str(time.time()))
+        store.set_meta("parse_version", PARSE_VERSION)
         store.commit()
         stage("commit")
 
@@ -594,7 +597,10 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
     return len(remap)
 
 
-REEXPORTS_VERSION = "1"
+REEXPORTS_VERSION = "2"       # 2: JavaScript default exports and `export … from`
+# Bump when the parsers record something new: stored maps are re-read in full once
+# (summaries are kept, as for any unchanged body).
+PARSE_VERSION = "2"           # 2: nested JS scopes, `new`, `import()`, default exports
 
 
 def _hierarchy_fields(store: GraphStore, paths: list[str]) -> list[tuple]:
@@ -778,6 +784,12 @@ def _run_workers(chunks: list[list[tuple[str, str]]], repo_root: Path) -> dict[s
     return results
 
 
+def _enclosing(qualname: str) -> str:
+    """The qualname of what defines *qualname*: `f.<locals>.g.<locals>.h` → `f.<locals>.g`."""
+    outer = qualname.rsplit(".", 1)[0]
+    return outer[:-len(".<locals>")] if outer.endswith(".<locals>") else outer
+
+
 def _drop_unresolvable_reads(pf: ParsedFile) -> None:
     """Keep only the identifier reads that could become a READS edge.
 
@@ -796,6 +808,8 @@ def _drop_unresolvable_reads(pf: ParsedFile) -> None:
     # `register(handler)`): Sentry's runner reaches its whole CLI that way.
     names.update(func.name for func in pf.functions if func.qualname == func.name)
     names.update(cls.name for cls in pf.classes if "." not in cls.qualname)
+    # A closure handed on as a callback: `on_commit(_do_schedule)`, `onClick={onClick}`.
+    names.update(func.name for func in pf.functions if ".<locals>." in func.qualname)
     # `self.method` used as a value (a callback), for a method this file defines.
     methods = {func.name for func in pf.functions if func.is_method}
     pf.variable_refs = [ref for ref in pf.variable_refs
@@ -841,15 +855,20 @@ def _slice_hash(lines: list[str], start: int, end: int) -> str:
     return hashlib.sha1(chunk.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
-_JS_TEST_FILE = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$")
+_JS_TEST_FILE = re.compile(r"\.(test|spec|stories)\.[cm]?[jt]sx?$")
+# Folders of test support rather than product code: Sentry's src/sentry/testutils,
+# Jest's __mocks__, fixture data.
+_TEST_DIRS = frozenset({"test", "tests", "__tests__", "spec", "testutils", "test_utils",
+                        "__mocks__", "__fixtures__", "fixtures"})
 
 
 def _is_test_path(rel_path: str) -> bool:
     lowered = rel_path.lower()
     parts = Path(lowered).parts
     return (
-        any(part in ("test", "tests", "__tests__", "spec") for part in parts)
+        any(part in _TEST_DIRS for part in parts[:-1])
         or Path(lowered).name.startswith("test_")
+        or Path(lowered).name == "conftest.py"
         or lowered.endswith("_test.py")
         # .spec.tsx, .test.jsx, .test.mjs …: React projects keep tests beside the code
         or bool(_JS_TEST_FILE.search(lowered))

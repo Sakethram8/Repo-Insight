@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Optional
 
 
-from ..reading_tree import ENTRY_ORDER, ROOT as TREE_ROOT, SHARED, UNREACHED, place, walk
+from ..reading_tree import ENTRY_ORDER, GUESSED_LINKS, ROOT as TREE_ROOT, SHARED, UNREACHED, place, walk
 from ..store import GraphStore
 
 logger = logging.getLogger(__name__)
@@ -238,7 +238,7 @@ def _reading(store: GraphStore, kept: list, index: dict[str, int], entries: list
         where = place(store, node.id)
         if where is not None:
             info["rt"] = [index[step] if step in kept_ids else label(step) for step in where.route]
-            guesses = [i + 1 for i, link in enumerate(where.links) if link == "by name"]
+            guesses = [i + 1 for i, link in enumerate(where.links) if link in GUESSED_LINKS]
             if guesses:
                 info["rg"] = guesses
             info["rk"] = (roles.get(where.route[0]) or "entry") if where.reached else (
@@ -255,8 +255,8 @@ def _reading(store: GraphStore, kept: list, index: dict[str, int], entries: list
             result["walks"][index[node.id]] = [
                 [index[step.node_id], step.depth,
                  (IF if step.conditional else 0) | (SEEN if step.seen else 0)
-                 | (GUESS if step.how == "by name" else 0)
-                 | (IMPLIED if step.how and step.how != "by name" else 0),
+                 | (GUESS if step.how in GUESSED_LINKS else 0)
+                 | (IMPLIED if step.how and step.how not in GUESSED_LINKS else 0),
                  step.hidden]
                 for step in steps]
 

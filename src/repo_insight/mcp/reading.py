@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any, Optional
 
-from ..reading_tree import ENTRY_ORDER, ROOT, SHARED, UNREACHED, place, walk as tree_walk
+from ..reading_tree import ENTRY_ORDER, GUESSED_LINKS, ROOT, SHARED, UNREACHED, place, walk as tree_walk
 
 if TYPE_CHECKING:
     from .service import RepoInsightService
@@ -85,7 +85,7 @@ def you_are_here(service: "RepoInsightService", node_id: str) -> Optional[str]:
         return None
     steps = [short(service, where.route[0])]
     for node, link in zip(where.route[1:], where.links):
-        steps.append(short(service, node).split(".", 1)[-1] + ("?" if link == "by name" else ""))
+        steps.append(short(service, node).split(".", 1)[-1] + ("?" if link in GUESSED_LINKS else ""))
     if len(steps) > ROUTE_STEPS:
         steps = steps[:2] + ["…"] + steps[-(ROUTE_STEPS - 3):]
     if where.reached:
@@ -164,6 +164,17 @@ def start_here(service: "RepoInsightService", per_kind: int = 6) -> dict:
 _CODE_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _PATH = re.compile(r"[\w./-]+\.(?:py|js|jsx|ts|tsx|mjs)\b")
 RRF_K = 60
+_TEMPLATE_COMMENT = re.compile(r"<!--.*?(?:-->|$)", re.S)
+
+
+def _issue_text(issue: str) -> tuple[str, str]:
+    """(the issue without template comments, its title). A pull-request template's
+    `<!-- Describe your change… Agents: … -->` is the same in every issue and only
+    matches code about templates and agents."""
+    text = _TEMPLATE_COMMENT.sub(" ", issue)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    title = lines[0] if len(lines) > 1 else ""
+    return text, title
 
 
 def _code_words(issue: str) -> list[str]:
@@ -195,9 +206,15 @@ def locate(service: "RepoInsightService", issue: str, limit: int = 3) -> dict:
     conn = service.store.conn
     rankings: list[list[str]] = []
 
+    issue, title = _issue_text(issue)
     hits = [hit.node.id for hit in service.searcher.search(issue, k=limit * 8, include_tests=False)
             if hit.node.kind in ("function", "class")]
     rankings.append(hits)
+    # The title says what the issue is about in a few words; the body adds detail
+    # and noise. Searched on its own, it is one more vote.
+    if len(title.split()) >= 2:
+        rankings.append([hit.node.id for hit in service.searcher.search(title, k=limit * 8, include_tests=False)
+                         if hit.node.kind in ("function", "class")])
 
     words = _code_words(issue)
     named, callers = [], []
@@ -262,7 +279,7 @@ def walk(service: "RepoInsightService", fqn: str, depth: int = 4, limit: int = 4
         tags = []
         if step.conditional:
             tags.append("if")
-        if step.how == "by name":
+        if step.how in GUESSED_LINKS:
             tags.append("guess")
         elif step.how in ("override", "instance call"):
             tags.append(step.how)
