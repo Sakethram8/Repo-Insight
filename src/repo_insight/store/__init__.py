@@ -1,7 +1,8 @@
 # store/__init__.py
 """SQLite-backed graph store.
 
-One file per repository at <repo>/.repo-insight/graph.db. SQLite is the system
+One file per repository, kept outside it, in the user's own data folder
+(see locations.py), never inside the repository it describes. SQLite is the system
 of record for nodes, edges, summaries and embedding blobs; traversal and vector
 search read from it once and work in memory (see graph/ and search/).
 
@@ -13,6 +14,7 @@ from __future__ import annotations
 import re
 import json
 import logging
+import os
 import sqlite3
 import time
 from dataclasses import fields as dataclass_fields
@@ -21,12 +23,13 @@ from typing import Any, Iterable, Iterator, Optional
 
 import numpy as np
 
+from ..locations import DATA_DIR_ENV, make_private_dir, map_dir, maps_home
 from ..model import Edge, FlowSite, Node
 
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = "14"
-STORE_DIRNAME = ".repo-insight"
+STORE_DIRNAME = ".repo-insight"      # the repository's own settings folder (config.toml) — never the map
 DB_FILENAME = "graph.db"
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -66,24 +69,26 @@ class StoreError(RuntimeError):
 
 def store_path(repo_root: str | Path) -> Path:
     """Return the database path for *repo_root* (the file need not exist yet)."""
-    return Path(repo_root).resolve() / STORE_DIRNAME / DB_FILENAME
+    return map_dir(repo_root) / DB_FILENAME
 
 
-def _keep_out_of_git(directory: Path) -> None:
-    """Make the index ignore itself, the way .pytest_cache does.
+def legacy_store_path(repo_root: str | Path) -> Optional[Path]:
+    """A map an older version left inside the repository, if one is there. It is
+    never opened: it may have arrived with the code."""
+    path = Path(repo_root).resolve() / STORE_DIRNAME / DB_FILENAME
+    return path if path.is_file() else None
 
-    The map is large, machine-specific and rebuilt on demand, and an index that
-    arrives with a clone is input nobody vetted. The project's config.toml stays
-    visible to git, so a team can share its settings if it wants to.
-    """
-    marker = directory / ".gitignore"
-    if directory.name != STORE_DIRNAME or marker.exists():
-        return
-    try:
-        marker.write_text("# Written by Repo-Insight: the index is rebuilt on demand.\n"
-                          "*\n!.gitignore\n!config.toml\n")
-    except OSError:
-        pass
+
+def _private_file(db_path: Path, repo_root: Path) -> None:
+    """Create the map's folder (700) and file (600), refusing a place inside the repo."""
+    folder = db_path.parent.resolve()
+    if folder == repo_root or repo_root in folder.parents:
+        raise StoreError(f"refusing to keep the map inside the repository ({folder}); "
+                         f"point {DATA_DIR_ENV} somewhere outside it")
+    make_private_dir(folder)
+    if not db_path.exists():
+        os.close(os.open(db_path, os.O_CREAT | os.O_WRONLY, 0o600))
+    os.chmod(db_path, 0o600)
 
 
 class GraphStore:
@@ -91,9 +96,10 @@ class GraphStore:
 
     def __init__(self, db_path: str | Path, repo_root: Optional[str | Path] = None):
         self.db_path = Path(db_path)
-        self.repo_root = Path(repo_root).resolve() if repo_root else self.db_path.parent.parent
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        _keep_out_of_git(self.db_path.parent)
+        if repo_root is None:
+            raise StoreError("a map belongs to a repository: open it with GraphStore.open(repo_root)")
+        self.repo_root = Path(repo_root).resolve()
+        _private_file(self.db_path, self.repo_root)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("ri_words", 1, identifier_words, deterministic=True)
@@ -990,4 +996,5 @@ def _fts_query(query: str) -> str:
     return " OR ".join(f'"{term}"' for term in unique[:_MAX_TERMS])
 
 
-__all__ = ["GraphStore", "StoreError", "store_path", "SCHEMA_VERSION", "STORE_DIRNAME"]
+__all__ = ["GraphStore", "StoreError", "store_path", "map_dir", "maps_home", "legacy_store_path",
+           "SCHEMA_VERSION", "STORE_DIRNAME"]

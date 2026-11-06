@@ -293,26 +293,14 @@ class Workspace:
             root = None
         return load_settings(root).mode == "agent"
 
-    def tool_profile(self) -> str:
-        """Which tools agents are shown: "lean" (the default, five) or "full" (all).
-        Set `server.tools` in config, or REPO_INSIGHT_TOOLS."""
-        from ..config import ConfigError, load_config
-
-        try:
-            root = self.resolve()
-        except RepoNotFound:
-            root = None
-        try:
-            value = str(load_config(root).get("server.tools", "lean")).lower()
-        except ConfigError:
-            value = "lean"
-        return value if value in ("lean", "full") else "lean"
-
     async def call(self, name: str, arguments: Optional[dict[str, Any]] = None,
                    client: Optional[str] = None) -> dict[str, Any]:
         """Run one tool call against the right repository, indexing it if needed."""
-        from . import dispatch
+        from . import agent_tool_names, dispatch
 
+        allowed = agent_tool_names(self.agent_mode())
+        if name not in allowed:
+            return {"error": f"unknown tool: {name}", "available": sorted(allowed)}
         arguments = dict(arguments or {})
         try:
             root = self.resolve(arguments.pop("repo", None))
@@ -328,9 +316,6 @@ class Workspace:
         if client:
             state.service.client_name = client
 
-        if name == "reindex":
-            return await self._reindex(state, bool(arguments.get("rebuild")))
-
         note = None
         if not state.has_index or (state.busy and state.job.kind != "refresh"):
             if unsafe_to_index(root):
@@ -338,15 +323,10 @@ class Workspace:
                         "hint": "pass a project directory as the `repo` argument"}
             # The call that starts the index waits for it (a small repository is done
             # in that time). Calls made while it runs answer with progress almost at
-            # once: on Sentry every call took 20 s, index_status included.
+            # once: on Sentry every call took 20 s.
             already_running = state.busy
             job = state.start("initial")
-            if name == "index_status" and already_running:
-                wait = 0.0
-            elif already_running:
-                wait = self.follow_up_wait
-            else:
-                wait = self.first_index_wait
+            wait = self.follow_up_wait if already_running else self.first_index_wait
             await self._wait(job, wait)
             if not job.done.is_set():
                 return job.status(root)
@@ -378,34 +358,6 @@ class Workspace:
                 if job.error else None
         return ("files changed since the last index; refreshing in the background, "
                 "so these results may be slightly out of date")
-
-    async def _reindex(self, state: RepoState, rebuild: bool) -> dict[str, Any]:
-        if unsafe_to_index(state.root):
-            return {"error": f"refusing to index {state.root} as one project"}
-        # A run already under way listed its files before this request; joining it
-        # could return without the caller's latest edits. Let it finish, then run.
-        if state.busy:
-            running = state.job
-            await self._wait(running, self.first_index_wait)
-            if not running.done.is_set():
-                return running.status(state.root)
-        job = state.start("rebuild" if rebuild else "refresh")
-        await self._wait(job, self.first_index_wait)
-        if not job.done.is_set():
-            return job.status(state.root)
-        if job.error:
-            return {"error": f"indexing failed: {job.error}"}
-        state.last_check = time.monotonic()
-        report = job.report
-        return {
-            "repo": str(state.root),
-            "indexed": report.summary_line(),
-            "files_parsed": report.files_parsed,
-            "files_unchanged": report.files_unchanged,
-            "nodes": report.nodes,
-            "edges": report.edges,
-            "edge_kinds": report.edge_kinds,
-        }
 
     @staticmethod
     async def _wait(job: IndexJob, timeout: float) -> None:

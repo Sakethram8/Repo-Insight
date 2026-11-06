@@ -24,9 +24,8 @@ class Arm:
     effort: str = "high"
     max_turns: int = FULL_TURNS
     max_budget_usd: float = 2.0        # hard per-run ceiling, enforced by the agent CLI
-    # How the map reaches the agent (delivery_arms): which tools it is shown, and the
-    # hooks that put the map's knowledge in front of it without a tool call.
-    tools: str = "full"                # "full" (all 19) or "lean" (five)
+    # How the map reaches the agent (delivery_arms) beyond its five tools: hooks that
+    # put the map's knowledge in front of it without a tool call.
     brief: bool = False                # a briefing on the task before the first turn
     annotate: bool = False             # route lines added to Read and Grep results
 
@@ -49,7 +48,7 @@ def delivery_arms(model: str, max_budget_usd: float = 2.0, full_turns: int = FUL
     """Four ways to give one agent the map, against none:
 
         r0-plain   no map
-        r0-lean    the five lean tools
+        r0-lean    the five tools
         r0-brief   lean, plus a briefing on the task (UserPromptSubmit hook)
         r0-push    brief, plus route lines on every Read and Grep (PostToolUse hook)
     """
@@ -57,9 +56,9 @@ def delivery_arms(model: str, max_budget_usd: float = 2.0, full_turns: int = FUL
     common = {"rung": 0, "model": model, "effort": effort, "max_turns": full_turns,
               "max_budget_usd": max_budget_usd}
     return [Arm(name="r0-plain", with_map=False, **common),
-            Arm(name="r0-lean", with_map=True, tools="lean", **common),
-            Arm(name="r0-brief", with_map=True, tools="lean", brief=True, **common),
-            Arm(name="r0-push", with_map=True, tools="lean", brief=True, annotate=True, **common)]
+            Arm(name="r0-lean", with_map=True, **common),
+            Arm(name="r0-brief", with_map=True, brief=True, **common),
+            Arm(name="r0-push", with_map=True, brief=True, annotate=True, **common)]
 
 
 def arms(rungs: list[int], max_budget_usd: float = 2.0, full_turns: int = FULL_TURNS,

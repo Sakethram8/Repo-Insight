@@ -22,8 +22,9 @@ from .base import (
 from .claude_code import ClaudeCode
 from .codex import Codex
 from .editors import Cursor, Gemini, VSCode, Windsurf
+from .opencode import OpenCode
 
-CONNECTOR_CLASSES: tuple[type[Connector], ...] = (ClaudeCode, Codex, Cursor, VSCode, Gemini, Windsurf)
+CONNECTOR_CLASSES: tuple[type[Connector], ...] = (ClaudeCode, Codex, Cursor, VSCode, Gemini, Windsurf, OpenCode)
 
 
 def connectors(host: Optional[Host] = None) -> list[Connector]:
@@ -52,7 +53,7 @@ def generic_snippets(spec: ServerSpec) -> dict[str, str]:
 __all__ = [
     "connectors", "get_connector", "generic_snippets", "CONNECTOR_CLASSES",
     "Connector", "FileConnector", "Host", "ServerSpec", "Detection", "Outcome",
-    "ClaudeCode", "Codex", "Cursor", "VSCode", "Gemini", "Windsurf",
+    "ClaudeCode", "Codex", "Cursor", "VSCode", "Gemini", "Windsurf", "OpenCode",
     "JsonServers", "TomlServers", "Unwritable",
     "PROJECT", "USER", "SERVER_NAME", "BACKUP_SUFFIX",
 ]

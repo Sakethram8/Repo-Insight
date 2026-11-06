@@ -248,3 +248,29 @@ class TestReadingOnTheMap:
         walks = _reading(shop, kept, index, [])["walks"]
         load = [step for step in walks[index["shop.cli.main"]] if kept[step[0]].id == "shop.cli.load"][0]
         assert load[3] == 1                            # read_file is off the map, and said so
+
+
+def test_ui_serves_the_page_to_this_machine_at_a_secret_path(tmp_path):
+    """The map sits in a private hidden folder a snap browser cannot open by file://."""
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from repo_insight.cli import serve_page
+
+    page = tmp_path / "map.html"
+    page.write_text("<html>the map</html>")
+    server, url = serve_page(page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert url.startswith("http://127.0.0.1:")
+        assert server.server_address[0] == "127.0.0.1"
+        assert urllib.request.urlopen(url).read() == b"<html>the map</html>"
+        base = url.rsplit("/", 2)[0]
+        for wrong in (base + "/", base + "/map.html", url + "../graph.db"):
+            with pytest.raises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(wrong)
+            assert err.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()

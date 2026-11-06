@@ -151,6 +151,7 @@ class TestStdioServer:
         params = StdioServerParameters(
             command=sys.executable,
             args=["-m", "repo_insight.mcp", "--repo", str(sample_repo)],
+            env=dict(os.environ),            # the SDK passes on only a few variables by default
         )
 
         async def exchange() -> tuple[set[str], dict]:
@@ -158,33 +159,15 @@ class TestStdioServer:
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = await session.list_tools()
-                    call = await session.call_tool("get_node", {"fqn": "app.auth.login"})
-                    return {t.name for t in tools.tools}, json.loads(call.content[0].text)
+                    call = await session.call_tool("get_source", {"fqn": "app.auth.login"})
+                    hidden = await session.call_tool("get_node", {"fqn": "app.auth.login"})
+                    return ({t.name for t in tools.tools}, json.loads(call.content[0].text),
+                            json.loads(hidden.content[0].text))
 
-        names, node = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
-        from repo_insight.mcp import LEAN_TOOLS
-        assert names == set(LEAN_TOOLS)                 # agents see five by default
-        assert node["fqn"] == "app.auth.login"         # a tool not shown still answers by name
-
-    def test_the_full_tool_set_is_one_setting_away(self, sample_repo):
-        import asyncio
-        import sys
-
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-
-        params = StdioServerParameters(
-            command=sys.executable, args=["-m", "repo_insight.mcp", "--repo", str(sample_repo)],
-            env={**os.environ, "REPO_INSIGHT_TOOLS": "full"})
-
-        async def exchange() -> set[str]:
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    return {t.name for t in (await session.list_tools()).tools}
-
-        assert asyncio.run(asyncio.wait_for(exchange(), timeout=30)) == {
-            tool["name"] for tool in TOOL_DEFINITIONS}
+        names, source, hidden = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
+        assert names == {"search_code", "get_source", "walk", "who_calls", "start_here"}
+        assert source["fqn"] == "app.auth.login"
+        assert "unknown tool" in hidden["error"]       # internal features are not reachable
 
     def test_a_fresh_repository_works_with_no_repo_setting_and_no_index(self, git_repo):
         """What a user-scope registration looks like: the agent starts the server in
@@ -209,7 +192,7 @@ class TestStdioServer:
                     init = await session.initialize()
                     tools = await session.list_tools()
                     call = await session.call_tool("search_code", {"query": "authenticate"})
-                    missing = await session.call_tool("get_node", {"fqn": "no_such_thing"})
+                    missing = await session.call_tool("get_source", {"fqn": "no_such_thing"})
                     return init, tools, call, missing
 
         init, tools, call, missing = asyncio.run(asyncio.wait_for(exchange(), timeout=60))

@@ -114,7 +114,7 @@ class TestFirstUse:
 
     def test_a_slow_first_index_reports_progress_then_answers(self, git_repo, gate):
         workspace = Workspace(cwd=git_repo, embed=False, first_index_wait=0)
-        result = call(workspace, "get_node", {"fqn": "app.auth.login"})
+        result = call(workspace, "get_source", {"fqn": "app.auth.login"})
         assert result["status"] == "indexing" and "error" not in result
         assert result["repo"] == str(git_repo.resolve())
         assert result["retry_after_seconds"] > 0 and result["stage"]
@@ -124,7 +124,7 @@ class TestFirstUse:
         assert workspace.state(git_repo.resolve()).job is job
         gate.set()
         settle(workspace, git_repo)
-        assert call(workspace, "get_node", {"fqn": "app.auth.login"})["fqn"] == "app.auth.login"
+        assert call(workspace, "get_source", {"fqn": "app.auth.login"})["fqn"] == "app.auth.login"
 
     def test_calls_while_a_first_index_runs_answer_quickly(self, git_repo, gate):
         # On a large repository every call used to wait the full first-index time.
@@ -134,10 +134,10 @@ class TestFirstUse:
         assert call(workspace, "search_code", {"query": "x"})["status"] == "indexing"
         assert time.monotonic() - started >= 0.9            # the starter waits its turn
         started = time.monotonic()
-        assert call(workspace, "index_status", {})["status"] == "indexing"
+        assert call(workspace, "start_here", {})["status"] == "indexing"
         assert time.monotonic() - started < 0.5             # progress at once
         started = time.monotonic()
-        assert call(workspace, "get_node", {"fqn": "app.auth.login"})["status"] == "indexing"
+        assert call(workspace, "get_source", {"fqn": "app.auth.login"})["status"] == "indexing"
         assert time.monotonic() - started < 0.6             # a short wait, not the long one
         gate.set()
         settle(workspace, git_repo)
@@ -160,38 +160,38 @@ class TestFirstUse:
         (other / "app" / "extra.py").write_text("def only_in_other():\n    pass\n")
         with GraphStore.open(other) as store:        # the user set this repository up
             index_repository(other, store)
-        result = call(workspace, "get_node", {"fqn": "only_in_other", "repo": str(other)})
+        result = call(workspace, "get_source", {"fqn": "only_in_other", "repo": str(other)})
         assert result["fqn"] == "app.extra.only_in_other"
-        assert "error" in call(workspace, "get_node", {"fqn": "only_in_other"})
+        assert "error" in call(workspace, "get_source", {"fqn": "only_in_other"})
 
 
 class TestStaleness:
     def test_a_changed_file_is_picked_up(self, workspace, git_repo):
-        call(workspace, "index_status")
+        call(workspace, "start_here")
         touch_later(git_repo / "app" / "db.py",
                     (git_repo / "app" / "db.py").read_text() + "\n\ndef vacuum_tables():\n    pass\n")
-        result = call(workspace, "get_node", {"fqn": "vacuum_tables"})
+        result = call(workspace, "get_source", {"fqn": "vacuum_tables"})
         assert result["fqn"] == "app.db.vacuum_tables"
 
     def test_a_new_file_is_picked_up(self, workspace, git_repo):
-        call(workspace, "index_status")
+        call(workspace, "start_here")
         (git_repo / "app" / "cache.py").write_text("def warm_cache():\n    pass\n")
-        assert call(workspace, "get_node", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
+        assert call(workspace, "get_source", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
 
     def test_a_slow_refresh_answers_from_the_old_index_with_a_note(self, git_repo, monkeypatch):
         workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=0, refresh_wait=0)
-        call(workspace, "index_status")
+        call(workspace, "start_here")
         release = hold_index_runs(monkeypatch)
         touch_later(git_repo / "app" / "db.py", (git_repo / "app" / "db.py").read_text() + "\n")
-        result = call(workspace, "get_node", {"fqn": "app.db.query"})
+        result = call(workspace, "get_source", {"fqn": "app.db.query"})
         assert result["fqn"] == "app.db.query"
         assert "refreshing" in result["index_note"]
         release.set()
         settle(workspace, git_repo)
-        assert "index_note" not in call(workspace, "get_node", {"fqn": "app.db.query"})
+        assert "index_note" not in call(workspace, "get_source", {"fqn": "app.db.query"})
 
     def test_nothing_changed_starts_no_refresh(self, workspace, git_repo):
-        call(workspace, "index_status")
+        call(workspace, "start_here")
         first_job = workspace.state(git_repo.resolve()).job
         for _ in range(3):
             call(workspace, "search_code", {"query": "login"})
@@ -199,7 +199,7 @@ class TestStaleness:
 
     def test_checks_are_throttled(self, git_repo, monkeypatch):
         workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=60)
-        call(workspace, "index_status")
+        call(workspace, "start_here")
         state = workspace.state(git_repo.resolve())
         state.last_check = time.monotonic()
         monkeypatch.setattr(state, "changed_files", lambda indexed: pytest.fail("checked"))
@@ -218,7 +218,7 @@ class TestStaleness:
 
         monkeypatch.setattr(indexer, "parse_file", picky_parse)
         (git_repo / "app" / "broken.py").write_text("def x(:\n")
-        call(workspace, "index_status")
+        call(workspace, "start_here")
         state = workspace.state(git_repo.resolve())
         first_job = state.job
         for _ in range(3):
@@ -226,7 +226,7 @@ class TestStaleness:
         assert state.job is first_job
 
     def test_a_touch_without_an_edit_refreshes_once_then_settles(self, workspace, git_repo):
-        call(workspace, "index_status")
+        call(workspace, "start_here")
         state = workspace.state(git_repo.resolve())
         touch_later(git_repo / "app" / "db.py", (git_repo / "app" / "db.py").read_text())
         call(workspace, "search_code", {"query": "login"})
@@ -240,17 +240,9 @@ class TestStaleness:
     def test_an_existing_index_from_an_earlier_session_is_checked_against_the_store(
             self, git_repo):
         first = Workspace(cwd=git_repo, embed=False)
-        call(first, "index_status")
+        call(first, "start_here")
         settle(first, git_repo)
         (git_repo / "app" / "cache.py").write_text("def warm_cache():\n    pass\n")
         later = Workspace(cwd=git_repo, embed=False, stale_check_interval=0)
-        assert call(later, "get_node", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
+        assert call(later, "get_source", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
 
-    def test_reindex_runs_through_the_workspace(self, workspace, git_repo):
-        call(workspace, "index_status")
-        result = call(workspace, "reindex", {})
-        assert result["repo"] == str(git_repo.resolve())
-        assert result["files_unchanged"] > 0
-        rebuilt = call(workspace, "reindex", {"rebuild": True})
-        assert rebuilt["files_parsed"] > 0
-        assert call(workspace, "get_node", {"fqn": "app.auth.login"})["fqn"] == "app.auth.login"

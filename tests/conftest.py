@@ -10,6 +10,15 @@ import pytest
 from repo_insight.indexer import index_repository
 from repo_insight.store import GraphStore
 
+
+@pytest.fixture(autouse=True, scope="session")
+def _maps_in_a_temporary_folder(tmp_path_factory):
+    """Maps live in the user's data folder; a test never writes to the real one.
+    Session-wide, so fixtures of any scope see it before they build a map."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("REPO_INSIGHT_DATA_DIR", str(tmp_path_factory.mktemp("maps-home")))
+        yield
+
 SAMPLE = {
     "app/__init__.py": "from app.models import User\n",
     "app/config.py": '''

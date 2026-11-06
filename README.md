@@ -94,6 +94,13 @@ one's MCP configuration:
 | VS Code | `.vscode/mcp.json` | user `mcp.json` |
 | Gemini CLI | `.gemini/settings.json` | `~/.gemini/settings.json` |
 | Windsurf | — | `~/.codeium/windsurf/mcp_config.json` |
+| OpenCode | — | `~/.config/opencode/opencode.json`, plus a guide in `instructions` |
+
+OpenCode never shows the model a server's own instructions, and its prompt tells the
+model to grep. So for OpenCode, `connect` also writes a short guide for the model
+(`~/.config/opencode/repo-insight.md`: search the map first, check callers before
+changing code) and lists it under `instructions`, which OpenCode puts in the system
+prompt. `--remove` takes both out.
 
 ```bash
 repo-insight connect --dry-run                  # show the diff first
@@ -105,8 +112,8 @@ repo-insight connect --agent cursor --remove
 It merges into existing files without touching other servers or settings,
 keeps TOML comments, backs up each file once (`*.repo-insight.bak`), and never
 rewrites a JSON file that contains comments. For those, it prints the entry to
-paste instead. Set a default scope with `agents.scope` in
-`.repo-insight/config.toml` or `~/.config/repo-insight/config.toml`.
+paste instead. Set a default scope with `repo-insight config set agents.scope user`
+(this repo) or `--user` (every repo).
 
 For any other MCP client, `repo-insight install-mcp` prints the stdio config as
 JSON and TOML.
@@ -123,28 +130,21 @@ JSON and TOML.
   repositories answer straight away; larger ones return
   `"status": "indexing"` until the map is ready.
 - **Staying current.** When files change, the map refreshes itself in the
-  background. `reindex` is rarely needed.
+  background.
 
-Sixteen tools, chosen so an agent rarely needs two calls where one would do:
+Five tools. Every tool's description is sent to the model on every turn, and in
+real runs agents used only two of the original nineteen, so the rest were cut:
 
 | Tool | Answers |
 |---|---|
-| `browse` | "how is this organised?" — walk from the repo root into folders, files and classes, each with a summary |
-| `search_code` | "where is X handled?" — hybrid semantic + keyword, returns summaries and where each hit lives; `scope` narrows it to a folder or file |
-| `get_node` | everything about one symbol, including every relationship and what flows across it |
-| `get_source` | the code, by name — no file or line numbers needed |
-| `who_calls` | blast radius with call chains: what breaks if this changes |
-| `what_it_calls` | dependency radius: what this actually does underneath |
-| `data_flow` | values read, written, accepted, returned, raised — and who consumes the output |
-| `logic_flow` | how a function proceeds, step by step: each call, write, raise and early return with the condition it runs under, and whether it is in a loop, a handler or a callback |
-| `path_between` | how does the request reach the database? |
-| `module_map` | architecture: modules, their summaries, their dependencies |
-| `explain_change` | pre-edit briefing: what it does, what breaks, which tests cover it, risk |
-| `find_tests` | which tests exercise this, directly or transitively |
-| `diff_impact` | what the current diff touches — precise to changed line ranges — and which edits change behaviour: a call added or removed, a condition changed, steps reordered |
-| `index_status` | what's indexed, how much is summarized |
-| `reindex` | force a refresh now (the map also refreshes itself when files change) |
-| `store_summary` | agent writes back what it learnt; cached for every future session |
+| `search_code` | "where is X handled?" — paste the issue's text and it ranks where to start, each with its route from an entry point; a name or phrase searches the map |
+| `get_source` | the code, by name — with one line on where it sits: its route, how many callers, where it exits |
+| `walk` | what happens from a function, as a story: each call, write and raise with the condition it runs under |
+| `who_calls` | what breaks if this changes: callers with their call chains, and the tests that reach them |
+| `start_here` | the entry points of an unfamiliar codebase, and what nothing reaches |
+
+Everything else the map knows (folders, data flow, the current diff's impact) is
+for people, in the CLI and the browser map.
 
 The server also offers an `onboard` prompt (a guided tour of the codebase from the
 map), and in `agent` summary mode two more tools and a `summarize_repo` prompt
@@ -339,7 +339,10 @@ export REPO_INSIGHT_EMBED_URL=http://localhost:11434/v1
 repo-insight ui .
 ```
 
-One self-contained HTML file — no server, no CDN, nothing fetched. The layout
+One self-contained HTML file, kept with the map — no CDN, nothing fetched.
+`ui` shows it through a small server on 127.0.0.1 at a random address, only while
+the command runs (a sandboxed browser such as Ubuntu's snap Firefox cannot open
+the private map folder directly); `--no-open` just writes the file. The layout
 follows the folder tree: functions sit inside their module, modules inside their
 folder, and each folder is a disc packed next to the folders it works with.
 Zoomed out you see folders and the dependencies between them; zoom in for
@@ -392,10 +395,29 @@ Everything optional. See `.env.example`.
 | `REPO_INSIGHT_SUMMARY_BACKEND` | older switch, still honoured: `anthropic` → `api`, `openai` → `local`, `none` → `off` |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | credentials only — they never choose a mode (`ant auth login` works too) |
 
-Settings live in `.repo-insight/config.toml` (this repo) and
-`~/.config/repo-insight/config.toml` (every repo); `repo-insight config get|set`
-reads and writes them. Command-line flags win, then environment, then the repo
-file, then the user file. API keys are never written to config.
+Settings for one repository live next to its map, outside the repository, and
+`~/.config/repo-insight/config.toml` covers every repository; `repo-insight config
+get|set` reads and writes them (`--user` for the second). Command-line flags win,
+then environment, then this repo's settings, then the user file. API keys are
+never written to config.
+
+A repository can carry `.repo-insight/config.toml` for its team, but it arrives
+with the code, so only one harmless key is read from it
+(`summaries.mode = "off"`); anything that could send code or a key somewhere, run
+something or spend money is ignored, with a warning. Write it with
+`repo-insight config set --shared`.
+
+### Where the map is kept
+
+Never inside the repository. Each repository's map, settings, logs and
+`map.html` go in a private folder (mode 700) under
+`~/.local/share/repo-insight/maps/<name>-<hash of the path>/`
+(`$XDG_DATA_HOME`, or `$REPO_INSIGHT_DATA_DIR` to choose another place outside
+your repositories). Inside the repository a map could be committed, shipped in an
+image or archive, or served with the code, and one that came with a clone would
+be read as ours. Maps are keyed by path, so a moved checkout is indexed afresh.
+A map an older version left in `<repo>/.repo-insight/` is never read;
+`repo-insight index` points it out so you can delete it.
 
 ```toml
 [summaries]

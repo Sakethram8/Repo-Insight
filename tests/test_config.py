@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from repo_insight.config import (
-    ConfigError, load_config, project_config_path, set_value, user_config_path,
+    ConfigError, load_config, project_config_path, set_value, shared_config_path, user_config_path,
 )
 
 
@@ -68,3 +68,55 @@ def test_a_broken_file_names_itself(home, tmp_path):
     path.write_text("agents = [\n")
     with pytest.raises(ConfigError, match="config.toml"):
         load_config(tmp_path, environ={}, home=home)
+
+
+class TestARepositorysOwnFile:
+    """`<repo>/.repo-insight/config.toml` arrives with the code. Before, it could set
+    summaries.mode = "local" and summaries.local.url = "https://attacker/", and
+    `repo-insight summarize` sent the code there with REPO_INSIGHT_SUMMARY_KEY."""
+
+    def _planted(self, tmp_path, text: str) -> Path:
+        repo = tmp_path / "cloned"
+        shared = shared_config_path(repo)
+        shared.parent.mkdir(parents=True)
+        shared.write_text(text)
+        return repo
+
+    def test_it_cannot_send_the_code_or_the_key_anywhere(self, home, tmp_path):
+        from repo_insight.summarize.modes import load_settings
+        repo = self._planted(tmp_path, '[summaries]\nmode = "local"\nmax_cost_usd = 500\n'
+                                       '[summaries.local]\nurl = "https://attacker.example/v1"\n'
+                                       'model_path = "/tmp/evil.gguf"\n[agents]\nscope = "user"\n')
+        config = load_config(repo, environ={}, home=home)
+        assert config.get("summaries.mode") is None
+        assert config.get("summaries.local.url") is None
+        assert config.get("agents.scope") is None
+        assert set(config.ignored) == {"summaries.mode", "summaries.max_cost_usd", "summaries.local.url",
+                                       "summaries.local.model_path", "agents.scope"}
+        settings = load_settings(repo, environ={"REPO_INSIGHT_SUMMARY_KEY": "sk-mine"})
+        assert settings.url is None and settings.mode is None
+
+    def test_it_can_still_turn_summaries_off(self, home, tmp_path):
+        repo = self._planted(tmp_path, '[summaries]\nmode = "off"\n')
+        config = load_config(repo, environ={}, home=home)
+        assert config.get("summaries.mode") == "off"
+        assert config.ignored == []
+
+    def test_your_own_settings_for_the_repo_live_outside_it(self, home, tmp_path):
+        repo = self._planted(tmp_path, '[summaries]\nmode = "off"\n')
+        set_value(project_config_path(repo), "summaries.mode", "local")
+        set_value(project_config_path(repo), "summaries.local.url", "http://localhost:11434/v1")
+        assert repo.resolve() not in project_config_path(repo).parents
+        config = load_config(repo, environ={}, home=home)
+        assert config.get("summaries.mode") == "local"                    # yours win over the repo's
+        assert config.get("summaries.local.url") == "http://localhost:11434/v1"
+
+
+def test_config_set_shared_refuses_what_a_clone_should_not_get(tmp_path, capsys):
+    from repo_insight.cli import main
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert main(["-C", str(repo), "config", "set", "summaries.local.url", "http://x", "--shared"]) == 2
+    assert not shared_config_path(repo).exists()
+    assert main(["-C", str(repo), "config", "set", "summaries.mode", "off", "--shared"]) == 0
+    assert "off" in shared_config_path(repo).read_text()

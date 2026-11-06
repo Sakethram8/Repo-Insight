@@ -153,16 +153,14 @@ def call(workspace: Workspace, name: str, arguments: dict | None = None) -> dict
 class TestQueriesWhileIndexing:
     def test_answers_keep_coming_while_files_change(self, git_repo):
         workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=0, refresh_wait=0)
-        call(workspace, "index_status")
+        call(workspace, "start_here")
         errors = []
         for round_ in range(25):
             (git_repo / "app" / f"gen_{round_}.py").write_text(
                 f"from app.db import query\n\ndef job_{round_}():\n    return query('x')\n")
             for tool, arguments in (("search_code", {"query": "login"}),
-                                    ("get_node", {"fqn": "app.db.query"}),
-                                    ("who_calls", {"fqn": "app.db.query"}),
-                                    ("store_summary", {"fqn": "app.db.connect",
-                                                       "summary": f"Opens connection {round_}"})):
+                                    ("get_source", {"fqn": "app.db.query"}),
+                                    ("who_calls", {"fqn": "app.db.query"})):
                 result = call(workspace, tool, arguments)
                 if "error" in result:
                     errors.append((round_, tool, result["error"]))
@@ -173,7 +171,7 @@ class TestQueriesWhileIndexing:
         for _ in range(10):
             assert state.job.done.wait(30)
             finished = state.job
-            call(workspace, "index_status")
+            call(workspace, "start_here")
             if state.job is finished:
                 break
         callers = call(workspace, "who_calls", {"fqn": "app.db.query", "limit": 100})
@@ -189,8 +187,7 @@ class TestQueriesWhileIndexing:
             workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=0)
             for i in range(15):
                 (git_repo / "app" / f"{tag}_{i}.py").write_text(f"def {tag}_{i}():\n    pass\n")
-                results.append(call(workspace, "reindex", {}))
-                results.append(call(workspace, "search_code", {"query": "login"}))
+                results.append(call(workspace, "search_code", {"query": "login"}))   # refreshes as it goes
 
         threads = [threading.Thread(target=hammer, args=(tag,)) for tag in ("alpha", "beta")]
         for thread in threads:
@@ -198,8 +195,9 @@ class TestQueriesWhileIndexing:
         for thread in threads:
             thread.join(120)
         assert [r["error"] for r in results if "error" in r] == []
-        final = call(Workspace(cwd=git_repo, embed=False), "reindex", {})
-        assert "error" not in final
+        final = call(Workspace(cwd=git_repo, embed=False, stale_check_interval=0, refresh_wait=120),
+                     "search_code", {"query": "alpha"})
+        assert "error" not in final and "index_note" not in final
         with GraphStore.open_existing(git_repo) as store:
             names = {node.name for node in store.iter_nodes(kind="function")}
         assert {f"alpha_{i}" for i in range(15)} | {f"beta_{i}" for i in range(15)} <= names

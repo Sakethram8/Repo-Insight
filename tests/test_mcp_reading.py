@@ -26,7 +26,7 @@ def service(tmp_path, monkeypatch):
 
 def test_the_tools_are_offered():
     names = {tool["name"] for tool in client_tool_definitions()}
-    assert {"start_here", "locate", "walk"} <= names
+    assert names == {"start_here", "search_code", "get_source", "walk", "who_calls"}
 
 
 class TestStartHere:

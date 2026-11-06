@@ -198,7 +198,7 @@ class ClaudeCode:
         except (OSError, subprocess.TimeoutExpired):
             return ""
 
-    def mcp_config(self, worktree: Path, with_map: bool, tools: str = "full") -> dict:
+    def mcp_config(self, worktree: Path, with_map: bool) -> dict:
         if not with_map:
             return {"mcpServers": {}}
         return {"mcpServers": {SERVER_NAME: {
@@ -206,7 +206,6 @@ class ClaudeCode:
             "args": ["-m", "repo_insight.mcp", "--repo", str(worktree)],
             # The operator's own Repo-Insight settings must not leak into a run.
             "env": {"XDG_CONFIG_HOME": str(worktree / ".repo-insight" / "no-user-config"),
-                    "REPO_INSIGHT_TOOLS": tools,
                     "REPO_INSIGHT_EMBED_BACKEND": "auto" if self.embed else "none"},
         }}}
 
@@ -259,7 +258,7 @@ def run_once(agent: ClaudeCode, task: Task, arm: Arm, repeat: int, worktree: Pat
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{arm.name}-{repeat}"
     config_path = out_dir / f"{stem}.mcp.json"
-    config_path.write_text(json.dumps(agent.mcp_config(worktree, arm.with_map, arm.tools), indent=2))
+    config_path.write_text(json.dumps(agent.mcp_config(worktree, arm.with_map), indent=2))
     settings = agent.settings(arm) if arm.with_map else None
     settings_path = None
     if settings:

@@ -474,7 +474,8 @@ def test_an_end_to_end_run_keeps_each_patch_and_scores_it_with_the_evaluator(ben
     tree = next((tmp_path / "bench" / "worktrees").rglob("w1"))
     assert subprocess.run(["git", "-C", str(tree), "status", "--porcelain", "--", ".", ":(exclude).repo-insight"],
                           capture_output=True, text=True).stdout == ""    # reset after the last run
-    assert (tree / ".repo-insight" / "graph.db").exists()                 # the map survives the reset
+    from repo_insight.store import store_path
+    assert store_path(tree).exists()                                      # the map survives the reset
 
     # A fake evaluator: SWE-bench's writes <model>.<run_id>.json with the resolved ids.
     fake = tmp_path / "fake-eval"
@@ -610,7 +611,7 @@ def test_delivery_arms_differ_only_in_how_the_map_reaches_the_agent(tmp_path):
     assert [a.name for a in (plain, lean, brief, push)] == ["r0-plain", "r0-lean", "r0-brief", "r0-push"]
     assert {(a.model, a.max_turns, a.effort) for a in (plain, lean, brief, push)} == {("gpt-oss-120b", 40, "")}
     agent = ClaudeCode(base_url="http://127.0.0.1:1")
-    assert agent.mcp_config(tmp_path, True, lean.tools)["mcpServers"]["repo-insight"]["env"]["REPO_INSIGHT_TOOLS"] == "lean"
+    assert "repo-insight" in agent.mcp_config(tmp_path, True)["mcpServers"]
     assert agent.settings(lean) is None
     assert set(agent.settings(brief)["hooks"]) == {"UserPromptSubmit"}
     assert set(agent.settings(push)["hooks"]) == {"UserPromptSubmit", "PostToolUse"}

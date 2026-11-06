@@ -360,3 +360,67 @@ class TestRegistry:
 def test_strip_jsonc_ignores_slashes_inside_strings():
     text = '{"url": "http://x//y", /* c */ "a": [1,], // tail\n}'
     assert json.loads(_strip_jsonc(text)) == {"url": "http://x//y", "a": [1]}
+
+
+class TestOpenCode:
+    """OpenCode drops a server's own instructions, so the guide goes in `instructions`."""
+
+    def connector(self, home: Path):
+        from repo_insight.agents import OpenCode
+        return OpenCode(FakeHost(home))
+
+    def test_registers_the_server_and_lists_the_guide(self, home, repo, spec):
+        from repo_insight.mcp import AGENT_GUIDE
+        oc = self.connector(home)
+        outcome = oc.install(spec, USER, repo)
+        assert outcome.action == "created"
+        config = json.loads((home / ".config/opencode/opencode.json").read_text())
+        assert config["mcp"]["repo-insight"] == {
+            "type": "local", "command": [PYTHON, "-m", "repo_insight.mcp"], "enabled": True}
+        guide = home / ".config/opencode/repo-insight.md"
+        assert config["instructions"] == [str(guide)]
+        assert guide.read_text() == AGENT_GUIDE
+        assert not any(repo.iterdir())                       # nothing written into the repo
+
+    def test_keeps_what_the_user_had_and_is_idempotent(self, home, repo, spec):
+        path = write(home / ".config/opencode/opencode.json", json.dumps({
+            "model": "x/y", "instructions": ["~/my-rules.md"],
+            "mcp": {"other": {"type": "remote", "url": "https://example.com"}}}))
+        oc = self.connector(home)
+        oc.install(spec, USER, repo)
+        config = json.loads(path.read_text())
+        assert config["model"] == "x/y" and "other" in config["mcp"]
+        assert config["instructions"][0] == "~/my-rules.md" and len(config["instructions"]) == 2
+        assert oc.install(spec, USER, repo).action == "unchanged"
+
+    def test_an_old_guide_is_rewritten(self, home, repo, spec):
+        oc = self.connector(home)
+        oc.install(spec, USER, repo)
+        oc.guide_path.write_text("old words")
+        assert oc.install(spec, USER, repo).action == "updated"
+        assert oc.guide_path.read_text() != "old words"
+
+    def test_remove_takes_out_entry_guide_and_listing(self, home, repo, spec):
+        path = write(home / ".config/opencode/opencode.json", json.dumps({"instructions": ["a.md"]}))
+        oc = self.connector(home)
+        oc.install(spec, USER, repo)
+        assert oc.remove(USER, repo).action == "removed"
+        config = json.loads(path.read_text())
+        assert config == {"instructions": ["a.md"], "mcp": {}}
+        assert not oc.guide_path.exists()
+
+    def test_a_commented_jsonc_gets_a_snippet_not_a_rewrite(self, home, repo, spec):
+        path = write(home / ".config/opencode/opencode.jsonc", '{\n  // mine\n  "model": "a/b"\n}\n')
+        outcome = self.connector(home).install(spec, USER, repo)
+        assert outcome.action == "manual" and "instructions" in outcome.snippet
+        assert "// mine" in path.read_text()
+        assert not (home / ".config/opencode/opencode.json").exists()
+
+    def test_dry_run_writes_nothing(self, home, repo, spec):
+        oc = self.connector(home)
+        assert oc.install(spec, USER, repo, dry_run=True).action == "created"
+        assert not oc.config_dir.exists()
+
+    def test_no_project_scope(self, home, repo, spec):
+        with pytest.raises(ValueError):
+            self.connector(home).install(spec, PROJECT, repo)

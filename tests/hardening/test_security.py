@@ -207,7 +207,7 @@ class TestAnAgentCannotAimTheServerAnywhere:
     def test_a_repository_the_user_indexed_is_allowed(self, workspace, private):
         with GraphStore.open(private) as store:
             index_repository(private, store)
-        result = call(workspace, "get_node", {"fqn": "app.auth.login", "repo": str(private)})
+        result = call(workspace, "get_source", {"fqn": "app.auth.login", "repo": str(private)})
         assert result["fqn"] == "app.auth.login"
 
     def test_folders_the_user_listed_are_allowed_and_indexed_on_first_use(self, git_repo, private,
@@ -217,7 +217,7 @@ class TestAnAgentCannotAimTheServerAnywhere:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
         set_value(user_config_path(), "server.allowed_roots", [str(tmp_path)])
         workspace = Workspace(cwd=git_repo, embed=False)
-        result = call(workspace, "get_node", {"fqn": "app.auth.login", "repo": str(private)})
+        result = call(workspace, "get_source", {"fqn": "app.auth.login", "repo": str(private)})
         assert result["fqn"] == "app.auth.login"
 
     def test_the_servers_own_repository_needs_no_setup(self, workspace, git_repo):

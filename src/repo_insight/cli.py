@@ -35,7 +35,7 @@ from .graph import CodeGraph
 from .indexer import index_repository
 from .mcp import RepoInsightService, dispatch
 from .search import Searcher
-from .store import GraphStore, StoreError, store_path
+from .store import GraphStore, StoreError, legacy_store_path, store_path
 from .summarize import LEVELS, estimate_plan, summarize_repository
 from .summarize.llm import DEFAULT_ANTHROPIC_MODEL
 from .summarize.modes import MODES, PROVIDERS, build_backend, load_settings
@@ -112,6 +112,11 @@ def cmd_index(args: argparse.Namespace) -> int:
     store = GraphStore.open(root)
     report = index_repository(root, store, rebuild=args.rebuild, progress=_progress)
     print(green("✓ ") + report.summary_line())
+    print(dim(f"  map kept outside the repository, at {store.db_path}"))
+    old = legacy_store_path(root)
+    if old:
+        print(yellow(f"! an old map is still inside the repository, at {old}. It is no longer "
+                     f"read; delete it with: rm {old}"))
 
     if report.edge_kinds:
         parts = [f"{kind} {count}" for kind, count in sorted(report.edge_kinds.items())]
@@ -357,7 +362,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
 
 
 def cmd_config(args: argparse.Namespace) -> int:
-    from .config import ConfigError, load_config, project_config_path, set_value, user_config_path
+    from .config import (ConfigError, load_config, project_config_path, set_value,
+                         shared_config_path, shared_key_allowed, user_config_path)
 
     root = _repo(args).resolve()
     if args.action == "get":
@@ -369,7 +375,15 @@ def cmd_config(args: argparse.Namespace) -> int:
     if args.value is None:
         print(yellow("! set needs a value"), file=sys.stderr)
         return 2
-    target = user_config_path() if args.user else project_config_path(root)
+    if getattr(args, "shared", False):
+        if not shared_key_allowed(args.key, args.value):
+            print(yellow(f"! the repository's shared file may not set {args.key} = {args.value!r}: "
+                         "anyone cloning it would get that setting unasked. Set it for yourself instead "
+                         "(drop --shared)."), file=sys.stderr)
+            return 2
+        target = shared_config_path(root)
+    else:
+        target = user_config_path() if args.user else project_config_path(root)
     value: object = args.value
     for convert in (int, float):
         try:
@@ -670,9 +684,51 @@ def cmd_ui(args: argparse.Namespace) -> int:
     build_viewer(store, output, max_nodes=args.max_nodes, repo_name=root.name)
     store.close()
     print(green("✓ ") + f"map written to {output}")
-    if not args.no_open:
-        webbrowser.open(output.resolve().as_uri())
+    if args.no_open:
+        return 0
+    # The map's folder is private and hidden, which a sandboxed browser (Ubuntu's
+    # snap Firefox) cannot read from a file:// link, so it is served instead: this
+    # machine only, at an address with a random part, while the command runs.
+    server, url = serve_page(output)
+    print(f"  showing it at {cyan(url)}")
+    print(dim("  only this machine can reach it; press Ctrl-C to stop"))
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        server.server_close()
     return 0
+
+
+def serve_page(page: Path):
+    """An HTTP server on 127.0.0.1 that answers one secret path with *page* and
+    nothing else. Returns (server, url); the caller runs serve_forever()."""
+    import secrets
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    route = f"/{secrets.token_urlsafe(16)}/"
+
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != route:
+                self.send_error(404)
+                return
+            body = page.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    return server, f"http://127.0.0.1:{server.server_address[1]}{route}"
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -707,7 +763,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
         chosen = [connector for connector in connectors() if connector.detect().installed]
         if not chosen:
             print(yellow("! no supported coding agent found") + dim(
-                "  (claude, codex, cursor, vscode, gemini, windsurf)"))
+                "  (claude, codex, cursor, vscode, gemini, windsurf, opencode)"))
             print(dim("  Name one with --agent, or give any other MCP client this config:\n"))
             _print_generic(root)
             return 1
@@ -867,6 +923,9 @@ def build_parser() -> argparse.ArgumentParser:
     config_parser.add_argument("value", nargs="?")
     config_parser.add_argument("--user", action="store_true",
                                help="write the user config instead of this repo's")
+    config_parser.add_argument("--shared", action="store_true",
+                               help="write the repository's own file (.repo-insight/config.toml), "
+                                    "for settings a team shares; only harmless keys are allowed")
     config_parser.set_defaults(func=cmd_config)
 
     search_parser = subparsers.add_parser("search", help="hybrid search over the map")

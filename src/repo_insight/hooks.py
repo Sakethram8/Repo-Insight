@@ -30,9 +30,10 @@ _FILE = re.compile(r"(?P<path>[\w./\\-]+\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs))\b")
 
 
 def _repo_root(start: str) -> Optional[Path]:
+    from .store import store_path
     path = Path(start or ".").resolve()
     for folder in (path, *path.parents):
-        if (folder / ".repo-insight" / "graph.db").is_file():
+        if store_path(folder).is_file():
             return folder
     return None
 

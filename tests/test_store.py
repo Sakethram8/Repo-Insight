@@ -102,8 +102,55 @@ class TestSearchAndVectors:
         assert matrix.shape == (2, 4)
 
 
-def test_store_path_is_inside_the_repo(tmp_path):
-    assert store_path(tmp_path) == tmp_path.resolve() / ".repo-insight" / "graph.db"
+class TestWhereTheMapLives:
+    """Never inside the repository: there it could be committed, shipped in an image
+    or archive, or served with the code, and one that arrived with a clone was read."""
+
+    def test_outside_the_repository_in_the_users_data_folder(self, tmp_path, monkeypatch):
+        home = tmp_path / "data"
+        monkeypatch.setenv("REPO_INSIGHT_DATA_DIR", str(home))
+        repo = tmp_path / "repo"
+        path = store_path(repo)
+        assert repo.resolve() not in path.parents
+        assert path.parent.parent == home.resolve() / "maps"
+        assert path.parent.name.startswith("repo-")
+        assert store_path(tmp_path / "other" / "repo") != path         # same name, other checkout
+
+    def test_the_default_is_the_xdg_data_folder(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("REPO_INSIGHT_DATA_DIR", raising=False)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+        assert store_path(tmp_path / "r").parent.parent == (tmp_path / "xdg" / "repo-insight" / "maps").resolve()
+
+    def test_only_the_user_can_read_it(self, tmp_path):
+        import stat
+        GraphStore.open(tmp_path / "repo").close()
+        path = store_path(tmp_path / "repo")
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+
+    def test_nothing_is_written_into_the_repository(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        GraphStore.open(repo).close()
+        assert list(repo.iterdir()) == []
+
+    def test_a_data_folder_inside_the_repository_is_refused(self, tmp_path, monkeypatch):
+        repo = tmp_path / "repo"
+        monkeypatch.setenv("REPO_INSIGHT_DATA_DIR", str(repo / "sub"))
+        with pytest.raises(StoreError, match="inside the repository"):
+            GraphStore.open(repo)
+
+    def test_a_map_inside_the_repository_is_never_read(self, tmp_path):
+        import shutil
+        repo = tmp_path / "repo"
+        with GraphStore.open(repo) as store:
+            store.set_meta("planted", "yes")
+        planted = repo / ".repo-insight" / "graph.db"
+        planted.parent.mkdir(parents=True)
+        shutil.move(store_path(repo), planted)                       # as if it came with a clone
+        with GraphStore.open(repo) as store:
+            assert store.get_meta("planted") is None
+        assert planted.exists()                                       # left alone, not deleted
 
 
 class TestMeta:
@@ -111,11 +158,14 @@ class TestMeta:
         import shutil
 
         old = tmp_path / "old"
+        old.mkdir()
         with GraphStore.open(old) as store:
             assert store.stats()["repo_root"] == str(old.resolve())
         new = tmp_path / "new"
         shutil.move(old, new)
-        with GraphStore.open_existing(new) as store:
+        with pytest.raises(StoreError):                  # maps are kept by path: a moved
+            GraphStore.open_existing(new)                # checkout is indexed afresh
+        with GraphStore.open(new) as store:
             assert store.stats()["repo_root"] == str(new.resolve())
 
     def test_a_rebuild_forgets_which_model_wrote_the_summaries(self, tmp_path):
@@ -124,30 +174,6 @@ class TestMeta:
             store.wipe()
             assert store.get_meta("summary_model") is None
             assert store.get_meta("schema_version") is not None
-
-
-def test_the_index_folder_ignores_itself_but_not_the_project_config(tmp_path):
-    import shutil
-    import subprocess
-
-    if not shutil.which("git"):
-        pytest.skip("git not available")
-    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    GraphStore.open(tmp_path).close()
-    (tmp_path / ".repo-insight" / "config.toml").write_text("[summaries]\nmode = 'off'\n")
-
-    status = subprocess.run(["git", "-C", str(tmp_path), "status", "--porcelain", "-uall"],
-                            capture_output=True, text=True, check=True).stdout
-    assert "graph.db" not in status
-    assert ".repo-insight/config.toml" in status
-
-
-def test_an_existing_ignore_file_in_the_index_folder_is_left_alone(tmp_path):
-    folder = tmp_path / ".repo-insight"
-    folder.mkdir()
-    (folder / ".gitignore").write_text("graph.db\n")
-    GraphStore.open(tmp_path).close()
-    assert (folder / ".gitignore").read_text() == "graph.db\n"
 
 
 def test_a_v12_map_moves_its_edges_into_key_order(tmp_path):

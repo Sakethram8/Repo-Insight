@@ -66,7 +66,7 @@ class TestALongRunningServer:
     def test_refreshes_leave_no_threads_or_handles_behind(self, git_repo):
         workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=0)
         call = lambda name, arguments=None: anyio.run(workspace.call, name, arguments or {})
-        call("index_status")
+        call("start_here")
         state = workspace.state(git_repo.resolve())
         for round_ in range(3):
             edit(git_repo, round_)

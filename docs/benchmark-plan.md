@@ -403,3 +403,17 @@ Caveat: the fixes were found by studying these tasks' misses, so this set is not
 | changed functions unreached (of 227) | 21 | 16 |
 
 Paired: 9 tasks gained a top-3 file, 1 lost (sign test p ≈ 0.02). Criteria: +8 ≥ +4 and no metric worse → PASS.
+
+## Agent test 4: mini-swe-agent + gpt-oss on Home Assistant (4 November 2026)
+
+40 held-out HA fix commits, code at 48c844c, criteria in `bench/runs/mini-ha40/criteria.md`.
+
+| | plain | map | brief |
+|---|---|---|---|
+| names a fixed file | 85% | 90% | 90% |
+| first file right | 80% | 82.5% | 87.5% |
+| names a fixed function | 42.5% | 65% | 67.5% |
+| input tokens / run | 25.3k | 35.0k | 27.1k |
+
+Primary (brief − plain, files): +5 pts, CI −7.5 to +20; tokens +7% → **FAIL** (file accuracy is near ceiling).
+Secondary: functions brief − plain +25 pts (CI +5 to +45), map − plain +22.5 (CI +5 to +40): clear. Cost $0.68.

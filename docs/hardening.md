@@ -83,7 +83,8 @@ faults no feature test had caught.
 
 Also: `.repo-insight/` now writes its own `.gitignore` (everything but
 `config.toml`), so the index is neither committed by accident nor searched by an
-agent's grep.
+agent's grep. (Superseded on 5 November 2026: the map no longer lives in the
+repository at all; see below.)
 
 ### Found by the first real local-model run (21 September 2026)
 
@@ -107,6 +108,13 @@ the same CPU manages 43 and 8, which puts a small repository over the hour.
 | 27 | **RST titles became module summaries.** Every requests module opens its docstring with a title and a row of tildes, so the free summary read `requests.sessions ~~~~~~~~~~~~~~~~~ This module provides…`. A raw docstring (`r"""…"""`) also kept its `r` and its quotes. | Title and underline lines are skipped when a docstring has a body (a title-only docstring keeps its title); string prefixes are stripped by the parser. |
 | 29 | **Folder and repository roll-ups were refused silently.** A 3B model opened every roll-up with "Contains …", the quality check refused all of them, and the run reported success with nothing written at those levels. The symbol level already sent a refused summary back once with the reason; the roll-up level did not, and the repository's own reply never matched its `<repo>` id, which small models rewrite. | Roll-ups get the same one retry with the reason; a single-item batch takes its single reply whatever id it carries; refusals are counted in the report line. On the demo all six roll-ups landed on the retry. |
 | 28 | **An interrupted summary run lost everything.** Summaries were committed only when a whole level finished; a local run of a small repository takes 50 minutes on this CPU, so a Ctrl-C near the end threw away every summary the model had written. | Each batch is committed as it lands. |
+
+### The map leaves the repository (5 November 2026)
+
+| # | Finding | Severity | Fix |
+|---|---|---|---|
+| 24 | **The map lived inside the repository it describes** (`<repo>/.repo-insight/graph.db`, with `map.html` and logs beside it). A `.gitignore` kept it out of commits, but not out of a Docker build context, a tarball, a web server's document root or a `git add -f`, and the map holds every name, docstring, summary and route in the code. One that arrived with a clone was opened as ours (finding 3 limited the damage, not the trust). | high | Maps live in the user's data folder, `~/.local/share/repo-insight/maps/<name>-<hash>/`, folder 700 and file 600. A data folder inside the repository is refused. A map left in the repository by an older version is never read; `index` points it out. |
+| 25 | **A repository's settings file could send the code, and the key, anywhere.** `.repo-insight/config.toml` comes with the code; setting `summaries.mode = "local"` and `summaries.local.url` to another server made `repo-insight summarize` post the source there with `REPO_INSIGHT_SUMMARY_KEY` as the bearer token. It could also raise the spending limit, point at a model file to load, or switch `connect` to the user-wide agent config. | high | Your own settings for a repository moved next to its map (`init` and `config set` write there). From the repository's file only `summaries.mode = "off"` is read; anything else is ignored with a warning, and `config set --shared` refuses to write it. |
 
 ### Measured on real repositories
 
@@ -144,5 +152,5 @@ largest, to load the relationships into memory.
 - **Not covered:** Windows and macOS; resource limits such as a cap on total
   index size; fuzzing the parsers with generated source; a second-opinion security
   review. Finding 6 is mitigation, not proof.
-- The earlier known issue stands: classes defined inside functions are misnamed
-  by the parser and adopted by their module.
+- Maps are keyed by the repository's path, so moving a checkout starts a new map
+  (and its summaries) from scratch; the old one stays until deleted.
