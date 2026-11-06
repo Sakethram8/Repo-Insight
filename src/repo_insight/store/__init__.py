@@ -424,11 +424,15 @@ class GraphStore:
     def nodes_needing_summary(self, kinds: tuple[str, ...] = ("function", "class"),
                               limit: Optional[int] = None,
                               include_documented: bool = False,
-                              include_lowconf: bool = False) -> list[Node]:
+                              include_lowconf: bool = False,
+                              include_tests: bool = False) -> list[Node]:
         """Nodes whose summary is missing or stale relative to their body hash.
 
         With *include_documented*, nodes whose only summary came from a docstring
         are queued too — worth doing when the prose has drifted from the code.
+        Test code only with *include_tests*: two thirds of Django's functions are
+        tests, and search leaves them out unless asked, so their summaries were
+        most of the bill and little of the use.
         """
         marks = ",".join("?" * len(kinds))
         stale = ("summary IS NULL OR summary = '' OR summary_body_hash IS NULL "
@@ -437,7 +441,8 @@ class GraphStore:
             stale += " OR summary_source = 'docstring'"
         if include_lowconf:
             stale += " OR summary_source = 'llm-lowconf'"
-        sql = (f"SELECT * FROM nodes WHERE kind IN ({marks}) AND ({stale}) "
+        tests = "" if include_tests else "AND is_test = 0 "
+        sql = (f"SELECT * FROM nodes WHERE kind IN ({marks}) AND ({stale}) {tests}"
                "ORDER BY fan_in DESC, id")
         params: list[Any] = list(kinds)
         if limit:

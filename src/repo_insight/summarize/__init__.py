@@ -27,7 +27,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from ..model import Edge, Node
 from ..store import GraphStore, _row_to_node
@@ -216,7 +216,7 @@ def estimate_cost(store: GraphStore, repo_root: Path, model: str,
 def estimate_plan(store: GraphStore, repo_root: Path, model: Optional[str], *,
                   limit: Optional[int] = None, include_documented: bool = False,
                   include_lowconf: bool = False, levels: Iterable[str] = LEVELS,
-                  edge_limit: int = 200) -> dict:
+                  edge_limit: int = 200, include_tests: bool = False) -> dict:
     """What a run would send, per level, and what it would cost — before spending.
 
     Token counts are estimates from text length. Thinking tokens, which some
@@ -226,7 +226,8 @@ def estimate_plan(store: GraphStore, repo_root: Path, model: Optional[str], *,
     result: dict = {"model": model, "levels": {}}
 
     if "symbols" in levels:
-        pending, needs_summary = symbols_pending(store, limit, include_documented, include_lowconf)
+        pending, needs_summary = symbols_pending(store, limit, include_documented, include_lowconf,
+                                                 include_tests)
         input_tokens = flows = 0
         for node in pending:
             source = extract_source(node, repo_root) or ""
@@ -299,8 +300,11 @@ def summarize_repository(
     levels: Iterable[str] = LEVELS,
     max_cost_usd: Optional[float] = None,
     progress: Optional[Callable[[str], None]] = None,
+    include_tests: bool = False,
+    workers: int = 1,
 ) -> SummaryReport:
-    """Summarize what needs it, level by level. With no backend, docstrings only."""
+    """Summarize what needs it, level by level. With no backend, docstrings only.
+    *workers* model requests at a time for functions and classes (hosted APIs)."""
     repo_root = Path(repo_root)
     levels = tuple(levels)
     report = SummaryReport()
@@ -324,7 +328,8 @@ def summarize_repository(
         if "symbols" in levels:
             _summarize_symbols(store, repo_root, backend, report, budget, limit=limit,
                                batch_size=batch_size, include_documented=include_documented,
-                               include_lowconf=include_lowconf, say=say)
+                               include_lowconf=include_lowconf, say=say,
+                               include_tests=include_tests, workers=workers)
         if include_edges and "edges" in levels and not report.stopped:
             report.edges_summarized = summarize_edges(store, backend, limit=edge_limit,
                                                       batch_size=batch_size, progress=progress,
@@ -368,18 +373,73 @@ def run_batches(items: list, batch_size: int, send: Callable[[list], None],
         except BackendError as exc:
             if exc.fatal:
                 raise
-            report.errors.append(f"{label} batch at {start}: {exc}")
-            logger.warning("%s batch failed: %s", label, exc)
+            _batch_failed(report, label, start, exc)
             continue
         except Exception as exc:          # a malformed reply must not end the run
-            report.errors.append(f"{label} batch at {start}: {exc}")
-            logger.warning("%s batch failed: %s", label, exc)
+            _batch_failed(report, label, start, exc)
             continue
         say(f"{label}: {min(start + batch_size, len(items))}/{len(items)}")
 
 
+def _batch_failed(report: SummaryReport, label: str, start: int, exc: Exception) -> None:
+    report.errors.append(f"{label} batch at {start}: {exc}")
+    logger.warning("%s batch failed: %s", label, exc)
+
+
+def run_batches_parallel(items: list, batch_size: int, request: Callable[[list], Any],
+                         apply: Callable[[list, Any], None], report: SummaryReport,
+                         budget: "_Budget", label: str, say: Callable[[str], None],
+                         commit: Optional[Callable[[], None]], workers: int) -> None:
+    """run_batches with up to *workers* requests in flight. Only *request* (the model
+    call) runs on other threads; *apply* (the store writes) runs here, in order.
+    The budget is checked before each request is sent, so a run can overshoot its
+    cap by at most the requests already in flight."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    batches = [items[start:start + batch_size] for start in range(0, len(items), batch_size)]
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures: list = []
+        next_batch = 0
+
+        def submit() -> bool:
+            nonlocal next_batch
+            if next_batch >= len(batches):
+                return False
+            if (reason := budget.exceeded()):
+                report.stopped = reason
+                return False
+            futures.append((next_batch, pool.submit(request, batches[next_batch])))
+            next_batch += 1
+            return True
+
+        while len(futures) < workers and submit():
+            pass
+        while futures:
+            index, future = futures.pop(0)
+            batch = batches[index]
+            try:
+                apply(batch, future.result())
+                if commit:
+                    commit()
+            except BackendError as exc:
+                if exc.fatal:
+                    for _, pending in futures:
+                        pending.cancel()
+                    raise
+                _batch_failed(report, label, index * batch_size, exc)
+            except Exception as exc:      # a malformed reply must not end the run
+                _batch_failed(report, label, index * batch_size, exc)
+            else:
+                done += len(batch)
+                say(f"{label}: {done}/{len(items)}")
+            submit()
+    if report.stopped:
+        say(f"stopped: {report.stopped}")
+
+
 def symbols_pending(store: GraphStore, limit: Optional[int], include_documented: bool,
-                    include_lowconf: bool) -> tuple[list[Node], set[str]]:
+                    include_lowconf: bool, include_tests: bool = False) -> tuple[list[Node], set[str]]:
     """Functions and classes to send, and which of them need a summary.
 
     The rest are here only for their step list: a function whose summary is
@@ -387,11 +447,13 @@ def symbols_pending(store: GraphStore, limit: Optional[int], include_documented:
     """
     needing = store.nodes_needing_summary(("function", "class"), limit=limit,
                                           include_documented=include_documented,
-                                          include_lowconf=include_lowconf)
+                                          include_lowconf=include_lowconf,
+                                          include_tests=include_tests)
     ids = {node.id for node in needing}
+    tests = "" if include_tests else "AND is_test = 0 "
     flow_only = [node for node in (_row_to_node(row) for row in store.conn.execute(
         "SELECT * FROM nodes WHERE kind = 'function' AND flow_source = 'heuristic' "
-        "AND flow_body_hash = body_hash AND flow_summary IS NOT NULL ORDER BY fan_in DESC, id"))
+        f"AND flow_body_hash = body_hash AND flow_summary IS NOT NULL {tests}ORDER BY fan_in DESC, id"))
         if node.id not in ids]
     pending = needing + flow_only
     return (pending[:limit] if limit else pending), ids
@@ -400,18 +462,28 @@ def symbols_pending(store: GraphStore, limit: Optional[int], include_documented:
 def _summarize_symbols(store: GraphStore, repo_root: Path, backend: SummaryBackend,
                        report: SummaryReport, budget: _Budget, *, limit: Optional[int],
                        batch_size: int, include_documented: bool, include_lowconf: bool,
-                       say: Callable[[str], None]) -> None:
-    pending, needs_summary = symbols_pending(store, limit, include_documented, include_lowconf)
+                       say: Callable[[str], None], include_tests: bool = False,
+                       workers: int = 1) -> None:
+    pending, needs_summary = symbols_pending(store, limit, include_documented, include_lowconf,
+                                             include_tests)
     if not pending:
         say("all symbol summaries are current")
         return
     say(f"summarizing {len(pending)} symbols via {backend.name}")
 
     retry: dict[str, str] = {}             # node id → why its first summary was rejected
-    run_batches(pending, batch_size,
-                lambda batch: _node_batch(store, repo_root, backend, batch, report,
-                                          needs_summary, retry),
-                report, budget, "symbols", say, commit=store.commit)
+    if workers > 1:
+        run_batches_parallel(
+            pending, batch_size,
+            lambda batch: _node_request(repo_root, backend, batch, needs_summary),
+            lambda batch, data: _node_apply(store, backend, batch, data, report,
+                                            needs_summary, retry),
+            report, budget, "symbols", say, store.commit, workers)
+    else:
+        run_batches(pending, batch_size,
+                    lambda batch: _node_batch(store, repo_root, backend, batch, report,
+                                              needs_summary, retry),
+                    report, budget, "symbols", say, commit=store.commit)
     if retry and not report.stopped:
         again = [node for node in pending if node.id in retry]
         say(f"asking again for {len(again)} rejected summaries")
@@ -427,6 +499,14 @@ def _node_batch(store: GraphStore, repo_root: Path, backend: SummaryBackend, bat
                 rejected: Optional[dict[str, str]], previous: Optional[dict[str, str]] = None) -> None:
     """One request. First pass (*rejected* given): collects rejections for a retry.
     Retry pass (*previous* given): a second rejection is stored as low-confidence."""
+    data = _node_request(repo_root, backend, batch, needs_summary, previous)
+    _node_apply(store, backend, batch, data, report, needs_summary, rejected)
+
+
+def _node_request(repo_root: Path, backend: SummaryBackend, batch: list[Node],
+                  needs_summary: set[str], previous: Optional[dict[str, str]] = None) -> dict:
+    """The model call alone: reads source files, touches no store, so batches can
+    run in parallel."""
     items = []
     for node in batch:
         source = extract_source(node, repo_root) or ""
@@ -452,9 +532,14 @@ def _node_batch(store: GraphStore, repo_root: Path, backend: SummaryBackend, bat
 
     user = ("Summarize each item. Return one entry per id, using the id verbatim.\n\n"
             + json.dumps(items, indent=1)[:60000])
-    data = backend.complete_json(NODE_SYSTEM, user, _NODE_SCHEMA,
+    return backend.complete_json(NODE_SYSTEM, user, _NODE_SCHEMA,
                                  max_tokens=min(16000, 300 * len(batch) + 1000))
 
+
+def _node_apply(store: GraphStore, backend: SummaryBackend, batch: list[Node], data: dict,
+                report: SummaryReport, needs_summary: set[str],
+                rejected: Optional[dict[str, str]]) -> None:
+    """Check and store what the model returned for *batch*. Runs on one thread."""
     by_id = {node.id: node for node in batch}
     model = getattr(backend, "model", None)
     for entry in data.get("summaries", []):

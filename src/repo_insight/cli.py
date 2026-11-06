@@ -140,6 +140,10 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
+# Model requests in flight at once for a hosted API. A local model runs one.
+API_WORKERS = 4
+
+
 def _run_summarize(store: GraphStore, root: Path, args: argparse.Namespace) -> int:
     levels = tuple(args.levels.split(",")) if getattr(args, "levels", None) else LEVELS
     unknown = set(levels) - set(LEVELS)
@@ -157,7 +161,8 @@ def _run_summarize(store: GraphStore, root: Path, args: argparse.Namespace) -> i
     if settings.mode == "agent":
         levels = tuple(level for level in levels if level != "edges")   # agents write nodes only
     plan = estimate_plan(store, root, model, limit=args.limit, include_documented=rewrite,
-                         include_lowconf=lowconf, levels=levels)
+                         include_lowconf=lowconf, levels=levels,
+                         include_tests=getattr(args, "include_tests", False))
 
     if plan["items"] == 0:
         print(dim("  all summaries are current"))
@@ -198,7 +203,9 @@ def _run_summarize(store: GraphStore, root: Path, args: argparse.Namespace) -> i
     report = summarize_repository(store, root, backend, limit=args.limit,
                                   include_edges="edges" in levels, include_documented=rewrite,
                                   include_lowconf=lowconf, levels=levels,
-                                  max_cost_usd=settings.max_cost_usd, progress=_progress)
+                                  max_cost_usd=settings.max_cost_usd, progress=_progress,
+                                  include_tests=getattr(args, "include_tests", False),
+                                  workers=API_WORKERS)
     print(green("✓ ") + report.summary_line())
     if report.stopped:
         print(yellow(f"  stopped early: {report.stopped}"))
@@ -254,7 +261,8 @@ def _run_local(store: GraphStore, root: Path, args: argparse.Namespace, settings
                                               include_edges="edges" in levels,
                                               include_documented=getattr(args, "rewrite_docstrings", False),
                                               include_lowconf=getattr(args, "retry_lowconf", False),
-                                              levels=levels, progress=_progress)
+                                              levels=levels, progress=_progress,
+                                              include_tests=getattr(args, "include_tests", False))
         except BackendError as exc:
             # Whether it was the probe or the fortieth batch: what was written so far
             # is kept, and the second pass picks up only what is still missing.
@@ -905,6 +913,8 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--max-cost", type=float, metavar="USD",
                          help="refuse runs estimated above this (default summaries.max_cost_usd, 5)")
         sub.add_argument("--limit", type=int, help="max functions and classes")
+        sub.add_argument("--include-tests", action="store_true",
+                         help="summarize test code too (skipped by default: search leaves it out)")
         sub.add_argument("--levels", metavar="LIST",
                          help="comma-separated: " + ",".join(LEVELS) + " (default: all)")
     summarize_parser.add_argument("--dry-run", action="store_true", help="estimate cost only")

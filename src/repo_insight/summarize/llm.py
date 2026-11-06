@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import re
 import urllib.error
 import urllib.request
@@ -78,11 +79,13 @@ class Usage:
         self.input_tokens = 0
         self.output_tokens = 0
         self.requests = 0
+        self._lock = threading.Lock()          # requests may run in parallel
 
     def add(self, input_tokens: int, output_tokens: int) -> None:
-        self.input_tokens += input_tokens
-        self.output_tokens += output_tokens
-        self.requests += 1
+        with self._lock:
+            self.input_tokens += input_tokens
+            self.output_tokens += output_tokens
+            self.requests += 1
 
     @property
     def cost_usd(self) -> Optional[float]:
