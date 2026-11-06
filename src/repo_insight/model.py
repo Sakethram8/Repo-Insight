@@ -148,6 +148,10 @@ class ParsedFile:
     calls: list[CallEdge] = field(default_factory=list)
     variable_refs: list[VariableRef] = field(default_factory=list)
     attr_writes: list[AttrWrite] = field(default_factory=list)
+    # `self.query = query or sql.Query(model)` in a method: (method qualname, "query",
+    # "sql.Query"). What an attribute holds, so `obj.query.add_ordering()` can be
+    # linked to Query.add_ordering. Only constructor-looking calls (CapWords) count.
+    attr_types: list[tuple[str, str, str]] = field(default_factory=list)
     exits: list[ExitSite] = field(default_factory=list)
     exports: list[str] = field(default_factory=list)          # names in __all__ / JS exports
     default_export: Optional[str] = None                      # JS: the local name `export default` gives

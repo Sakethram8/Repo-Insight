@@ -28,6 +28,7 @@ from .model import Edge, Node, ParsedFile
 from .parse import iter_source_files, language_of, parse_file
 from .resolve import (
     SymbolTable,
+    _extract_class_from_qualname,
     _file_path_to_module_fqn,
     build_module_fqn_map,
     barrel_reexports,
@@ -379,6 +380,25 @@ def index_repository(
             sites.append(make_site(src_id, owner, "MUTATES", pf.file_path, write.line,
                                    write.column, write.flow, detail=value))
 
+        # What a class's attributes hold: `self.query = sql.Query(m)` in QuerySet makes
+        # QuerySet HOLDS Query, detail "query". Read by _resolve_inherited_calls.
+        for scope_qualname, attr, ctor in pf.attr_types:
+            class_part = _extract_class_from_qualname(scope_qualname)
+            owner = scope.get(class_part) if class_part else None
+            if ctor.startswith("self."):
+                # A property returning another attribute: QuerySet.query → _query.
+                prop = scope.get(scope_qualname)
+                if owner is not None and prop is not None:
+                    add_edge(Edge(src=owner, dst=prop, kind="ALIASES", file_path=pf.file_path,
+                                  resolved=True, external=False, detail=ctor[5:]))
+                continue
+            held = resolve_callee(ctor, scope_qualname, table, known_fqns)
+            held = canonicalize_fqn(held, reexport_map) if held else None
+            if owner is None or held is None or held not in known_fqns or held == owner:
+                continue
+            add_edge(Edge(src=owner, dst=held, kind="HOLDS", file_path=pf.file_path,
+                          resolved=True, external=False, detail=attr))
+
         for exit_site in pf.exits:
             src_id = scope.get(exit_site.owner_qualname)
             if src_id is None:
@@ -588,6 +608,77 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
         else:
             edge.dst, edge.external, edge.resolved = target, False, True
             edges[new_key] = edge
+    # Calls through an attribute: `obj.query.add_ordering()`, `self.query.chain()`.
+    # The attribute's type comes from what classes assign to it (HOLDS edges). A
+    # call is linked only when exactly one held type defines the method (itself or
+    # by inheritance). Without this, 69% of Django's calls led nowhere and the
+    # map could not follow QuerySet → Query → SQLCompiler.
+    held_by_class: dict[str, dict[str, set[str]]] = {}
+    held_by_attr: dict[str, set[str]] = {}
+
+    def hold(owner: str, held: str, detail: Optional[str]) -> None:
+        for attr in (detail or "").split(", "):
+            if attr:
+                held_by_class.setdefault(owner, {}).setdefault(attr, set()).add(held)
+                held_by_attr.setdefault(attr, set()).add(held)
+
+    aliases: list[tuple[str, str, str]] = []           # (class, property, attribute)
+    stored = store.conn.execute(
+        "SELECT src, dst, kind, detail FROM edges WHERE kind IN ('HOLDS', 'ALIASES')").fetchall()
+    for kind, src, dst, detail in [(e.kind, e.src, e.dst, e.detail) for e in edges.values()] + [
+            (r["kind"], r["src"], r["dst"], r["detail"]) for r in stored if r["src"] not in nodes]:
+        if kind == "HOLDS":
+            hold(src, dst, detail)
+        elif kind == "ALIASES" and detail:
+            aliases.append((src, dst.rsplit(".", 1)[-1], detail))
+    for owner, prop, attr in aliases:
+        for held in held_by_class.get(owner, {}).get(attr, set()).copy():
+            hold(owner, held, prop)
+
+    def held_types(owner: Optional[str], attr: str) -> set[str]:
+        """What *owner*'s attribute holds (its own or a base class's); else what any
+        class's attribute of that name holds."""
+        queue, seen = [owner] if owner else [], set()
+        while queue:
+            cls = queue.pop(0)
+            if cls in seen:
+                continue
+            seen.add(cls)
+            if attr in held_by_class.get(cls, {}):
+                return held_by_class[cls][attr]
+            queue.extend(bases.get(cls, ()))
+        return held_by_attr.get(attr, set())
+
+    def via_attribute(dst: str) -> Optional[str]:
+        if not _DOTTED.fullmatch(dst):
+            return None
+        parts = dst.split(".")
+        if len(parts) < 2:
+            return None
+        method, attr = parts[-1], parts[-2]
+        owner = ".".join(parts[:-2])
+        types = held_types(owner if owner in classes else None, attr)
+        targets = {target for held in types
+                   if (target := (f"{held}.{method}" if defined(f"{held}.{method}")
+                                  else inherited(held, method)))}
+        return targets.pop() if len(targets) == 1 else None
+
+    if held_by_attr:
+        for key, edge in list(edges.items()):
+            if edge.kind != "CALLS" or not edge.external:
+                continue
+            target = remap.get(edge.dst) or via_attribute(edge.dst)
+            if target is None or target == edge.src:
+                continue
+            remap[edge.dst] = target
+            del edges[key]
+            new_key = (edge.src, target, "CALLS")
+            if new_key in edges:
+                edges[new_key].count += edge.count
+            else:
+                edge.dst, edge.external, edge.resolved = target, False, True
+                edges[new_key] = edge
+
     for site in sites:
         if site.kind == "CALLS" and site.dst in remap:
             # Keep the class it was called on: `SomeEndpoint.as_view()` lands on the
@@ -597,10 +688,13 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
     return len(remap)
 
 
+_DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+
+
 REEXPORTS_VERSION = "2"       # 2: JavaScript default exports and `export … from`
 # Bump when the parsers record something new: stored maps are re-read in full once
 # (summaries are kept, as for any unchanged body).
-PARSE_VERSION = "2"           # 2: nested JS scopes, `new`, `import()`, default exports
+PARSE_VERSION = "3"           # 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types
 
 
 def _hierarchy_fields(store: GraphStore, paths: list[str]) -> list[tuple]:

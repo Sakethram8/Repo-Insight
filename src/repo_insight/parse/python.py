@@ -14,6 +14,7 @@ Everything here is pure: no store, no I/O beyond the bytes handed in.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 import tree_sitter_python as tspython
@@ -259,6 +260,55 @@ def _text(node) -> str:
     return node.text.decode("utf-8", errors="replace") if node is not None else ""
 
 
+_DOTTED_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+
+
+def _constructor_of(value) -> Optional[str]:
+    """"sql.Query" for `sql.Query(model)`, `query or sql.Query(model)` and
+    `sql.Query(m) if x else other`: the class an assigned value is built from, when
+    the text shows one. CapWords only, so `get_thing()` (returns who knows what)
+    is not taken for a type."""
+    if value is None:
+        return None
+    candidates = [value]
+    if value.type in ("boolean_operator", "conditional_expression", "parenthesized_expression"):
+        candidates += list(value.named_children)
+    for candidate in candidates:
+        if candidate.type != "call":
+            continue
+        function = candidate.child_by_field_name("function")
+        if function is None or function.type not in ("identifier", "attribute"):
+            continue
+        text = function.text.decode("utf-8")
+        last = text.rsplit(".", 1)[-1]
+        if _DOTTED_NAME.fullmatch(text) and last[:1].isupper() and not last.isupper():
+            return text
+    return None
+
+
+def _returned_self_attribute(function_node) -> Optional[str]:
+    """"_query" when the function's body returns `self._query` (in any return
+    statement directly in the body or under if/try); None if it returns anything else."""
+    body = function_node.child_by_field_name("body")
+    found: set[str] = set()
+    stack = list(body.named_children) if body is not None else []
+    while stack:
+        node = stack.pop()
+        if node.type in ("function_definition", "class_definition", "lambda"):
+            continue
+        if node.type == "return_statement":
+            value = node.named_children[0] if node.named_children else None
+            if value is None or value.type != "attribute":
+                return None
+            obj, attr = value.child_by_field_name("object"), value.child_by_field_name("attribute")
+            if obj is None or attr is None or obj.text != b"self":
+                return None
+            found.add(attr.text.decode("utf-8"))
+            continue
+        stack.extend(node.named_children)
+    return found.pop() if len(found) == 1 else None
+
+
 def _owner(class_stack: list[str], func_stack: list[str]) -> str:
     """The qualname of the scope code sits in. *func_stack* holds full qualnames, so
     a closure's body is `C.m.<locals>.cb`, the name its node has."""
@@ -400,6 +450,14 @@ def _visit(
                 is_async=is_async,
             ))
 
+            # `@property def query(self): return self._query` — `x.query` is what
+            # `_query` holds. Recorded as a "self._query" value; the indexer follows it.
+            if immediate_class is not None and any(
+                    d.rsplit(".", 1)[-1] in ("property", "cached_property") for d in decorators):
+                returned = _returned_self_attribute(node)
+                if returned and returned != func_name:
+                    result.attr_types.append((qualname, func_name, f"self.{returned}"))
+
             # The body is walked with the function on the scope stack (for <locals> nesting)
             inner = func_stack + [qualname]
             return [(child, class_stack, inner) for child in node.children]
@@ -469,6 +527,11 @@ def _visit(
             attr = left.child_by_field_name("attribute")
             if obj is not None and attr is not None and obj.type == "identifier":
                 obj_text = obj.text.decode("utf-8")
+                if obj_text == "self" and class_stack:
+                    ctor = _constructor_of(node.child_by_field_name("right"))
+                    if ctor:
+                        result.attr_types.append(
+                            (func_stack[-1], attr.text.decode("utf-8"), ctor))
                 if obj_text not in ("self", "cls"):
                     writer_qualname = _owner(class_stack, func_stack)
                     result.attr_writes.append(AttrWrite(
