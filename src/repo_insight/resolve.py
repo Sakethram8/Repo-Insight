@@ -42,8 +42,18 @@ class SymbolTable:
     module_fqn: str
     names: dict[str, str] = field(default_factory=dict)   # local_name → absolute_fqn
     has_star_import: bool = False                          # from X import * found
+    # Imports inside a function bind only there: {function qualname: {name: fqn}}.
+    local: dict[str, dict[str, str]] = field(default_factory=dict)
 
-    def resolve(self, name: str) -> Optional[str]:
+    def resolve(self, name: str, scope: Optional[str] = None) -> Optional[str]:
+        """*name* as seen from *scope* (a qualname): the function's own imports, then
+        those of the functions around it, then the module's."""
+        while scope and self.local:
+            found = self.local.get(scope, {}).get(name)
+            if found is not None:
+                return found
+            outer = scope.rsplit(".<locals>.", 1)[0] if ".<locals>." in scope else None
+            scope = outer
         return self.names.get(name)
 
 
@@ -314,22 +324,23 @@ def _process_import(imp, module_fqn: str, module_fqn_map: dict[str, str], table:
     if imp.imported_name == "*":
         table.has_star_import = True
         return
+    names = table.local.setdefault(imp.scope, {}) if getattr(imp, "scope", None) else table.names
 
     if imp.imported_name is not None:
         # from X import name [as alias]
         # Binds: alias (or name) → X.name
         local_name = imp.alias if imp.alias else imp.imported_name
         absolute_fqn = f"{imp.module}.{imp.imported_name}"
-        table.names[local_name] = absolute_fqn
+        names[local_name] = absolute_fqn
     else:
         # import X [as alias]
         # Binds: alias (or first component of X) → X
         if imp.alias:
-            table.names[imp.alias] = imp.module
+            names[imp.alias] = imp.module
         else:
             # `import os.path` binds the name "os", not "os.path"
             top_level = imp.module.split(".")[0]
-            table.names[top_level] = imp.module
+            names[top_level] = imp.module
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +392,8 @@ def barrel_reexports(
         for imp in pf.imports:
             if not python and not imp.reexport:
                 continue                             # JS: only `export … from` re-exports
+            if python and imp.scope:
+                continue                             # an import inside a function exports nothing
             if imp.imported_name is None:
                 if not python and imp.alias:         # export * as ns from 'm'
                     entries.append((f"{pkg_module}.{imp.alias}", imp.module, None))
@@ -590,7 +603,7 @@ def resolve_callee(
         return candidate
 
     # --- Case 2: head found in symbol table ---
-    resolved_head = table.resolve(head)
+    resolved_head = table.resolve(head, caller_qualname)
     if resolved_head is not None:
         if tail:
             return f"{resolved_head}.{tail}"

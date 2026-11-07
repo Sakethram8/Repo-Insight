@@ -126,6 +126,12 @@ def build_dataflow_edges(
     return edges
 
 
+def _owner_id(function_ids, qualname: str, line: int) -> Optional[str]:
+    """The node a line belongs to: with a name defined twice, the definition holding it."""
+    at = getattr(function_ids, "at", None)
+    return at(qualname, line) if at else function_ids.get(qualname)
+
+
 def _value_edges(
     refs: Iterable[VariableRef | AttrWrite],
     kind: str,
@@ -146,7 +152,7 @@ def _value_edges(
 
     for ref in refs:
         qualname = getattr(ref, "user_qualname", None) or getattr(ref, "writer_qualname", "")
-        src_id = function_ids.get(qualname)
+        src_id = _owner_id(function_ids, qualname, ref.line)
         if src_id is None:
             continue
 
@@ -165,7 +171,7 @@ def _value_edges(
             continue
         # `on_commit(_do_schedule)`: a function defined in an enclosing one.
         nested = enclosing_local(head, qualname, table.module_fqn, known_fqns) if kind == "READS" else None
-        resolved_head = nested or table.resolve(head)
+        resolved_head = nested or table.resolve(head, qualname)
         if resolved_head is None:
             continue
 
@@ -228,7 +234,7 @@ def _type_edges(
         return resolve_type_name(name, module_fqn, table, reexport_map, known_fqns)
 
     for func in pf.functions:
-        src_id = function_ids.get(func.qualname)
+        src_id = _owner_id(function_ids, func.qualname, func.start_line)
         if src_id is None:
             continue
 

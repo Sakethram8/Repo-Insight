@@ -123,6 +123,9 @@ def cmd_index(args: argparse.Namespace) -> int:
         print(dim("  edges: " + ", ".join(parts)))
     if report.parse_errors:
         print(yellow(f"  {len(report.parse_errors)} files could not be parsed"))
+    if report.lost_definitions:
+        print(yellow(f"  {len(report.lost_definitions)} definitions share an id with another and "
+                     f"are missing from the map, e.g. {report.lost_definitions[0]}"))
 
     if not args.no_embed:
         searcher = Searcher(store)

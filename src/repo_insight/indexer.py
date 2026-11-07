@@ -19,7 +19,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from .dataflow import build_dataflow_edges, resolve_call_via_param_type, resolve_type_name
 from .hierarchy import REPO_ID, adopt_orphans, build_hierarchy
@@ -68,6 +68,9 @@ class IndexReport:
     stage_seconds: dict[str, float] = field(default_factory=dict)   # where the time went
     boundaries: dict[str, int] = field(default_factory=dict)        # "entry:route" → count
     structure_changed: bool = True     # False: whole-repo passes skipped (bodies changed only)
+    # Definitions the parser found that did not become their own node. Must stay empty:
+    # an agent guided by the map cannot see code the map dropped.
+    lost_definitions: list[str] = field(default_factory=list)
 
     def summary_line(self) -> str:
         return (
@@ -179,6 +182,24 @@ def index_repository(
         if pf.parse_error:
             report.parse_errors.append(f"{rel}: {pf.parse_error}")
         parsed.append(pf)
+
+    # A definition that went away (deleted, renamed, moved to another file) leaves
+    # edges to it in files that did not change. Read those callers again so their
+    # calls resolve afresh: after 231 Django commits, 40 edges pointed at nothing.
+    if previous and not rebuild:
+        callers = _callers_of_vanished(store, parsed, changed | removed, path_modules) \
+            - to_parse - removed
+        callers &= set(current)
+        if callers:
+            say(f"re-reading {len(callers)} files that called something that moved")
+            for rel, pf, error in _parse_all([(rel, current[rel][0]) for rel in sorted(callers)], repo_root):
+                if pf is None:
+                    report.parse_errors.append(f"{rel}: {error}")
+                    continue
+                parsed.append(pf)
+            changed |= callers
+            to_parse |= callers
+            report.files_unchanged -= len(callers)
     stage("parse")
 
     # -- 3. resolve ----------------------------------------------------------
@@ -217,12 +238,12 @@ def index_repository(
     # -- 4. build nodes ------------------------------------------------------
     say("building nodes")
     nodes: dict[str, Node] = {}
-    per_file_scope: dict[str, dict[str, str]] = {}   # file → {qualname: node id}
+    per_file_scope: dict[str, _Scope] = {}   # file → {qualname: node id}, line-aware
 
     for pf in parsed:
         module_fqn = module_fqn_map[pf.file_path]
         source_lines = _read_lines(repo_root / pf.file_path)
-        scope: dict[str, str] = {}
+        scope = _Scope()
 
         module_node = Node(
             id=module_fqn,
@@ -241,29 +262,26 @@ def index_repository(
         nodes[module_fqn] = module_node
         scope["<module>"] = module_fqn
 
-        for cls in pf.classes:
-            node_id = canonicalize_fqn(f"{module_fqn}.{cls.qualname}", reexport_map)
-            parent = f"{module_fqn}.{_enclosing(cls.qualname)}" if "." in cls.qualname else module_fqn
-            nodes[node_id] = Node(
-                id=node_id, kind="class", name=cls.name, qualname=cls.qualname,
-                module=module_fqn, parent=canonicalize_fqn(parent, reexport_map),
-                file_path=pf.file_path, language=pf.language,
-                start_line=cls.start_line, end_line=cls.end_line,
-                docstring=cls.docstring, bases=cls.bases,
-                is_exported=_is_exported(cls.name, pf),
-                is_test=_is_test_path(pf.file_path),
-                body_hash=_slice_hash(source_lines, cls.start_line, cls.end_line),
-            )
-            scope[cls.qualname] = node_id
-            scope[f"{cls.qualname}.__classbody__"] = node_id
-
-        for func in pf.functions:
-            node_id = canonicalize_fqn(f"{module_fqn}.{func.qualname}", reexport_map)
-            if func.qualname != func.name and "." in func.qualname:
-                parent_qual = _enclosing(func.qualname)
-                parent = canonicalize_fqn(f"{module_fqn}.{parent_qual}", reexport_map)
-            else:
-                parent = module_fqn
+        definitions = _definition_ids(module_fqn, pf.classes, pf.functions, known_modules)
+        for kind, item, node_id, parent in definitions:
+            if node_id in nodes:
+                report.lost_definitions.append(f"{pf.file_path}:{item.start_line} {item.qualname}")
+            if kind == "class":
+                cls = item
+                nodes[node_id] = Node(
+                    id=node_id, kind="class", name=cls.name, qualname=cls.qualname,
+                    module=module_fqn, parent=parent,
+                    file_path=pf.file_path, language=pf.language,
+                    start_line=cls.start_line, end_line=cls.end_line,
+                    docstring=cls.docstring, bases=cls.bases,
+                    is_exported=_is_exported(cls.name, pf),
+                    is_test=_is_test_path(pf.file_path),
+                    body_hash=_slice_hash(source_lines, cls.start_line, cls.end_line),
+                )
+                scope.place(cls.qualname, cls.start_line, cls.end_line, node_id)
+                scope.place(f"{cls.qualname}.__classbody__", cls.start_line, cls.end_line, node_id)
+                continue
+            func = item
             nodes[node_id] = Node(
                 id=node_id, kind="function", name=func.name, qualname=func.qualname,
                 module=module_fqn, parent=parent, file_path=pf.file_path,
@@ -276,15 +294,22 @@ def index_repository(
                 is_test=_is_test_path(pf.file_path) or func.name.startswith("test_"),
                 body_hash=_slice_hash(source_lines, func.start_line, func.end_line),
             )
-            scope[func.qualname] = node_id
+            scope.place(func.qualname, func.start_line, func.end_line, node_id)
 
         per_file_scope[pf.file_path] = scope
 
     # Everything the graph can point at: what we just built, plus what is
     # already stored from files that did not change.
+    # Stored ids of files read again this run are not known: what those files still
+    # define is in `nodes`, and a definition they dropped must stop resolving.
+    replaced = changed | removed
     known_fqns = set(nodes) | {
-        row["id"] for row in store.conn.execute("SELECT id FROM nodes")
+        row["id"] for row in store.conn.execute("SELECT id, file_path FROM nodes")
+        if row["file_path"] not in replaced
     }
+    # A name a module defines is that definition, whatever its package re-exports.
+    reexport_map = {alias: canonical for alias, canonical in reexport_map.items()
+                    if alias not in known_fqns}
 
     stage("nodes")
 
@@ -315,7 +340,7 @@ def index_repository(
         module_fqn = module_fqn_map[pf.file_path]
         table = symbol_tables[pf.file_path]
         scope = per_file_scope[pf.file_path]
-        functions_by_qualname = {func.qualname: func for func in pf.functions}
+        functions_by_id = {scope.at(func.qualname, func.start_line): func for func in pf.functions}
 
         for imp in pf.imports:
             if imp.module == module_fqn:
@@ -326,7 +351,7 @@ def index_repository(
                           resolved=not external, detail=imp.imported_name))
 
         for cls in pf.classes:
-            src_id = scope.get(cls.qualname)
+            src_id = scope.at(cls.qualname, cls.start_line)
             if src_id is None:
                 continue
             for base in cls.bases:
@@ -340,13 +365,13 @@ def index_repository(
                               external=external, resolved=not external))
 
         for call in pf.calls:
-            src_id = scope.get(call.caller_qualname)
+            src_id = scope.at(call.caller_qualname, call.line)
             if src_id is None:
                 continue
             target = resolve_callee(call.callee_expr, call.caller_qualname, table, known_fqns)
             if target is None:
                 # `store.upsert(...)` where store is an annotated parameter.
-                caller = functions_by_qualname.get(call.caller_qualname)
+                caller = functions_by_id.get(src_id)
                 if caller is not None:
                     target = resolve_call_via_param_type(
                         call.callee_expr, caller, module_fqn, table, reexport_map, known_fqns)
@@ -400,7 +425,7 @@ def index_repository(
                           resolved=True, external=False, detail=attr))
 
         for exit_site in pf.exits:
-            src_id = scope.get(exit_site.owner_qualname)
+            src_id = scope.at(exit_site.owner_qualname, exit_site.line)
             if src_id is None:
                 continue
             dst, resolved = exit_site.target, False
@@ -694,7 +719,8 @@ _DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 REEXPORTS_VERSION = "2"       # 2: JavaScript default exports and `export … from`
 # Bump when the parsers record something new: stored maps are re-read in full once
 # (summaries are kept, as for any unchanged body).
-PARSE_VERSION = "3"           # 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types
+PARSE_VERSION = "4"           # 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
+                              # 4: one node per definition (~2 for repeats), function-local imports
 
 
 def _hierarchy_fields(store: GraphStore, paths: list[str]) -> list[tuple]:
@@ -876,6 +902,94 @@ def _run_workers(chunks: list[list[tuple[str, str]]], repo_root: Path) -> dict[s
             logger.warning("a parse worker exited with %s; its unfinished files are parsed "
                            "in this process", process.returncode)
     return results
+
+
+def _callers_of_vanished(store: GraphStore, parsed: list[ParsedFile], touched: set[str],
+                         path_modules: dict[str, str]) -> set[str]:
+    """Files with an edge to a definition that the touched files no longer define."""
+    if not touched:
+        return set()
+    before: set[str] = set()
+    for chunk in _chunks(sorted(touched), 400):
+        before.update(row["id"] for row in store.conn.execute(
+            f"SELECT id FROM nodes WHERE file_path IN ({','.join('?' * len(chunk))})", chunk))
+    now: set[str] = set()
+    for pf in parsed:
+        module = path_modules.get(pf.file_path)
+        if module:
+            now.add(module)
+            now.update(node_id for _, _, node_id, _ in _definition_ids(module, pf.classes, pf.functions, set()))
+    gone = sorted(before - now)
+    files: set[str] = set()
+    for chunk in _chunks(gone, 400):
+        files.update(row["file_path"] for row in store.conn.execute(
+            f"SELECT DISTINCT file_path FROM edges WHERE dst IN ({','.join('?' * len(chunk))}) "
+            "AND file_path IS NOT NULL", chunk))
+    return files
+
+
+def _chunks(items: list, size: int):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+class _Scope(dict):
+    """{qualname: node id} for one file, the first definition of each name; and, for a
+    name defined more than once (a property's getter and setter, `lock` for Windows and
+    for POSIX), which definition a given line belongs to."""
+
+    def __init__(self):
+        super().__init__()
+        self.spans: dict[str, list[tuple[int, int, str]]] = {}
+
+    def place(self, qualname: str, start: int, end: int, node_id: str) -> None:
+        self.setdefault(qualname, node_id)
+        self.spans.setdefault(qualname, []).append((start, end, node_id))
+
+    def at(self, qualname: str, line: int) -> Optional[str]:
+        spans = self.spans.get(qualname)
+        if spans and len(spans) > 1:
+            inside = [(end - start, node_id) for start, end, node_id in spans if start <= line <= end]
+            if inside:
+                return min(inside)[1]
+        return self.get(qualname)
+
+
+def _definition_ids(module_fqn: str, classes, functions,
+                    reserved: set[str]) -> list[tuple[str, Any, str, str]]:
+    """(kind, definition, id, parent id) for every class and function of one file.
+
+    An id is its parent's id plus its own name: `get_map.build_map`,
+    `get_map.Builder.fetch`, `get_map.build_map.<locals>.step`. The parent is the
+    definition that encloses it in the source, so a function nested in the second of
+    two same-named functions belongs to that one. A name defined twice in the same
+    place (a property's setter, a platform variant) gets `~2`, `~3` in source order:
+    every definition is a node, none overwrites another."""
+    items = sorted([("class", c) for c in classes] + [("function", f) for f in functions],
+                   key=lambda pair: (pair[1].start_line, -pair[1].end_line))
+    placed: list[tuple[str, int, int, str]] = []        # (qualname, start, end, id)
+    used: set[str] = set()
+    out = []
+    for kind, item in items:
+        qualname = item.qualname or item.name
+        if "." in qualname:
+            parent_qual = _enclosing(qualname)
+            around = [(end - start, node_id) for q, start, end, node_id in placed
+                      if q == parent_qual and start <= item.start_line <= end]
+            parent = (min(around)[1] if around else
+                      next((node_id for q, _, _, node_id in placed if q == parent_qual),
+                           f"{module_fqn}.{parent_qual}"))
+            base = f"{parent}.{qualname[len(parent_qual) + 1:]}"
+        else:
+            parent, base = module_fqn, f"{module_fqn}.{qualname}"
+        node_id, n = base, 1
+        while node_id in used or node_id in reserved:
+            n += 1
+            node_id = f"{base}~{n}"
+        used.add(node_id)
+        placed.append((qualname, item.start_line, item.end_line, node_id))
+        out.append((kind, item, node_id, parent))
+    return out
 
 
 def _enclosing(qualname: str) -> str:

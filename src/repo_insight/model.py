@@ -61,6 +61,7 @@ class ImportRef:
     alias: Optional[str]                   # as-alias for the imported name or module
     imported_name: Optional[str] = None    # name FROM module; None for plain `import X`
     reexport: bool = False                 # JS `export {a} from 'm'` / `export * from 'm'`
+    scope: Optional[str] = None            # qualname of the function it sits in; None at module level
 
 
 @dataclass(slots=True)

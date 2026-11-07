@@ -465,6 +465,9 @@ def _visit(
 
     elif node.type in ("import_statement", "import_from_statement"):
         for ref in _extract_import_refs(node, rel_path):
+            # `def templatize(...): from .template import templatize` binds the name
+            # in that function only; taken as module-level it replaced the function.
+            ref.scope = func_stack[-1] if func_stack else None
             result.imports.append(ref)
 
     elif node.type == "call":
