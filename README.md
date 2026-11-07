@@ -322,8 +322,18 @@ Hybrid retrieval, fused with reciprocal rank fusion:
 - **vector** — exact cosine over an in-memory float32 matrix. Exact, not
   approximate: at repo scale (10k–50k symbols) a matmul takes single-digit
   milliseconds and loses no recall, with no index to rebuild on every edit.
+  Each function and class is embedded as its summary, identifiers and the first
+  1,500 characters of its source (tests: no source).
 - **lexical** — SQLite FTS5 BM25 over names, docstrings and summaries.
 - **graph** — a nudge toward well-connected symbols.
+
+Finding where to start on an issue (`locate`, used by the CLI and the browser map)
+fuses those with functions the issue names and their callers, then alternates that
+list with the nearest functions by embedding alone, so a function only the embedding
+finds isn't outvoted. Measured on 219 Django tasks, function a real fix changed in the
+top ten: 163 → 170; two hard tasks that keyword search missed come in at 2nd and 4th.
+Embedding source makes the first index slower (Django: about 7 minutes on 16 cores,
+from about 2); later runs re-embed only what changed.
 
 Without an embedding backend, search degrades to BM25 and says so. With one:
 

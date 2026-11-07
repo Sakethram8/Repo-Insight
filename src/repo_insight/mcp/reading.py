@@ -188,6 +188,23 @@ def _code_words(issue: str) -> list[str]:
     return words[:12]
 
 
+def _by_meaning(service: "RepoInsightService", issue: str, k: int) -> list[str]:
+    """Functions and classes nearest the issue by embedding alone."""
+    kinds = {row["id"] for row in service.store.conn.execute(
+        "SELECT id FROM nodes WHERE kind IN ('function', 'class') AND is_test = 0")}
+    return [n for n in service.searcher._vector_search(issue, k * 3, include_tests=False) if n in kinds][:k]
+
+
+def _alternate(first: list[str], second: list[str]) -> list[str]:
+    """first[0], second[0], first[1], second[1], ... without repeats."""
+    out: dict[str, None] = {}
+    for i in range(max(len(first), len(second))):
+        for ranking in (first, second):
+            if i < len(ranking):
+                out.setdefault(ranking[i])
+    return list(out)
+
+
 def locate(service: "RepoInsightService", issue: str, limit: int = 3) -> dict:
     """The likeliest places to start on *issue*, each with its route.
 
@@ -199,7 +216,12 @@ def locate(service: "RepoInsightService", issue: str, limit: int = 3) -> dict:
     On 80 SWE-bench Verified tasks, each mapped at its base commit, the top three
     held a file the real fix changed 49 times (search_code alone: 38) and a changed
     function 22 times (13). Moving code no entry point reaches to the back made it
-    worse (39 and 17): bugs live in that code too."""
+    worse (39 and 17): bugs live in that code too.
+
+    The fused list then alternates with the nearest functions by embedding alone.
+    Fused, a function only the embedding finds has one vote against several keyword
+    lists and sinks; on 219 Django tasks, alternating kept the top result as good and
+    brought two hard fixes the keyword lists missed (13033, 12858) into the top ten."""
     if not _has_tree(service):
         return _no_tree()
     limit = max(1, min(limit, 10))
@@ -244,7 +266,7 @@ def locate(service: "RepoInsightService", issue: str, limit: int = 3) -> dict:
     for ranking in rankings:
         for position, node_id in enumerate(dict.fromkeys(ranking)):
             score[node_id] = score.get(node_id, 0.0) + 1.0 / (RRF_K + position)
-    ordered = sorted(score, key=lambda n: -score[n])
+    ordered = _alternate(sorted(score, key=lambda n: -score[n]), _by_meaning(service, issue, limit * 8))
 
     places = []
     for node_id in ordered[:limit]:

@@ -26,7 +26,7 @@ import numpy as np
 
 from ..model import Node
 from ..store import GraphStore
-from .embeddings import EmbeddingBackend, embedding_text, get_backend, text_hash
+from .embeddings import CODE_CHARS, EmbeddingBackend, embedding_text, get_backend, text_hash
 
 logger = logging.getLogger(__name__)
 
@@ -94,16 +94,21 @@ class Searcher:
 
         existing = self.store.embedding_hashes()
         pending: list[tuple[str, str, str]] = []
+        source = _SourceReader(self.store.repo_root)
         for node in self.store.iter_nodes():
             if node.kind == "repo":
                 continue
-            text = embedding_text(node)
+            code = source.of(node) if node.kind in ("function", "class") and not node.is_test else None
+            text = embedding_text(node, code)
             digest = text_hash(text)
             if existing.get(node.id) != digest:
                 pending.append((node.id, text, digest))
 
         if not pending:
             return 0
+        # Batches are padded to their longest text: sorted by length, short summaries
+        # no longer wait on long functions.
+        pending.sort(key=lambda item: len(item[1]))
 
         embedded = 0
         for start in range(0, len(pending), batch_size):
@@ -238,6 +243,32 @@ class Searcher:
             "dim": int(self.matrix.shape[1]) if self.matrix is not None else 0,
             "backend": self.backend.name if self.backend else None,
         }
+
+
+class _SourceReader:
+    """Source of functions and classes for embedding, each file read once."""
+
+    def __init__(self, repo_root):
+        self.repo_root = repo_root
+        self.lines: dict[str, Optional[list[str]]] = {}
+
+    def of(self, node: Node) -> Optional[str]:
+        from ..paths import inside
+
+        if not node.file_path or not node.start_line:
+            return None
+        if node.file_path not in self.lines:
+            path = inside(self.repo_root, node.file_path)
+            try:
+                self.lines[node.file_path] = (path.read_text(encoding="utf-8", errors="replace").splitlines()
+                                              if path else None)
+            except OSError:
+                self.lines[node.file_path] = None
+        lines = self.lines[node.file_path]
+        if lines is None:
+            return None
+        end = node.end_line or node.start_line
+        return "\n".join(lines[node.start_line - 1:end])[:CODE_CHARS]
 
 
 __all__ = ["Searcher", "SearchHit", "get_backend", "embedding_text"]
