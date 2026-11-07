@@ -137,10 +137,10 @@ real runs agents used only two of the original nineteen, so the rest were cut:
 
 | Tool | Answers |
 |---|---|
-| `search_code` | "where is X handled?" — paste the issue's text and it ranks where to start, each with its route from an entry point; a name or phrase searches the map |
+| `search_code` | functions and classes by name, words or meaning (keyword + embedding search over names, docstrings, summaries), each with its route from an entry point |
 | `get_source` | the code, by name — with one line on where it sits: its route, how many callers, where it exits |
 | `walk` | what happens from a function, as a story: each call, write and raise with the condition it runs under |
-| `who_calls` | what breaks if this changes: callers with their call chains, and the tests that reach them |
+| `who_calls` | callers with their call chains, and tests where the map links them. Calls through dynamic dispatch can be missing: a lower bound, not the full blast radius |
 | `start_here` | the entry points of an unfamiliar codebase, and what nothing reaches |
 
 Everything else the map knows (folders, data flow, the current diff's impact) is
