@@ -416,14 +416,15 @@ def who_calls(service: RepoInsightService, fqn: str, depth: int = 2,
     if error:
         return error
     hits = service.graph.blast_radius(node_id, max_depth=depth)
-    tests = [hit for hit in service.graph.blast_radius(node_id, max_depth=max(depth, 3))
-             if hit.node is not None and hit.node.is_test]
+    tests = service.graph.tests_reaching(node_id)
     return {
         "fqn": node_id,
         "depth": depth,
         "count": len(hits),
         "callers": [hit.to_dict() for hit in hits[:limit] if not (hit.node and hit.node.is_test)],
-        "tests": [f"{hit.id} ({hit.node.file_path}:{hit.node.start_line})" for hit in tests[:15]],
+        # The tests most about this function, one per test class, most specific first.
+        "tests": [f"{hit.id} ({hit.node.file_path}:{hit.node.start_line})"
+                  + (f" [{hit.link}]" if hit.link != "code" else "") for hit in tests],
     }
 
 
