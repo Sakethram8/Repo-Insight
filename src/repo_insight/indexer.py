@@ -660,9 +660,10 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
         for held in held_by_class.get(owner, {}).get(attr, set()).copy():
             hold(owner, held, prop)
 
-    def held_types(owner: Optional[str], attr: str) -> set[str]:
+    def held_types(owner: Optional[str], attr: str) -> tuple[set[str], bool]:
         """What *owner*'s attribute holds (its own or a base class's); else what any
-        class's attribute of that name holds."""
+        class's attribute of that name holds — a guess from the name alone, so the
+        second value says True (inferred)."""
         queue, seen = [owner] if owner else [], set()
         while queue:
             cls = queue.pop(0)
@@ -670,9 +671,9 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
                 continue
             seen.add(cls)
             if attr in held_by_class.get(cls, {}):
-                return held_by_class[cls][attr]
+                return held_by_class[cls][attr], False
             queue.extend(bases.get(cls, ()))
-        return held_by_attr.get(attr, set())
+        return held_by_attr.get(attr, set()), True
 
     def via_attribute(dst: str) -> Optional[str]:
         if not _DOTTED.fullmatch(dst):
@@ -682,26 +683,39 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
             return None
         method, attr = parts[-1], parts[-2]
         owner = ".".join(parts[:-2])
-        types = held_types(owner if owner in classes else None, attr)
+        types, guessed = held_types(owner if owner in classes else None, attr)
         targets = {target for held in types
                    if (target := (f"{held}.{method}" if defined(f"{held}.{method}")
                                   else inherited(held, method)))}
-        return targets.pop() if len(targets) == 1 else None
+        if len(targets) != 1:
+            return None
+        target = targets.pop()
+        guessed_raw[dst] = guessed
+        return target
 
+    # Links made from an attribute's name alone (`user.save()` → whatever class some
+    # attribute called `user` holds) are stored resolved=0: inferred. Right about 84%
+    # of the time on Django; tools label them so an agent checks before trusting.
+    guessed_raw: dict[str, bool] = {}          # raw expression -> linked by name alone
     if held_by_attr:
         for key, edge in list(edges.items()):
             if edge.kind != "CALLS" or not edge.external:
                 continue
-            target = remap.get(edge.dst) or via_attribute(edge.dst)
+            raw = edge.dst
+            target = remap.get(raw) or via_attribute(raw)
             if target is None or target == edge.src:
                 continue
-            remap[edge.dst] = target
+            remap[raw] = target
+            guess = guessed_raw.get(raw, False)
             del edges[key]
             new_key = (edge.src, target, "CALLS")
             if new_key in edges:
-                edges[new_key].count += edge.count
+                existing = edges[new_key]
+                existing.count += edge.count
+                existing.resolved = existing.resolved or not guess   # one certain call settles it
             else:
-                edge.dst, edge.external, edge.resolved = target, False, True
+                edge.dst, edge.external, edge.resolved = target, False, not guess
+                edge.detail = edge.detail or (raw if guess else None)
                 edges[new_key] = edge
 
     for site in sites:

@@ -27,6 +27,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_TRAVERSAL_KINDS = ("CALLS",)
 
 
+_TRUST = {"code": 2, "observed": 1, "inferred": 0}
+
+
+def _weaker(a: str, b: str) -> str:
+    """Of two links on one path, the one to trust less: a guess anywhere makes it a guess."""
+    return a if _TRUST.get(a, 0) <= _TRUST.get(b, 0) else b
+
+
 @dataclass
 class Hit:
     """One node reached by a traversal, with how it was reached."""
@@ -36,6 +44,7 @@ class Hit:
     path: list[str] = field(default_factory=list)
     via: str = "CALLS"
     node: Optional[Node] = None
+    link: str = "code"          # the weakest link on the path: code, observed or inferred
 
     def path_str(self, short: bool = True) -> str:
         parts = [p.rsplit(".", 1)[-1] if short else p for p in self.path]
@@ -43,6 +52,8 @@ class Hit:
 
     def to_dict(self, include_summary: bool = True) -> dict:
         data = {"fqn": self.id, "distance": self.distance, "path": self.path_str()}
+        if self.link != "code":
+            data["link"] = self.link      # observed: seen running; inferred: a guess
         if self.node is not None:
             data["kind"] = self.node.kind
             data["file"] = f"{self.node.file_path}:{self.node.start_line}"
@@ -66,9 +77,23 @@ class CodeGraph:
         self._load()
 
     def _load(self) -> None:
+        calls: dict[tuple[str, str], Edge] = {}
         for edge in self.store.all_edges():
             self.out[edge.src].append(edge)
             self.inc[edge.dst].append(edge)
+            self.edge_count += 1
+            if edge.kind == "CALLS" and not edge.external:
+                calls[(edge.src, edge.dst)] = edge
+        # Calls seen running: they confirm a link in the code, or add one the code's
+        # text never shows (dispatch, getattr, operators, registries).
+        for src, dst, count in self.store.observed_calls():
+            edge = calls.get((src, dst))
+            if edge is not None:
+                edge.observed = True
+                continue
+            edge = Edge(src=src, dst=dst, kind="CALLS", count=count, observed=True, static=False)
+            self.out[src].append(edge)
+            self.inc[dst].append(edge)
             self.edge_count += 1
 
     # -- node access --------------------------------------------------------
@@ -126,11 +151,11 @@ class CodeGraph:
              kinds: Iterable[str], upstream: bool) -> list[Hit]:
         kinds = set(kinds)
         seen = {start}
-        queue: deque[tuple[str, int, list[str]]] = deque([(start, 0, [start])])
+        queue: deque[tuple[str, int, list[str], str]] = deque([(start, 0, [start], "code")])
         hits: list[Hit] = []
 
         while queue:
-            current, depth, path = queue.popleft()
+            current, depth, path, link = queue.popleft()
             if depth >= max_depth:
                 continue
             for edge in adjacency.get(current, []):
@@ -141,8 +166,10 @@ class CodeGraph:
                     continue
                 seen.add(nxt)
                 next_path = [nxt] + path if upstream else path + [nxt]
-                hits.append(Hit(id=nxt, distance=depth + 1, path=next_path, via=edge.kind))
-                queue.append((nxt, depth + 1, next_path))
+                next_link = _weaker(link, edge.origin)
+                hits.append(Hit(id=nxt, distance=depth + 1, path=next_path, via=edge.kind,
+                                link=next_link))
+                queue.append((nxt, depth + 1, next_path, next_link))
 
         hits.sort(key=lambda h: (h.distance, h.id))
         return self.hydrate(hits)

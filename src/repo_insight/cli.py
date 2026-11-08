@@ -106,6 +106,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
+def cmd_observe(args: argparse.Namespace) -> int:
+    from .observe import observe
+
+    command = [part for part in args.command if part != "--"] if args.command else []
+    if not command:
+        print("usage: repo-insight observe -- <command that runs your tests>", file=sys.stderr)
+        return 2
+    root = _repo(args).resolve()
+    store = _open_store(root)
+    try:
+        print(bold(f"Running {' '.join(command)}") + dim("  (every Python process profiled)"))
+        report = observe(store, command)
+    finally:
+        store.close()
+    if report.returncode:
+        print(yellow(f"! the command exited with {report.returncode}; calls it made are kept"))
+    for note in report.notes:
+        print(yellow("! " + note))
+    if report.calls_stored:
+        print(green("✓ ") + f"{report.calls_stored} calls between functions recorded from "
+              f"{report.processes} processes; {report.new_links} are not visible in the code")
+    return 0 if report.calls_stored else 1
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     root = _repo(args).resolve()
     print(bold(f"Indexing {root}"))
@@ -929,6 +953,16 @@ def build_parser() -> argparse.ArgumentParser:
     for sub in (index_parser, summarize_parser):
         sub.add_argument("--yes", "-y", action="store_true",
                          help="don't ask before downloading a model or exceeding the time limit")
+
+    observe_parser = subparsers.add_parser(
+        "observe", help="run your tests and record which functions call which",
+        description="Runs COMMAND with every Python process it starts profiled, then stores "
+                    "each caller -> callee it saw in the map, labelled 'observed'. Use -C for "
+                    "the repository if you run it from elsewhere. Example: "
+                    "repo-insight observe -- python -m pytest -x")
+    observe_parser.add_argument("command", nargs=argparse.REMAINDER,
+                                help="the command to run, after --")
+    observe_parser.set_defaults(func=cmd_observe)
 
     config_parser = subparsers.add_parser("config", help="read or change settings")
     config_parser.add_argument("action", choices=["get", "set"])

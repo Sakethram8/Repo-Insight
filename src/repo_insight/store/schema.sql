@@ -211,3 +211,15 @@ CREATE TABLE IF NOT EXISTS reexports (
 
 CREATE INDEX IF NOT EXISTS idx_reexports_path ON reexports(path);
 CREATE INDEX IF NOT EXISTS idx_reexports_star ON reexports(star);
+
+-- Calls seen running (`repo-insight observe -- <tests>`): caller -> callee by node id,
+-- including what static analysis cannot see (dispatch, getattr, operators, registries).
+-- Kept apart from edges so re-indexing never discards them; replaced on each observe.
+CREATE TABLE IF NOT EXISTS observed_calls (
+    src    TEXT NOT NULL,
+    dst    TEXT NOT NULL,
+    count  INTEGER DEFAULT 1,
+    PRIMARY KEY (src, dst)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_observed_calls_dst ON observed_calls(dst);

@@ -140,7 +140,7 @@ real runs agents used only two of the original nineteen, so the rest were cut:
 | `search_code` | functions and classes by name, words or meaning (keyword + embedding search over names, docstrings, summaries), each with its route from an entry point |
 | `get_source` | the code, by name — with one line on where it sits: its route, how many callers, where it exits |
 | `walk` | what happens from a function, as a story: each call, write and raise with the condition it runs under |
-| `who_calls` | callers with their call chains, and tests where the map links them. Calls through dynamic dispatch can be missing: a lower bound, not the full blast radius |
+| `who_calls` | callers with their call chains, and the tests that reach them. Each caller says how it is known: from the code, `observed` (seen running), or `inferred` (guessed from an attribute's name) |
 | `start_here` | the entry points of an unfamiliar codebase, and what nothing reaches |
 
 Everything else the map knows (folders, data flow, the current diff's impact) is
@@ -342,6 +342,29 @@ pip install 'repo-insight[embed]'                     # ONNX bge-small, no torch
 # or reuse a local server you already run:
 export REPO_INSIGHT_EMBED_URL=http://localhost:11434/v1
 ```
+
+## What runs, not only what is written
+
+Reading the code finds about a third of the calls a Python program makes. Measured on
+Django's own test suite: the map found 34% of the calls that ran, a type checker
+(Pyright) 32%, the two together 44%. The rest go through operators (`__eq__`,
+`__getitem__`), dispatch, `getattr`, decorators and registries. Of the links the map
+does draw, 96% were seen running.
+
+Run your tests once under `observe` and the map records every call they made:
+
+```bash
+repo-insight observe -- python -m pytest -x        # any command that runs Python
+```
+
+Every Python process the command starts is profiled (cProfile; forked workers too),
+and each caller -> callee is stored in the map, labelled `observed`. It survives
+re-indexing and is replaced by the next `observe`. Nothing leaves the machine and
+only your own command runs. Python only, for now; threads other than each process's
+main thread are not profiled.
+
+Every link an agent sees says how the map knows it: from the code, `observed`, or
+`inferred` (a guess from an attribute's name, right about 84% of the time on Django).
 
 ## The browser map
 

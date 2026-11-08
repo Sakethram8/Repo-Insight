@@ -249,10 +249,23 @@ class Edge:
     conditional: bool = False              # every site is guarded, looped, handled or deferred
     in_loop: bool = False
     in_handler: bool = False
+    observed: bool = False                 # seen running (repo-insight observe)
+    static: bool = True                    # False: known only from running, not from the code
 
     @property
     def key(self) -> tuple[str, str, str]:
         return (self.src, self.dst, self.kind)
+
+    @property
+    def origin(self) -> str:
+        """How the map knows this link: "code" (the source says so), "inferred"
+        (a best-effort guess, e.g. from an attribute's name), or "observed" (seen
+        running, nowhere in the code's text)."""
+        if not self.static:
+            return "observed"
+        if not self.resolved and not self.external:
+            return "inferred"
+        return "code"
 
 
 @dataclass(slots=True)

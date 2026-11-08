@@ -503,6 +503,20 @@ class GraphStore:
             params = list(kinds)
         return [_row_to_edge(r) for r in self.conn.execute(sql, params)]
 
+    def replace_observed_calls(self, calls: dict[tuple[str, str], int], command: str) -> int:
+        """Store the calls one observed run saw, replacing the previous run's."""
+        self.conn.execute("DELETE FROM observed_calls")
+        self.conn.executemany("INSERT INTO observed_calls(src, dst, count) VALUES (?, ?, ?)",
+                              [(src, dst, n) for (src, dst), n in calls.items()])
+        self.set_meta("observed_command", command)
+        self.set_meta("observed_at", str(int(time.time())))
+        self.commit()
+        return len(calls)
+
+    def observed_calls(self) -> list[tuple[str, str, int]]:
+        return [(r["src"], r["dst"], r["count"]) for r in self.conn.execute(
+            "SELECT src, dst, count FROM observed_calls")]
+
     def set_edge_summary(self, src: str, dst: str, kind: str,
                          summary: str, source: str = "llm") -> None:
         self.conn.execute(
