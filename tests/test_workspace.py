@@ -246,3 +246,27 @@ class TestStaleness:
         later = Workspace(cwd=git_repo, embed=False, stale_check_interval=0)
         assert call(later, "get_source", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
 
+
+
+class TestEmbeddingsDoNotBlock:
+    """The map is usable as soon as it is written; embeddings follow in the background."""
+
+    def test_tools_answer_while_embeddings_are_made(self, git_repo, monkeypatch):
+        from repo_insight import search as search_module
+        release, started = threading.Event(), threading.Event()
+
+        def slow_embed(self, *args, **kwargs):
+            started.set()
+            assert release.wait(30)
+            return 0
+
+        monkeypatch.setattr(search_module.Searcher, "embed_missing", slow_embed)
+        workspace = Workspace(cwd=git_repo, embed=True, first_index_wait=30, stale_check_interval=0)
+        first = call(workspace, "start_here")
+        assert started.wait(30)
+        assert first.get("status") != "indexing" and "error" not in first
+        later = call(workspace, "search_code", {"query": "anything"})
+        assert "results" in later and "still being built" in later.get("index_note", "")
+        release.set()
+        settle(workspace, git_repo)
+        assert "index_note" not in call(workspace, "search_code", {"query": "anything"})

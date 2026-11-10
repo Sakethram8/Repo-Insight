@@ -95,7 +95,14 @@ class IndexJob:
     stage: str = "starting"
     report: Optional[IndexReport] = None
     error: Optional[str] = None
+    # Set once the map is written: tools can answer while embeddings are still
+    # being made (Django: 13 s for the map, minutes for the embeddings).
+    mapped: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
+
+    @property
+    def usable(self) -> bool:
+        return self.mapped.is_set() or self.done.is_set()
 
     def say(self, message: str) -> None:
         self.stage = message
@@ -157,6 +164,8 @@ class RepoState:
             try:
                 job.report = index_repository(self.root, store, rebuild=job.kind == "rebuild",
                                               progress=job.say)
+                self._generation += 1                 # the new map is readable now
+                job.mapped.set()
                 if self.embed:
                     job.say("embedding")
                     Searcher(store, load_vectors=False).embed_missing(progress=job.say)
@@ -317,7 +326,7 @@ class Workspace:
             state.service.client_name = client
 
         note = None
-        if not state.has_index or (state.busy and state.job.kind != "refresh"):
+        if not state.has_index or (state.busy and state.job.kind != "refresh" and not state.job.usable):
             if unsafe_to_index(root):
                 return {"error": f"refusing to index {root} as one project",
                         "hint": "pass a project directory as the `repo` argument"}
@@ -327,11 +336,11 @@ class Workspace:
             already_running = state.busy
             job = state.start("initial")
             wait = self.follow_up_wait if already_running else self.first_index_wait
-            await self._wait(job, wait)
-            if not job.done.is_set():
-                return job.status(root)
+            await self._wait(job, wait, until=job.mapped)
             if job.error:
                 return {"error": f"indexing {root} failed: {job.error}"}
+            if not job.usable:
+                return job.status(root)
         else:
             note = await self._refresh_if_stale(state)
 
@@ -341,6 +350,9 @@ class Workspace:
         return result
 
     async def _refresh_if_stale(self, state: RepoState) -> Optional[str]:
+        if state.busy and state.job.kind != "refresh" and state.job.usable:
+            return ("the map is ready; search by meaning is still being built, so search "
+                    "uses names, words and string literals until it is")
         if not state.busy:
             now = time.monotonic()
             if now - state.last_check < self.stale_check_interval:
@@ -360,9 +372,10 @@ class Workspace:
                 "so these results may be slightly out of date")
 
     @staticmethod
-    async def _wait(job: IndexJob, timeout: float) -> None:
+    async def _wait(job: IndexJob, timeout: float, until: Optional[threading.Event] = None) -> None:
         deadline = time.monotonic() + timeout
-        while not job.done.is_set() and time.monotonic() < deadline:
+        while not job.done.is_set() and not (until is not None and until.is_set()) \
+                and time.monotonic() < deadline:
             await anyio.sleep(0.05)
 
     def _absolute(self, path: str | Path) -> Path:
