@@ -11,16 +11,20 @@ User*, *raises AuthError*, and that changing it puts `api.handler` and one test 
 risk.
 
 ```
-repo → tree-sitter → resolved graph → summaries → SQLite
-                                                    ├── MCP server  (agents)
-                                                    ├── CLI         (you, in a terminal)
-                                                    └── HTML map    (you, in a browser)
+repo → tree-sitter → resolved graph ─┬→ summaries + embeddings → SQLite
+your tests → observe (calls that ran) ┘                            ├── MCP server  (agents)
+                                                                   ├── CLI         (you, in a terminal)
+                                                                   └── HTML map    (you, in a browser)
 ```
 
-**No infrastructure.** Storage is a single SQLite file inside the repo. No Docker,
-no daemon, no vector database, no GPU. Search, the graph, the MCP server and the
-browser map all work offline with no API keys; embeddings and LLM summaries are
-optional upgrades.
+Every file, class and function is a node with a unique id that reads like an
+import path (`get_map.build_map`, `app.auth.Session.check`), and every link says how
+the map knows it: read from the code, seen running your tests, or inferred.
+
+**No infrastructure.** The map is one SQLite file, kept outside the repository. No
+Docker, no daemon, no vector database server, no GPU. Search, the graph, the MCP
+server and the browser map all work offline with no API keys; embeddings and LLM
+summaries are optional upgrades.
 
 ---
 
@@ -96,11 +100,13 @@ one's MCP configuration:
 | Windsurf | — | `~/.codeium/windsurf/mcp_config.json` |
 | OpenCode | — | `~/.config/opencode/opencode.json`, plus a guide in `instructions` |
 
-OpenCode never shows the model a server's own instructions, and its prompt tells the
-model to grep. So for OpenCode, `connect` also writes a short guide for the model
-(`~/.config/opencode/repo-insight.md`: search the map first, check callers before
-changing code) and lists it under `instructions`, which OpenCode puts in the system
-prompt. `--remove` takes both out.
+OpenCode never shows the model a server's own instructions. So for OpenCode,
+`connect` also writes a short guide for the model
+(`~/.config/opencode/repo-insight.md`: what each tool returns and what the link
+labels mean) and lists it under `instructions`, which OpenCode puts in the system
+prompt. `--remove` takes both out. Neither the guide nor the tool descriptions tell
+the model which search to prefer; they say what each tool measurably does and leave
+the choice to the model.
 
 ```bash
 repo-insight connect --dry-run                  # show the diff first
@@ -140,7 +146,7 @@ real runs agents used only two of the original nineteen, so the rest were cut:
 | `search_code` | functions and classes by name, words or meaning (keyword + embedding search over names, docstrings, summaries), each with its route from an entry point |
 | `get_source` | the code, by name — with one line on where it sits: its route, how many callers, where it exits |
 | `walk` | what happens from a function, as a story: each call, write and raise with the condition it runs under |
-| `who_calls` | callers with their call chains, and the tests that reach them. Each caller says how it is known: from the code, `observed` (seen running), or `inferred` (guessed from an attribute's name) |
+| `who_calls` | callers with their call chains, and the tests most about the function (one per test class). Each caller says how it is known: from the code, `observed` (seen running), or `inferred` (guessed from an attribute's name) |
 | `start_here` | the entry points of an unfamiliar codebase, and what nothing reaches |
 
 Everything else the map knows (folders, data flow, the current diff's impact) is
@@ -163,7 +169,12 @@ repo                  <repo>
 ```
 
 Module, class and function ids match what you would actually import — a `src/`
-layout yields `pkg.mod.fn`, not `src.pkg.mod.fn`.
+layout yields `pkg.mod.fn`, not `src.pkg.mod.fn`. Each id is its parent's id plus
+its name, so `get_map.py` holding `build_map` gives `get_map.build_map`. Ids are
+unique: a name defined twice in one scope (an `if`/`else` pair, a redefinition)
+becomes `name` and `name~2` in source order, and a nested function is
+`outer.<locals>.inner`, as Python names it. After every index the map checks that
+each definition in the source became a node and reports any that did not.
 
 Every level has a summary from the start: docstrings where they exist, and
 otherwise a generated outline of what a module, folder or repository holds and
@@ -366,6 +377,32 @@ main thread are not profiled.
 Every link an agent sees says how the map knows it: from the code, `observed`, or
 `inferred` (a guess from an attribute's name, right about 84% of the time on Django).
 
+On Django, after one `observe` of the test suite, functions that ran but had no
+known caller fell from 57% to 5%. `who_calls` ranks tests by walking upward from the
+function and splitting weight evenly among each node's callers, so a test that
+exercises the function directly outranks one that reaches it through a hundred
+others. On 204 Django tasks, a test from the class that checks the real fix is among
+the first five shown on 129, and among the first fifteen on 142.
+
+## Measured with a coding agent
+
+Five hard Django tasks from SWE-bench Verified, solved by gpt-5-mini in OpenCode,
+with and without Repo-Insight. The harness keeps the comparison fair: OpenCode's
+system prompt is replaced by a neutral one, and the sentences in its tool
+descriptions that steer the model toward grep are removed, so nothing tells the
+model which search to use. Each patch was checked with the task's hidden tests.
+
+| | without | with Repo-Insight |
+|---|---|---|
+| Tasks solved | 4/5 | 4/5 |
+| Tokens | 1.76M | 1.40M |
+| Wall time | 1,452 s | 812 s |
+
+The same task failed in both arms. On one task the map arm used 73k tokens and 78 s
+against 692k and 423 s. What it did not show: an accuracy gain. Five tasks are too
+few to claim one either way. The model chose Repo-Insight on its own (16 calls), but
+mostly to look things up by name, and it never asked `who_calls` before editing.
+
 ## The browser map
 
 ```bash
@@ -389,6 +426,7 @@ time, so it opens instantly and stays smooth.
 repo-insight init [path] [--yes] [--agents LIST] [--summaries MODE] [--model M] [--rebuild]
 repo-insight doctor [path]
 repo-insight index [path] [--rebuild] [--no-embed] [--summarize]
+repo-insight observe -- COMMAND [ARGS ...]
 repo-insight summarize [path] [--mode off|api|local|agent] [--provider P] [--model M] [--max-cost USD]
                        [--levels symbols,edges,modules,folders,repo] [--limit N] [--dry-run]
                        [--rewrite-docstrings] [--retry-lowconf]
@@ -412,6 +450,10 @@ repo-insight install-mcp [path]
 
 Files are diffed by content hash; unchanged files are never reparsed. Summaries
 and embeddings survive, including for untouched functions in a file you edited.
+When a function is deleted or moved to another file, the files that called it are
+re-read too, so no link is left pointing at something that is gone. Replaying a
+range of Django's history one commit at a time gives the same nodes as a fresh
+build, with no dangling links.
 The MCP server notices changed files on its own and refreshes in the
 background, so agents don't need to call `reindex`.
 
@@ -469,21 +511,30 @@ model = "qwen2.5-coder"
 - **Languages**: Python, JavaScript, TypeScript. Python resolution is the most
   complete (star imports, re-exports, aliases); JS/TS resolves relative specifiers
   and `require`, but not path aliases from `tsconfig.json`.
-- **Dynamic dispatch**: calls through variables, registries or `getattr` are not
-  resolved. Unresolvable calls are kept as external references rather than guessed.
+- **Dynamic dispatch**: reading the code alone, calls through operators,
+  registries or `getattr` are not resolved; run `observe` to record them. A call
+  through an attribute whose type is unknown is linked by the attribute's name
+  only when the guess is narrow, and is labelled `inferred`. Other unresolvable
+  calls are kept as external references.
+- **observe** is Python only, and profiles only each process's main thread.
+- **Inferred links** are not re-checked on incremental runs, so after many edits
+  a few can differ from a fresh build (77 of Django's edges in one replay);
+  `index --rebuild` clears them.
 - **Type edges** come from annotations. Unannotated code yields no `ACCEPTS` or
   `RETURNS` edges.
 - **Summaries are generated text.** They are a map legend, not a specification;
   `get_source` is one call away.
 - **Large files are skipped:** anything over 2 MB (`REPO_INSIGHT_MAX_FILE_BYTES`)
   or named `*.min.*`. The index report names what it skipped.
-- **Size on large repositories:** Django indexes in about 20 s into a map file of
-  roughly 180 MB; sympy's is about 270 MB. See `docs/hardening.md`.
+- **Size on large repositories:** Django indexes in about 20 s without embeddings
+  (about 7 minutes with them, on 16 cores) into a map file of roughly 180 MB;
+  sympy's is about 270 MB. See `docs/hardening.md`.
+- **Migrations** (`*/migrations/*.py`) are not indexed.
 
 ## Development
 
 ```bash
-pytest                      # 757 tests, ~25s, no network, never spends money
+pytest                      # 924 tests, ~50s, no network, never spends money
 pytest -m scale             # timing and memory budgets on generated repositories
 pytest -m slow              # a real local model run (needs Ollama or llama.cpp)
 pytest -m llm               # a real hosted-API run (needs credentials, costs cents)
