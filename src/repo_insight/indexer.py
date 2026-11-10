@@ -60,6 +60,7 @@ class IndexReport:
     files_removed: int = 0
     nodes: int = 0
     edges: int = 0
+    derived_links: int = 0              # INITS and DISPATCHES, from the whole map
     edge_kinds: dict[str, int] = field(default_factory=dict)
     parse_errors: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)      # oversized or minified, with why
@@ -474,6 +475,7 @@ def index_repository(
 
         report.nodes = store.upsert_nodes(nodes.values())
         report.edges = store.upsert_edges(edges.values())
+        report.derived_links = derive_dispatch_links(store)
         store.put_flow_sites(sites)
         _write_outlines(store, nodes, sites, flow_snapshot)
         report.summaries_kept = store.restore_summaries(summary_snapshot)
@@ -741,6 +743,69 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
 
 
 _DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+
+
+# Never dispatched to through a base class: a constructor runs its own class's.
+_NOT_DISPATCHED = {"__init__", "__new__", "__init_subclass__", "__class_getitem__"}
+
+
+def derive_dispatch_links(store: GraphStore) -> int:
+    """Links reading the code line by line misses, derived from the whole map.
+
+    INITS     caller -> X.__init__ for every call of class X (its own __init__, else
+              the nearest first-party base's). Certain: calling a class runs it.
+    DISPATCHES Base.m -> Child.m for every method that overrides one in a first-party
+              base (the nearest). A call to Base.m may run Child.m, so Child.m's
+              callers include Base.m's: stored resolved=0, shown as inferred.
+
+    Both are recomputed from the stored classes, bases and methods on every index,
+    so they cannot go stale when a base class in another file changes. Followed when
+    looking for callers and tests, not when following what a function calls.
+    Returns how many were stored."""
+    conn = store.conn
+    conn.execute("DELETE FROM edges WHERE kind IN ('INITS', 'DISPATCHES')")
+    classes = {row[0]: row[1] for row in conn.execute("SELECT id, file_path FROM nodes WHERE kind = 'class'")}
+    methods: dict[str, set[str]] = {}
+    for (node_id,) in conn.execute("SELECT id FROM nodes WHERE kind = 'function'"):
+        owner, _, name = node_id.rpartition(".")
+        if owner in classes:
+            methods.setdefault(owner, set()).add(name)
+    bases: dict[str, list[str]] = {}
+    for src, dst in conn.execute("SELECT src, dst FROM edges WHERE kind = 'INHERITS' AND external = 0"):
+        if dst in classes and src != dst:
+            bases.setdefault(src, []).append(dst)
+
+    def nearest(cls: str, name: str, include_self: bool) -> Optional[str]:
+        queue, seen = ([cls] if include_self else list(bases.get(cls, ()))), {cls} if not include_self else set()
+        while queue:
+            current = queue.pop(0)
+            if current in seen:
+                continue
+            seen.add(current)
+            if name in methods.get(current, ()):
+                return current
+            queue.extend(bases.get(current, ()))
+        return None
+
+    rows = []
+    for src, dst, file_path, line in conn.execute(
+            "SELECT src, dst, file_path, line FROM edges WHERE kind = 'CALLS' AND external = 0"):
+        if dst in classes:
+            owner = nearest(dst, "__init__", include_self=True)
+            if owner and f"{owner}.__init__" != src:
+                rows.append((src, f"{owner}.__init__", "INITS", file_path, line, 1, file_path))
+    for cls, names in methods.items():
+        if cls not in bases:
+            continue
+        for name in names - _NOT_DISPATCHED:
+            base = nearest(cls, name, include_self=False)
+            if base:
+                rows.append((f"{base}.{name}", f"{cls}.{name}", "DISPATCHES", classes[cls], 0, 0, None))
+    conn.executemany(
+        "INSERT OR IGNORE INTO edges (src, dst, kind, file_path, line, count, resolved, external, detail) "
+        "VALUES (?, ?, ?, ?, ?, 1, ?, 0, NULL)",
+        [(src, dst, kind, fp, line, resolved) for src, dst, kind, fp, line, resolved, _ in rows])
+    return len(rows)
 
 
 def _note_raw(edge: Edge, raw: str) -> None:

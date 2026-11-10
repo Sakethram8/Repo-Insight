@@ -263,6 +263,8 @@ class Edge:
         running, nowhere in the code's text)."""
         if not self.static:
             return "observed"
+        if self.kind == "REFERS" and not self.observed:
+            return "inferred"                  # used as a value: maybe called, maybe not
         if not self.resolved and not self.external:
             return "inferred"
         return "code"

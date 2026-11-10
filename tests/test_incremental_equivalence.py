@@ -246,3 +246,13 @@ def test_a_package_of_test_models_keeps_its_star_exports_when_one_module_changes
                 Tag.objects.all()
         """},
     ])
+
+
+def test_a_base_method_added_elsewhere_creates_the_override_link(tmp_path):
+    _replay(tmp_path, [
+        {"pkg/__init__.py": "",
+         "pkg/base.py": "class Base:\n    pass\n",
+         "pkg/child.py": "from pkg.base import Base\n\nclass Child(Base):\n    def run(self):\n        return 1\n"},
+        {"pkg/base.py": "class Base:\n    def run(self):\n        return 0\n"},
+        {"pkg/base.py": "class Base:\n    pass\n"},
+    ])

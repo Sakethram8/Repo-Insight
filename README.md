@@ -211,9 +211,19 @@ what in it is most used. LLM or agent-written summaries replace these later.
 | `RETURNS` | an in-repo type flows out |
 | `RAISES` | an in-repo exception escapes |
 | `DEPENDS_ON` | folder → sibling folder, weighted by the imports and calls between them |
+| `INITS` | caller → the `__init__` that calling a class runs (its own or the nearest base's) |
+| `DISPATCHES` | base method → an override that a call to it may run (shown as `inferred`) |
 
 `READS` through `RAISES` are the data-flow layer — what a call graph alone
 cannot tell you.
+
+`INITS` and `DISPATCHES` are derived from the whole map after every index, so a
+change to a base class in another file updates them. Looking for what depends on a
+function follows them, and references to it (`REFERS`: a callback, a registered
+view, shown as `inferred`); `walk` does not. On Django they give 75% of the
+functions the test suite runs a caller in the map without running anything (42%
+from calls alone). Seen running, judged where both ends ran: calls 84%, `INITS`
+78%, `DISPATCHES` 67%, references 23%, which is why the last two are labelled.
 
 **Logic flow.** A call graph says `login` calls `query`; it can't say *when*.
 Every call, state write, raise and conditional return inside a function is also
@@ -540,10 +550,11 @@ model = "qwen2.5-coder"
   complete (star imports, re-exports, aliases); JS/TS resolves relative specifiers
   and `require`, but not path aliases from `tsconfig.json`.
 - **Dynamic dispatch**: reading the code alone, calls through operators,
-  registries or `getattr` are not resolved; run `observe` to record them. A call
-  through an attribute whose type is unknown is linked by the attribute's name
-  only when the guess is narrow, and is labelled `inferred`. Other unresolvable
-  calls are kept as external references.
+  registries or `getattr` are not resolved; run `observe` to record them. Overrides
+  and constructors are linked (`DISPATCHES`, `INITS`); a call through an attribute
+  whose type is unknown is linked by the attribute's name only when the guess is
+  narrow, and is labelled `inferred`. Other unresolvable calls are kept as external
+  references.
 - **observe** is Python only, and profiles only each process's main thread.
 - **Type edges** come from annotations. Unannotated code yields no `ACCEPTS` or
   `RETURNS` edges.

@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 # Traversals follow control flow by default; data-flow edges are opt-in so a
 # blast radius does not silently include everything sharing a type.
 DEFAULT_TRAVERSAL_KINDS = ("CALLS",)
+# Looking for what depends on a function also follows a constructor call to __init__
+# (INITS), a call to a base method that an override may answer (DISPATCHES) and a
+# function used as a value (REFERS: a callback, a registered view).
+CALLER_KINDS = ("CALLS", "INITS", "DISPATCHES", "REFERS")
 
 
 _TRUST = {"code": 2, "observed": 1, "inferred": 0}
@@ -155,7 +159,7 @@ class CodeGraph:
     # -- traversals ---------------------------------------------------------
 
     def blast_radius(self, node_id: str, max_depth: int = 3,
-                     kinds: Iterable[str] = DEFAULT_TRAVERSAL_KINDS) -> list[Hit]:
+                     kinds: Iterable[str] = CALLER_KINDS) -> list[Hit]:
         """Everything that transitively reaches *node_id* — what breaks if it changes."""
         return self._bfs(node_id, self.inc, max_depth, kinds, upstream=True)
 
@@ -176,7 +180,7 @@ class CodeGraph:
             nxt: dict[str, float] = defaultdict(float)
             for current, weight in frontier.items():
                 edges = [e for e in self.inc.get(current, [])
-                         if e.kind == "CALLS" and not e.external and e.src != current]
+                         if e.kind in CALLER_KINDS and not e.external and e.src != current]
                 for edge in edges:
                     share = weight / len(edges)
                     if edge.src not in paths:
