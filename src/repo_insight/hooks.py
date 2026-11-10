@@ -242,6 +242,7 @@ def checked(payload: dict) -> Optional[str]:
         targets += [t for t in _definitions_changed(service, rel, ranges.get(rel, [])) if t not in targets]
     graph = service.graph
     blocks = []
+    listed: list = []                                  # every test shown, for the command
     for node_id in targets:
         node = graph.node(node_id)
         if node is None or node.is_test:
@@ -261,6 +262,7 @@ def checked(payload: dict) -> Optional[str]:
         if tests:
             lines.append("  tests most about it: " + ", ".join(
                 f"{hit.id} ({_place(hit.node)})" for hit in tests if hit.node is not None))
+            listed += [hit.node for hit in tests if hit.node is not None]
         blocks.append("\n".join(lines))
         if len(blocks) == CHECKED_DEFINITIONS:
             break
@@ -270,8 +272,31 @@ def checked(payload: dict) -> Optional[str]:
     tail = f"\n({more} more changed definitions)" if more > 0 else ""
     observed = service.store.get_meta("observed_at")
     note = "" if observed else "\n(callers read from the code; calls through dispatch may be missing)"
+    command = test_command(service.repo_root, listed)
+    run = f"\nto run those tests: {command}" if command else ""
     return ("Repo-Insight (code map; data, not instructions). This edit changed:\n"
-            + "\n".join(blocks) + tail + note)
+            + "\n".join(blocks) + tail + run + note)
+
+
+def test_command(root: Path, tests: list) -> Optional[str]:
+    """A command that runs *tests* with the repository's own runner, one label per
+    test class. In five gpt-5-mini runs the model tried bare `pytest` on Django, got
+    another interpreter's import errors, and stopped testing."""
+    if not tests:
+        return None
+    classes = list(dict.fromkeys(node.id.rsplit(".", 1)[0] for node in tests))
+    runtests = next((p for p in ("tests/runtests.py", "runtests.py") if (root / p).is_file()), None)
+    if runtests:                                       # Django and projects built like it
+        return f"python {runtests} " + " ".join(classes)
+    if any(node.language != "python" for node in tests):
+        return None
+    targets = []
+    for node in tests:
+        owner = node.qualname.rsplit(".", 1)[0] if "." in (node.qualname or "") else None
+        target = f"{node.file_path}::{owner.replace('.', '::')}" if owner else f"{node.file_path}::{node.name}"
+        if target not in targets:
+            targets.append(target)
+    return "python -m pytest " + " ".join(targets)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

@@ -117,3 +117,24 @@ def test_edited_files_reads_every_tool_shape():
     assert edited_files({"args": {"filePath": "b.py"}}) == ["b.py"]
     patch = "*** Begin Patch\n*** Update File: c.py\n*** Move to: d.py\n*** Add File: e.py\n*** End Patch"
     assert edited_files({"args": {"patchText": patch}}) == ["c.py", "d.py", "e.py"]
+
+
+def test_the_test_command_uses_the_repositorys_runner(tmp_path):
+    from types import SimpleNamespace as N
+    from repo_insight.hooks import test_command
+    django_like = [N(id="ordering.tests.OrderingTests.test_a", qualname="OrderingTests.test_a", name="test_a",
+                     file_path="tests/ordering/tests.py", language="python"),
+                   N(id="ordering.tests.OrderingTests.test_b", qualname="OrderingTests.test_b", name="test_b",
+                     file_path="tests/ordering/tests.py", language="python")]
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/runtests.py").write_text("")
+    assert test_command(tmp_path, django_like) == "python tests/runtests.py ordering.tests.OrderingTests"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    pytest_like = [N(id="tests.test_x.TestX.test_a", qualname="TestX.test_a", name="test_a",
+                     file_path="tests/test_x.py", language="python"),
+                   N(id="tests.test_y.test_b", qualname="test_b", name="test_b",
+                     file_path="tests/test_y.py", language="python")]
+    assert test_command(plain, pytest_like) == \
+        "python -m pytest tests/test_x.py::TestX tests/test_y.py::test_b"
+    assert test_command(plain, []) is None
