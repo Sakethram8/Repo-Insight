@@ -129,3 +129,125 @@ def test_a_link_guessed_from_an_attribute_name_is_labelled_inferred(tmp_path, mo
         assert edges[("app.page", "app.Engine.render")] == 0          # view.engine: by name only
         callers = {h.id: h.link for h in CodeGraph(store).blast_radius("app.Engine.render", max_depth=1)}
         assert callers == {"app.View.show": "code", "app.page": "inferred"}
+
+
+THREADED = {
+    "app/__init__.py": "",
+    "app/work.py": """
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        def leaf(x):
+            return x + 1
+
+        def in_thread():
+            return leaf(1)
+
+        def in_pool(x):
+            return leaf(x)
+
+        def main():
+            for _ in range(2):                    # thread idents get reused
+                t = threading.Thread(target=in_thread)
+                t.start()
+                t.join()
+            with ThreadPoolExecutor(2) as ex:
+                list(ex.map(in_pool, [1, 2]))
+    """,
+    "run.py": "from app.work import main\nmain()\n",
+}
+
+# Before 3.12 a profiler sees only its own thread; set REPO_INSIGHT_TEST_PYTHONS to
+# older interpreters (colon-separated) to check those too.
+import os as _os
+PYTHONS = [sys.executable] + [p for p in _os.environ.get("REPO_INSIGHT_TEST_PYTHONS", "").split(":") if p]
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize("python", PYTHONS)
+def test_calls_in_threads_are_seen(tmp_path, monkeypatch, python):
+    monkeypatch.setenv("REPO_INSIGHT_EMBED_BACKEND", "none")
+    repo = write(tmp_path / "thr", {k: textwrap.dedent(v) for k, v in THREADED.items()})
+    with GraphStore.open(repo) as store:
+        index_repository(repo, store)
+        report = observe(store, [python, "run.py"], cwd=repo)
+        seen = {(src, dst) for src, dst, _ in store.observed_calls()}
+        assert report.returncode == 0 and report.processes == 1
+        assert ("app.work.in_thread", "app.work.leaf") in seen
+        assert ("app.work.in_pool", "app.work.leaf") in seen
+
+
+NODE_APP = {
+    "package.json": '{"name": "shopjs", "version": "1.0.0"}\n',
+    "lib/pricing.js": """
+        function slowSum(items) {
+          let total = 0;
+          for (let i = 0; i < 2000000; i++) { total += items[i % items.length]; }
+          return total;
+        }
+
+        const handlers = { total: (items) => slowSum(items) };
+
+        function dispatch(name, items) {
+          return handlers[name](items);
+        }
+
+        class Basket {
+          constructor(items) { this.items = items; }
+          price() { return dispatch("total", this.items); }
+        }
+
+        module.exports = { Basket, dispatch, slowSum };
+    """,
+    "run.js": """
+        const { Basket } = require("./lib/pricing");
+        for (let n = 0; n < 20; n++) { new Basket([1, 2, 3]).price(); }
+    """,
+}
+
+
+def _node():
+    import shutil
+    from pathlib import Path
+    found = shutil.which("node")
+    tool = Path.home() / ".cache/repo-insight/tools/node-v22.11.0-linux-x64/bin/node"
+    return found or (str(tool) if tool.exists() else None)
+
+
+@_pytest.mark.skipif(_node() is None, reason="node is not installed")
+def test_observe_records_calls_in_node(tmp_path, monkeypatch):
+    _pytest.importorskip("tree_sitter_javascript")
+    monkeypatch.setenv("REPO_INSIGHT_EMBED_BACKEND", "none")
+    repo = write(tmp_path / "js", {k: textwrap.dedent(v) for k, v in NODE_APP.items()})
+    with GraphStore.open(repo) as store:
+        index_repository(repo, store)
+        report = observe(store, [_node(), "run.js"], cwd=repo)
+        assert report.returncode == 0 and report.processes == 1
+        seen = {(src, dst) for src, dst, _ in store.observed_calls()}
+        ids = {r["id"] for r in store.conn.execute("SELECT id FROM nodes WHERE kind = 'function'")}
+        dispatch = next(i for i in ids if i.endswith(".dispatch"))
+        slow = next(i for i in ids if i.endswith(".slowSum"))
+        # handlers[name](items): a call through a table, invisible in the text; the
+        # arrow function inside the table maps to the code around it.
+        assert any(dst == slow for src, dst in seen), seen
+        assert any(src.endswith("Basket.price") and dst == dispatch for src, dst in seen), seen
+
+
+def test_a_frame_the_map_lacks_is_stepped_over(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPO_INSIGHT_EMBED_BACKEND", "none")
+    repo = write(tmp_path / "lam", {"app/__init__.py": "", "app/table.py": textwrap.dedent("""
+        def save(x):
+            return x
+
+        HANDLERS = {"save": lambda x: save(x)}
+
+        def handle(name, x):
+            return HANDLERS[name](x)
+    """), "run.py": "from app.table import handle\nhandle('save', 1)\n"})
+    with GraphStore.open(repo) as store:
+        index_repository(repo, store)
+        observe(store, [sys.executable, "run.py"], cwd=repo)
+        seen = {(src, dst) for src, dst, _ in store.observed_calls()}
+        assert ("app.table.handle", "app.table.save") in seen, seen

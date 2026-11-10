@@ -395,11 +395,20 @@ Run your tests once under `observe` and the map records every call they made:
 repo-insight observe -- python -m pytest -x        # any command that runs Python
 ```
 
-Every Python process the command starts is profiled (cProfile; forked workers too),
-and each caller -> callee is stored in the map, labelled `observed`. It survives
-re-indexing and is replaced by the next `observe`. Nothing leaves the machine and
-only your own command runs. Python only, for now; threads other than each process's
-main thread are not profiled.
+Every Python process the command starts is profiled (cProfile; forked workers and
+threads too, on any Python 3.10+), and so is every Node process (V8's sampling
+profiler, preloaded through `NODE_OPTIONS`: JavaScript, and TypeScript run on node).
+Each caller -> callee is stored in the map, labelled `observed`. A frame the map has
+no node for (a lambda or arrow function in a handler table) is stepped over, so its
+caller is linked to its callee. It survives re-indexing and is replaced by the next
+`observe`. Nothing leaves the machine and only your own command runs.
+
+```bash
+repo-insight observe -- npx vitest run             # Node: sampled every 50 us
+```
+
+Node's profile is sampled, so a call shorter than the interval can be missed; what is
+recorded did run. Node support is tested on a small project, not yet on a large one.
 
 Every link an agent sees says how the map knows it: from the code, `observed`, or
 `inferred` (a guess from an attribute's name, right about 84% of the time on Django).
@@ -555,7 +564,8 @@ model = "qwen2.5-coder"
   whose type is unknown is linked by the attribute's name only when the guess is
   narrow, and is labelled `inferred`. Other unresolvable calls are kept as external
   references.
-- **observe** is Python only, and profiles only each process's main thread.
+- **observe** covers Python and Node; Node's calls are sampled, and its worker
+  threads are not.
 - **Type edges** come from annotations. Unannotated code yields no `ACCEPTS` or
   `RETURNS` edges.
 - **Summaries are generated text.** They are a map legend, not a specification;
