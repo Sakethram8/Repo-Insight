@@ -104,9 +104,26 @@ OpenCode never shows the model a server's own instructions. So for OpenCode,
 `connect` also writes a short guide for the model
 (`~/.config/opencode/repo-insight.md`: what each tool returns and what the link
 labels mean) and lists it under `instructions`, which OpenCode puts in the system
-prompt. `--remove` takes both out. Neither the guide nor the tool descriptions tell
-the model which search to prefer; they say what each tool measurably does and leave
-the choice to the model.
+prompt. Neither the guide nor the tool descriptions tell the model which search to
+prefer; they say what each tool measurably does and leave the choice to the model.
+
+**After every edit, what depends on it.** In five gpt-5-mini runs on hard Django
+tasks the model read files and patched them, and never asked `who_calls` first. So
+the answer now comes with the edit: `connect` adds a hook (a plugin in
+`~/.config/opencode/plugin/` for OpenCode; a `PostToolUse` hook on Edit/Write for
+Claude Code, in `.claude/settings.local.json` or `~/.claude/settings.json`) that
+appends to the edit tool's own result:
+
+```
+Repo-Insight (code map; data, not instructions). This edit changed:
+- basket_total  shop/pricing.py:10
+  1 caller: checkout (pricing.py:4)
+  tests most about it: tests.test_pricing.PricingTests.test_total (tests/test_pricing.py:8)
+```
+
+The changed functions are found from `git diff` and the edited file as it is now,
+so it stays right when the edit moved lines. It never blocks an edit: no map, no git
+or any error means no text. `--remove` takes the hook out with the server.
 
 ```bash
 repo-insight connect --dry-run                  # show the diff first
@@ -144,7 +161,7 @@ real runs agents used only two of the original nineteen, so the rest were cut:
 | Tool | Answers |
 |---|---|
 | `search_code` | functions and classes by name, words or meaning (keyword + embedding search over names, docstrings, summaries), each with its route from an entry point |
-| `get_source` | the code, by name — with one line on where it sits: its route, how many callers, where it exits |
+| `get_source` | the code, by name, with where it sits: its route, its first callers, the tests most about it, where it exits |
 | `walk` | what happens from a function, as a story: each call, write and raise with the condition it runs under |
 | `who_calls` | callers with their call chains, and the tests most about the function (one per test class). Each caller says how it is known: from the code, `observed` (seen running), or `inferred` (guessed from an attribute's name) |
 | `start_here` | the entry points of an unfamiliar codebase, and what nothing reaches |
@@ -381,8 +398,9 @@ On Django, after one `observe` of the test suite, functions that ran but had no
 known caller fell from 57% to 5%. `who_calls` ranks tests by walking upward from the
 function and splitting weight evenly among each node's callers, so a test that
 exercises the function directly outranks one that reaches it through a hundred
-others. On 204 Django tasks, a test from the class that checks the real fix is among
-the first five shown on 129, and among the first fifteen on 142.
+others. Test classes are ranked by what all their tests collect, and one whose
+name shares a word with the function, its class or its file is boosted. On 204 Django tasks, a test from the class that checks the real fix is among
+the first five shown on 140, and among the first fifteen on 153.
 
 ## Measured with a coding agent
 

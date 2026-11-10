@@ -13,7 +13,11 @@ import shlex
 from pathlib import Path
 from typing import Optional
 
-from .base import PROJECT, SERVER_NAME, USER, FileConnector, JsonServers, Outcome, ServerSpec, same_entry
+from .base import (PROJECT, SERVER_NAME, USER, FileConnector, JsonServers, Outcome, ServerSpec, Unwritable,
+                   _write, same_entry)
+
+HOOK_MARK = "repo_insight.hooks checked"
+EDIT_TOOLS = "Edit|Write|MultiEdit"
 
 
 class ClaudeCode(FileConnector):
@@ -39,8 +43,72 @@ class ClaudeCode(FileConnector):
 
     # -- user scope: through the CLI ------------------------------------------
 
+    # -- the after-edit hook: callers and tests of what an edit changed ---------
+
+    def settings_path(self, scope: str, repo_root: Path) -> Path:
+        # Project scope: the local settings file, which Claude Code keeps out of git,
+        # because the hook names this machine's interpreter.
+        if scope == PROJECT:
+            return repo_root / ".claude" / "settings.local.json"
+        return self.host.home / ".claude" / "settings.json"
+
+    def _set_hook(self, spec: ServerSpec, scope: str, repo_root: Path, dry_run: bool,
+                  remove: bool = False) -> Optional[str]:
+        path = self.settings_path(scope, repo_root)
+        original = path.read_text() if path.exists() else ""
+        try:
+            doc = JsonServers().parse(original) if original.strip() else {}
+        except Unwritable:
+            return None if remove else f"{path} has comments; the after-edit hook was not added"
+        hooks = doc.setdefault("hooks", {}) if isinstance(doc.get("hooks", {}), dict) else None
+        if hooks is None:
+            return None
+        groups = [g for g in hooks.get("PostToolUse", []) if isinstance(g, dict)]
+        kept = [g for g in groups
+                if not any(HOOK_MARK in str(h.get("command", "")) for h in g.get("hooks", []) if isinstance(h, dict))]
+        command = " ".join([json.dumps(spec.command), "-m", HOOK_MARK.replace(" checked", ""), "checked"])
+        if not remove:
+            kept.append({"matcher": EDIT_TOOLS, "hooks": [{"type": "command", "command": command, "timeout": 30}]})
+        if kept == groups:
+            return None
+        if kept:
+            hooks["PostToolUse"] = kept
+        else:
+            hooks.pop("PostToolUse", None)
+            if not hooks:
+                doc.pop("hooks", None)
+        if not dry_run:
+            if doc:
+                _write(path, original, json.dumps(doc, indent=2) + "\n")
+            elif path.exists():
+                path.unlink()
+        return (f"after-edit hook removed from {path}" if remove
+                else f"after each edit, callers and tests of what changed: {path}")
+
     def install(self, spec: ServerSpec, scope: str, repo_root: Path,
                 dry_run: bool = False) -> Outcome:
+        outcome = self._install_server(spec, scope, repo_root, dry_run)
+        if outcome.ok and outcome.action != "manual":
+            note = self._set_hook(self.spec_for(spec, scope, repo_root)[0] if scope == USER else spec,
+                                  scope, repo_root, dry_run)
+            if note:
+                outcome.notes.append(note)
+                if outcome.action == "unchanged":
+                    outcome.action = "updated"
+        return outcome
+
+    def remove(self, scope: str, repo_root: Path, dry_run: bool = False,
+               name: str = SERVER_NAME) -> Outcome:
+        outcome = self._remove_server(scope, repo_root, dry_run, name)
+        note = self._set_hook(ServerSpec.local(), scope, repo_root, dry_run, remove=True)
+        if note:
+            outcome.notes.append(note)
+            if outcome.action == "absent":
+                outcome.action = "removed"
+        return outcome
+
+    def _install_server(self, spec: ServerSpec, scope: str, repo_root: Path,
+                        dry_run: bool = False) -> Outcome:
         if scope == PROJECT:
             return super().install(spec, scope, repo_root, dry_run)
         self._check_scope(scope)
@@ -74,8 +142,8 @@ class ClaudeCode(FileConnector):
             outcome.notes.append((result.stderr or result.stdout).strip())
         return outcome
 
-    def remove(self, scope: str, repo_root: Path, dry_run: bool = False,
-               name: str = SERVER_NAME) -> Outcome:
+    def _remove_server(self, scope: str, repo_root: Path, dry_run: bool = False,
+                       name: str = SERVER_NAME) -> Outcome:
         if scope == PROJECT:
             return super().remove(scope, repo_root, dry_run, name)
         self._check_scope(scope)

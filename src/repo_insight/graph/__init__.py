@@ -13,6 +13,7 @@ from build_filter" is far less useful than "build_filter → get_queryset → ge
 from __future__ import annotations
 
 import logging
+import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
@@ -28,6 +29,21 @@ DEFAULT_TRAVERSAL_KINDS = ("CALLS",)
 
 
 _TRUST = {"code": 2, "observed": 1, "inferred": 0}
+
+
+NAME_BOOST = 3          # tests_reaching: class weight x (1 + 3 x shared words)
+
+
+def _words(text: str) -> set[str]:
+    """Lower-case words of an identifier or path, split at case changes and punctuation."""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    out = set()
+    for word in re.split(r"[^A-Za-z0-9]+", text.lower()):
+        if len(word) > 2:
+            out.add(word)
+            if word.endswith("s"):
+                out.add(word[:-1])
+    return out
 
 
 def _weaker(a: str, b: str) -> str:
@@ -73,6 +89,7 @@ class CodeGraph:
         self.inc: dict[str, list[Edge]] = defaultdict(list)
         self._node_cache: dict[str, Optional[Node]] = {}
         self._module_graph: Optional[dict] = None
+        self._common: Optional[set[str]] = None
         self.edge_count = 0
         self._load()
 
@@ -149,7 +166,7 @@ class CodeGraph:
         the caller's callers, and tests collect what reaches them. A test that gets
         here through a narrow path ranks above one that gets here through a hub every
         test passes. On 204 Django tasks (map + observed calls), a test of the fix's
-        test class was among the first 5 shown 129 times, against 109 nearest-first."""
+        test class is among the first 5 shown 138 times (nearest-first: 109)."""
         tests = {}
         mass: dict[str, float] = defaultdict(float)
         frontier = {node_id: 1.0}
@@ -172,17 +189,46 @@ class CodeGraph:
                     else:
                         nxt[edge.src] += share
             frontier = nxt
-        hits, classes = [], set()
-        for test_id in sorted(mass, key=lambda t: -mass[t]):
-            owner = test_id.rsplit(".", 1)[0]
-            if owner in classes:
-                continue
-            classes.add(owner)
+        # A test class is ranked by what all its tests collect: a class with many tests
+        # that each reach the function a little (OrderingTests for find_ordering_name) is
+        # about it. Behind a hub the walk leaves many classes near-equal, so a class whose
+        # module or name shares a word with the function's name, class or file comes first.
+        # On 204 Django tasks, fix-class test first: 85 -> 104; top 15: 142 -> 153.
+        own = self._name_words(node_id)
+        by_class: dict[str, list[str]] = defaultdict(list)
+        for test_id in mass:
+            by_class[test_id.rsplit(".", 1)[0]].append(test_id)
+        score = {owner: sum(mass[t] for t in members) * (1 + NAME_BOOST * len(own & self._test_words(members[0])))
+                 for owner, members in by_class.items()}
+        hits = []
+        for owner in sorted(score, key=lambda o: (-score[o], o))[:limit]:
+            test_id = max(by_class[owner], key=lambda t: (mass[t], t))
             hits.append(Hit(id=test_id, distance=len(paths[test_id]) - 1, path=paths[test_id],
                             node=tests[test_id], link=links[test_id]))
-            if len(hits) >= limit:
-                break
         return hits
+
+    def _name_words(self, node_id: str) -> set[str]:
+        node = self.node(node_id)
+        if node is None:
+            return set()
+        path = node.file_path.split("/", 1)[-1]          # not the top package: every file has it
+        return (_words(node.qualname or node_id) | _words(path)) - self._common_test_words()
+
+    def _test_words(self, test_id: str) -> set[str]:
+        owner = test_id.rsplit(".", 1)[0]                 # module and class, not the test's own name
+        return _words(owner) - self._common_test_words()
+
+    def _common_test_words(self) -> set[str]:
+        """Words in more than 5% of test classes ("test", "tests", "case", the package's name)."""
+        if self._common is None:
+            owners = {row[0].rsplit(".", 1)[0] for row in self.store.conn.execute(
+                "SELECT id FROM nodes WHERE is_test = 1 AND kind = 'function'")}
+            counts: dict[str, int] = defaultdict(int)
+            for owner in owners:
+                for word in _words(owner):
+                    counts[word] += 1
+            self._common = {w for w, c in counts.items() if c > 0.05 * max(len(owners), 1)}
+        return self._common
 
     def impact_radius(self, node_id: str, max_depth: int = 3,
                       kinds: Iterable[str] = DEFAULT_TRAVERSAL_KINDS) -> list[Hit]:

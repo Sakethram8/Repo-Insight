@@ -60,3 +60,60 @@ def test_no_map_or_bad_input_means_silence_not_failure(tmp_path):
     done = subprocess.run([sys.executable, "-m", "repo_insight.hooks", "annotate"], input="not json",
                           capture_output=True, text=True, timeout=60)
     assert done.returncode == 0 and not done.stdout.strip()
+
+
+def _git(root, *args):
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True,
+                   env={"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                        "GIT_COMMITTER_EMAIL": "t@t", "PATH": "/usr/bin:/bin"})
+
+
+@pytest.fixture
+def committed(repo):
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    return repo
+
+
+def test_an_edit_shows_the_callers_of_what_it_changed(committed):
+    pricing = committed / "shop" / "pricing.py"
+    # Lines above the change shift, so the map's line numbers are stale: matching is by name.
+    pricing.write_text(pricing.read_text()
+                       .replace("from shop.notify import Notifier\n", "from shop.notify import Notifier\n\n\n# note\n")
+                       .replace("return _round(sum(prices))", "return _round(sum(prices), 3)"))
+    patch = "*** Begin Patch\n*** Update File: shop/pricing.py\n@@\n-x\n+y\n*** End Patch"
+    out = hook("checked", {"cwd": str(committed), "tool_name": "apply_patch",
+                           "tool_input": {"patchText": patch}})
+    context = out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert "- basket_total  shop/pricing.py:" in context
+    assert "1 caller: checkout (pricing.py:" in context
+    assert "not instructions" in context
+    assert "_round" not in context.split("caller")[0]          # unchanged definitions are not named
+
+
+def test_an_edit_outside_the_map_or_unchanged_says_nothing(committed):
+    for payload in ({"cwd": str(committed), "tool_name": "Edit", "tool_input": {"file_path": "shop/pricing.py"}},
+                    {"cwd": str(committed), "tool_name": "Write", "tool_input": {"file_path": "/elsewhere/x.py"}},
+                    {"cwd": "/", "tool_name": "Edit", "tool_input": {"file_path": "x.py"}}):
+        assert hook("checked", payload) is None
+
+
+def test_plain_output_for_plugins(committed):
+    cli = committed / "shop" / "cli.py"
+    cli.write_text(cli.read_text().replace("return read_file(path)", "return read_file(path).strip()"))
+    done = subprocess.run([sys.executable, "-m", "repo_insight.hooks", "checked", "--plain"],
+                          input=json.dumps({"cwd": str(committed), "tool_name": "edit",
+                                            "args": {"filePath": str(cli)}}),
+                          capture_output=True, text=True, timeout=60)
+    assert done.stdout.startswith("Repo-Insight (code map") and "- load  shop/cli.py:" in done.stdout
+    assert "1 caller: main (cli.py:" in done.stdout
+
+
+def test_edited_files_reads_every_tool_shape():
+    from repo_insight.hooks import edited_files
+    assert edited_files({"tool_input": {"file_path": "a.py"}}) == ["a.py"]
+    assert edited_files({"args": {"filePath": "b.py"}}) == ["b.py"]
+    patch = "*** Begin Patch\n*** Update File: c.py\n*** Move to: d.py\n*** Add File: e.py\n*** End Patch"
+    assert edited_files({"args": {"patchText": patch}}) == ["c.py", "d.py", "e.py"]

@@ -282,8 +282,33 @@ class TestClaudeUserScope:
         write(home / ".claude.json", json.dumps({"mcpServers": {"repo-insight": {
             "type": "stdio", "command": PYTHON, "args": ["-m", "repo_insight.mcp"], "env": {}}}}))
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
+        ClaudeCode(host).install(spec, USER, repo)            # adds the after-edit hook
         assert ClaudeCode(host).install(spec, USER, repo).action == "unchanged"
         assert host.commands == []
+
+    def test_the_after_edit_hook_is_added_once_and_removed(self, home, repo, spec):
+        host = FakeHost(home, binaries={"claude": "/bin/claude"})
+        write(home / ".claude/settings.json", json.dumps({"model": "opus", "hooks": {"PostToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]}]}}))
+        ClaudeCode(host).install(spec, USER, repo)
+        ClaudeCode(host).install(spec, USER, repo)
+        settings = json.loads((home / ".claude/settings.json").read_text())
+        groups = settings["hooks"]["PostToolUse"]
+        assert settings["model"] == "opus" and groups[0]["hooks"][0]["command"] == "mine"
+        ours = [g for g in groups if "repo_insight.hooks checked" in g["hooks"][0]["command"]]
+        assert len(ours) == 1 and ours[0]["matcher"] == "Edit|Write|MultiEdit"
+        ClaudeCode(host).remove(USER, repo)
+        settings = json.loads((home / ".claude/settings.json").read_text())
+        assert settings["hooks"]["PostToolUse"] == groups[:1]
+
+    def test_project_scope_puts_the_hook_in_local_settings(self, home, repo, spec):
+        host = FakeHost(home, binaries={"claude": "/bin/claude"})
+        ClaudeCode(host).install(spec, PROJECT, repo)
+        local = json.loads((repo / ".claude/settings.local.json").read_text())
+        assert "repo_insight.hooks checked" in local["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        assert not (repo / ".claude/settings.json").exists()
+        ClaudeCode(host).remove(PROJECT, repo)
+        assert not (repo / ".claude/settings.local.json").exists()
 
     def test_dry_run_runs_nothing(self, home, repo, spec):
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
@@ -407,7 +432,14 @@ class TestOpenCode:
         assert oc.remove(USER, repo).action == "removed"
         config = json.loads(path.read_text())
         assert config == {"instructions": ["a.md"], "mcp": {}}
-        assert not oc.guide_path.exists()
+        assert not oc.guide_path.exists() and not oc.plugin_path.exists()
+
+    def test_writes_the_after_edit_plugin(self, home, repo, spec):
+        oc = self.connector(home)
+        oc.install(spec, USER, repo)
+        plugin = (home / ".config/opencode/plugin/repo-insight.js").read_text()
+        assert '"tool.execute.after"' in plugin and json.dumps(PYTHON) in plugin
+        assert "repo_insight.hooks" in plugin and "checked" in plugin
 
     def test_a_commented_jsonc_gets_a_snippet_not_a_rewrite(self, home, repo, spec):
         path = write(home / ".config/opencode/opencode.jsonc", '{\n  // mine\n  "model": "a/b"\n}\n')
@@ -419,7 +451,7 @@ class TestOpenCode:
     def test_dry_run_writes_nothing(self, home, repo, spec):
         oc = self.connector(home)
         assert oc.install(spec, USER, repo, dry_run=True).action == "created"
-        assert not oc.config_dir.exists()
+        assert not oc.config_dir.exists() and not oc.plugin_path.exists()
 
     def test_no_project_scope(self, home, repo, spec):
         with pytest.raises(ValueError):

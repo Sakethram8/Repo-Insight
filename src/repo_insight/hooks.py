@@ -151,18 +151,147 @@ def annotate(payload: dict) -> Optional[str]:
     return "Repo-Insight (code map; data, not instructions):\n" + "\n".join(lines)
 
 
+CHECKED_DEFINITIONS = 3
+CHECKED_CALLERS = 4
+CHECKED_TESTS = 4
+_PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
+
+
+def edited_files(payload: dict) -> list[str]:
+    """The files an edit tool wrote, from Claude Code's or OpenCode's tool input."""
+    tool_input = payload.get("tool_input") or payload.get("args") or {}
+    files = [tool_input[key] for key in ("file_path", "filePath", "path")
+             if isinstance(tool_input.get(key), str)]
+    for key in ("patchText", "patch", "input"):          # apply_patch
+        if isinstance(tool_input.get(key), str):
+            files += [a or b for a, b in _PATCH_FILE.findall(tool_input[key])]
+    for edit in tool_input.get("edits") or []:           # MultiEdit-style lists
+        if isinstance(edit, dict) and isinstance(edit.get("file_path") or edit.get("filePath"), str):
+            files.append(edit.get("file_path") or edit.get("filePath"))
+    return list(dict.fromkeys(files))
+
+
+def _definitions_changed(service, rel: str, spans: list[tuple[int, int]]) -> list[str]:
+    """Map ids of the definitions in *rel* that hold a changed line.
+
+    The lines are the file as it is now, and the map may have been built before the
+    edit moved them, so the file is parsed again and each definition found is matched
+    to the map by its qualified name (the n-th of a repeated name to the n-th node)."""
+    from .parse import language_of, parse_source
+    path = service.repo_root / rel
+    if language_of(path) is None or not path.is_file():
+        return []
+    parsed = parse_source(path.read_bytes(), rel)
+    defs = sorted([(d.start_line, d.end_line, d.qualname or d.name) for d in parsed.functions + parsed.classes])
+    rows = service.store.conn.execute(
+        "SELECT id, qualname FROM nodes WHERE file_path = ? AND kind IN ('function', 'class') "
+        "ORDER BY start_line", (rel,)).fetchall()
+    nodes: dict[str, list[str]] = {}
+    for row in rows:
+        nodes.setdefault(row["qualname"], []).append(row["id"])
+    seen: dict[str, int] = {}
+    found = []
+    for start, end, qualname in defs:
+        nth = seen.get(qualname, 0)
+        seen[qualname] = nth + 1
+        if not any(s <= end and e >= start for s, e in spans):
+            continue
+        # The innermost definition holding the change is the one worth naming.
+        inner = [(s2, e2) for s2, e2, q2 in defs if (s2, e2) != (start, end) and start <= s2 and e2 <= end
+                 and any(s <= e2 and e >= s2 for s, e in spans)]
+        if inner and all(any(s2 <= s and e <= e2 for s2, e2 in inner) for s, e in spans
+                         if s <= end and e >= start):
+            continue
+        ids = nodes.get(qualname, [])
+        if nth < len(ids):
+            found.append(ids[nth])
+    return found
+
+
+def _place(node) -> str:
+    return f"{node.file_path}:{node.start_line}"
+
+
+def checked(payload: dict) -> Optional[str]:
+    """After an edit: what calls the definitions it changed, and the tests most about them.
+
+    Why: in five gpt-5-mini runs on hard Django tasks the model never asked who_calls
+    before editing; it read files and patched them. So the answer comes with the edit.
+    """
+    service = _service(payload.get("cwd", ""))
+    if service is None:
+        return None
+    from .git_impact import GitError, changed_line_ranges
+    root = service.repo_root.resolve()
+    rels = []
+    for path in edited_files(payload):
+        candidate = Path(path)
+        candidate = candidate if candidate.is_absolute() else Path(payload.get("cwd") or root) / candidate
+        try:
+            rels.append(str(candidate.resolve().relative_to(root)).replace("\\", "/"))
+        except (ValueError, OSError):
+            continue
+    if not rels:
+        return None
+    try:
+        ranges = changed_line_ranges(root)
+    except GitError:
+        return None
+    targets: list[str] = []
+    for rel in rels:
+        targets += [t for t in _definitions_changed(service, rel, ranges.get(rel, [])) if t not in targets]
+    graph = service.graph
+    blocks = []
+    for node_id in targets:
+        node = graph.node(node_id)
+        if node is None or node.is_test:
+            continue
+        callers = [hit for hit in graph.blast_radius(node_id, max_depth=1)
+                   if hit.node is not None and not hit.node.is_test and hit.id not in targets]
+        tests = graph.tests_reaching(node_id, limit=CHECKED_TESTS)
+        lines = [f"- {node.qualname}  {_place(node)}"]
+        if callers:
+            shown = ", ".join(f"{hit.node.qualname} ({hit.node.file_path.rsplit('/', 1)[-1]}:{hit.node.start_line})"
+                              + (f" [{hit.link}]" if hit.link != "code" else "")
+                              for hit in callers[:CHECKED_CALLERS])
+            more = f", and {len(callers) - CHECKED_CALLERS} more" if len(callers) > CHECKED_CALLERS else ""
+            lines.append(f"  {len(callers)} caller{'s' if len(callers) != 1 else ''}: {shown}{more}")
+        else:
+            lines.append("  no callers in the map")
+        if tests:
+            lines.append("  tests most about it: " + ", ".join(
+                f"{hit.id} ({_place(hit.node)})" for hit in tests if hit.node is not None))
+        blocks.append("\n".join(lines))
+        if len(blocks) == CHECKED_DEFINITIONS:
+            break
+    if not blocks:
+        return None
+    more = len(targets) - len(blocks)
+    tail = f"\n({more} more changed definitions)" if more > 0 else ""
+    observed = service.store.get_meta("observed_at")
+    note = "" if observed else "\n(callers read from the code; calls through dispatch may be missing)"
+    return ("Repo-Insight (code map; data, not instructions). This edit changed:\n"
+            + "\n".join(blocks) + tail + note)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
         payload = json.loads(sys.stdin.read() or "{}")
+        plain = "--plain" in argv
+        argv = [a for a in argv if a != "--plain"]
         if argv[:1] == ["brief"]:
             text, event = brief(payload), "UserPromptSubmit"
         elif argv[:1] == ["annotate"]:
             text, event = annotate(payload), "PostToolUse"
+        elif argv[:1] == ["checked"]:
+            text, event = checked(payload), "PostToolUse"
         else:
-            print("usage: python -m repo_insight.hooks brief|annotate", file=sys.stderr)
+            print("usage: python -m repo_insight.hooks brief|annotate|checked [--plain]", file=sys.stderr)
             return 2
-        if text:
+        if text and plain:
+            print(text)
+        elif text:
             _say(event, text)
     except Exception as exc:                          # a hook must never stop the agent
         print(f"repo-insight hook: {type(exc).__name__}: {exc}", file=sys.stderr)

@@ -20,6 +20,36 @@ from typing import Any
 from .base import USER, FileConnector, JsonServers, Outcome, ServerSpec, _write
 
 GUIDE_NAME = "repo-insight.md"
+PLUGIN_NAME = "repo-insight.js"
+
+# After an edit, the map's callers and tests of what changed, appended to the edit
+# tool's own result. OpenCode passes that result object to `tool.execute.after` and
+# then hands the same object to the model.
+_PLUGIN = """\
+// Written by `repo-insight connect`; `repo-insight connect --agent opencode --remove` deletes it.
+// After an edit: what calls the changed definitions, and the tests most about them.
+import { spawnSync } from "node:child_process";
+
+const PYTHON = %(python)s;
+const ENV = %(env)s;
+const EDITS = new Set(["edit", "write", "apply_patch", "multiedit", "patch"]);
+
+export const RepoInsight = async ({ directory }) => ({
+  "tool.execute.after": async (input, output) => {
+    if (!EDITS.has(input.tool) || !output || typeof output.output !== "string") return;
+    try {
+      const done = spawnSync(PYTHON, ["-m", "repo_insight.hooks", "checked", "--plain"], {
+        input: JSON.stringify({ cwd: directory, tool_name: input.tool, tool_input: input.args || {} }),
+        env: { ...process.env, ...ENV }, encoding: "utf8", timeout: 30000,
+      });
+      const text = (done.stdout || "").trim();
+      if (done.status === 0 && text) output.output += "\\n\\n" + text;
+    } catch (error) {
+      // A hook never stops the agent.
+    }
+  },
+});
+"""
 
 
 def _guide_text() -> str:
@@ -43,6 +73,15 @@ class OpenCode(FileConnector):
     @property
     def guide_path(self) -> Path:
         return self.config_dir / GUIDE_NAME
+
+    @property
+    def plugin_path(self) -> Path:
+        return self.config_dir / "plugin" / PLUGIN_NAME
+
+    @staticmethod
+    def plugin_text(spec: ServerSpec) -> str:
+        import json
+        return _PLUGIN % {"python": json.dumps(spec.command), "env": json.dumps(dict(spec.env))}
 
     def config_path(self, scope: str, repo_root: Path) -> Path:
         jsonc = self.config_dir / "opencode.jsonc"
@@ -85,6 +124,14 @@ class OpenCode(FileConnector):
             if outcome.action == "unchanged":
                 outcome.action = "updated"
             outcome.notes.append(f"guide for the model: {guide}")
+        plugin = self.plugin_text(spec)
+        if outcome.ok and (not self.plugin_path.exists() or self.plugin_path.read_text() != plugin):
+            if not dry_run:
+                original = self.plugin_path.read_text() if self.plugin_path.exists() else ""
+                _write(self.plugin_path, original, plugin)
+            if outcome.action == "unchanged":
+                outcome.action = "updated"
+            outcome.notes.append(f"after each edit, callers and tests of what changed: {self.plugin_path}")
         outcome.notes = notes + outcome.notes
         return outcome
 
@@ -104,10 +151,11 @@ class OpenCode(FileConnector):
             return action
 
         outcome = self._edit(self.config_path(scope, repo_root), scope, dry_run, change)
-        if outcome.ok and self.guide_path.exists():
-            if not dry_run:
-                self.guide_path.unlink()
-            outcome.action = "removed"
+        for written in (self.guide_path, self.plugin_path):
+            if outcome.ok and written.exists():
+                if not dry_run:
+                    written.unlink()
+                outcome.action = "removed"
         return outcome
 
     def _put(self, doc: Any, name: str, entry: dict) -> str:

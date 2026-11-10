@@ -403,6 +403,14 @@ def get_source(service: RepoInsightService, fqn: str) -> dict:
         if route:
             result["you_are_here"] = route
         result["callers"] = node.fan_in
+        direct = [hit for hit in service.graph.blast_radius(node.id, max_depth=1)
+                  if hit.node is not None and not hit.node.is_test]
+        if direct:
+            result["called_by"] = [f"{hit.id} ({hit.node.file_path}:{hit.node.start_line})"
+                                   + (f" [{hit.link}]" if hit.link != "code" else "") for hit in direct[:3]]
+        tests = service.graph.tests_reaching(node.id, limit=3)
+        if tests:
+            result["tests"] = [f"{hit.id} ({hit.node.file_path}:{hit.node.start_line})" for hit in tests]
         exits = exits_of(service, node.id, limit=4)
         if exits:
             result["exits"] = exits
