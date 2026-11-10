@@ -244,9 +244,10 @@ def _node_pairs(profiles: list[str], repo_root: Path) -> dict[tuple[Key, Key], i
     return pairs
 
 
-def _to_nodes(store: GraphStore, pairs) -> tuple[dict[tuple[str, str], int], int]:
-    """Map code objects to nodes: a function by its file and the span holding its first
-    line; a lambda or comprehension to the function around it; module code to the module."""
+def node_mapper(store: GraphStore):
+    """A function from a code object's (file relative to the repo, first line, name) to its
+    node: a function by the span holding its first line; a lambda or comprehension to the
+    function around it; module code to the module. None when the map has nothing there."""
     spans: dict[str, list[tuple[int, int, str, str]]] = defaultdict(list)
     modules: dict[str, str] = {}
     for row in store.conn.execute(
@@ -286,6 +287,12 @@ def _to_nodes(store: GraphStore, pairs) -> tuple[dict[tuple[str, str], int], int
             found = best[2] if best else None
         cache[key] = found
         return found
+    return node
+
+
+def _to_nodes(store: GraphStore, pairs) -> tuple[dict[tuple[str, str], int], int]:
+    """Map code objects to nodes (see node_mapper)."""
+    node = node_mapper(store)
 
     calls: dict[tuple[str, str], int] = defaultdict(int)
     unmapped = 0

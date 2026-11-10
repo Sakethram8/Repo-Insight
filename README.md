@@ -423,6 +423,35 @@ others. Test classes are ranked by what all their tests collect, and one whose
 name shares a word with the function, its class or its file is boosted. On 204 Django tasks, a test from the class that checks the real fix is among
 the first five shown on 140, and among the first fifteen on 153.
 
+## Where is the bug? Tests that ran, and the issue's words
+
+```bash
+repo-insight trace --issue "$(cat issue.txt)" -- python -m pytest tests/test_basket.py
+```
+
+Run a test that reproduces the bug together with tests near it that pass. Every test is
+profiled on its own (pytest, unittest and Django's runner), so each function gets a
+spectrum: how many failing tests ran it, and how many passing ones. A function the
+failing tests run and the passing ones rarely do is suspicious. That ranking is fused
+with reading the issue, and the reproduction is remembered: the after-edit report names
+it, so the fix can be checked against it.
+
+Measured on 202 Django tasks from SWE-bench Verified, with each task's own new test as
+the reproduction and its neighbours as the passing tests (no model, no cost). Rank of the
+function the real fix changed:
+
+| | 1st | top 3 | top 10 |
+|---|---|---|---|
+| the issue's words alone (`locate`, no embeddings) | 81 | 112 | 142 |
+| what ran alone (per-test spectrum) | 29 | 54 | 79 |
+| the failing test's traceback | 26 | 32 | 41 |
+| **both, fused** | **90** | **136** | **155** |
+
+Neither signal is enough alone, and keeping only the text results that the failing test
+ran is worse (80 / 111 / 118): a fix often adds code the failing test never reached. The
+developers' test is a better reproduction than one an agent writes, so these numbers are
+an upper bound.
+
 ## Measured with a coding agent
 
 Five hard Django tasks from SWE-bench Verified, solved by gpt-5-mini in OpenCode,
@@ -466,6 +495,7 @@ repo-insight init [path] [--yes] [--agents LIST] [--summaries MODE] [--model M] 
 repo-insight doctor [path]
 repo-insight index [path] [--rebuild] [--no-embed] [--summarize]
 repo-insight observe -- COMMAND [ARGS ...]
+repo-insight trace [--issue TEXT | --issue-file FILE] -- TEST COMMAND
 repo-insight summarize [path] [--mode off|api|local|agent] [--provider P] [--model M] [--max-cost USD]
                        [--levels symbols,edges,modules,folders,repo] [--limit N] [--dry-run]
                        [--rewrite-docstrings] [--retry-lowconf]

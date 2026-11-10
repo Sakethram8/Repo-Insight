@@ -130,6 +130,37 @@ def cmd_observe(args: argparse.Namespace) -> int:
     return 0 if report.calls_stored else 1
 
 
+def cmd_trace(args: argparse.Namespace) -> int:
+    from .trace import trace
+
+    command = [part for part in args.command if part != "--"] if args.command else []
+    if not command:
+        print("usage: repo-insight trace [--issue TEXT | --issue-file FILE] -- <test command>",
+              file=sys.stderr)
+        return 2
+    issue = args.issue
+    if args.issue_file:
+        issue = Path(args.issue_file).read_text()
+    root = _repo(args).resolve()
+    store = _open_store(root)
+    try:
+        print(bold(f"Running {' '.join(command)}") + dim("  (every test profiled on its own)"))
+        report = trace(store, command, issue=issue)
+    finally:
+        store.close()
+    for note in report.notes:
+        print(yellow("! " + note))
+    if not report.suspects:
+        return 1
+    print(bold(f"\n{report.tests} tests, {len(report.failing)} failing. Where the failure most likely is:"))
+    for i, s in enumerate(report.suspects, 1):
+        source = (f"issue #{s.text_rank}, " if s.text_rank else "") + \
+                 f"ran in {s.failing_ran}/{len(report.failing)} failing, {s.passing_ran} passing"
+        print(f"  {i:2}. {cyan(s.id)}  {dim(s.file)}")
+        print(f"      {dim(source)}" + (f"  {s.summary[:100]}" if s.summary else ""))
+    return 0
+
+
 def cmd_index(args: argparse.Namespace) -> int:
     root = _repo(args).resolve()
     print(bold(f"Indexing {root}"))
@@ -963,6 +994,14 @@ def build_parser() -> argparse.ArgumentParser:
     observe_parser.add_argument("command", nargs=argparse.REMAINDER,
                                 help="the command to run, after --")
     observe_parser.set_defaults(func=cmd_observe)
+
+    trace_parser = subparsers.add_parser(
+        "trace", help="run a failing test with its neighbours and rank where the bug most likely is")
+    trace_parser.add_argument("--issue", help="the issue text, to fuse with what ran")
+    trace_parser.add_argument("--issue-file", help="a file holding the issue text")
+    trace_parser.add_argument("command", nargs=argparse.REMAINDER,
+                              help="-- then the command that runs the failing test and tests near it")
+    trace_parser.set_defaults(func=cmd_trace)
 
     config_parser = subparsers.add_parser("config", help="read or change settings")
     config_parser.add_argument("action", choices=["get", "set"])

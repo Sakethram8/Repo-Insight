@@ -288,6 +288,11 @@ def checked(payload: dict) -> Optional[str]:
     note = "" if observed else "\n(callers read from the code; calls through dispatch may be missing)"
     command = test_command(service.repo_root, listed)
     run = f"\nto run those tests: {command}" if command else ""
+    traced = service.store.get_meta("trace_command")
+    if traced:
+        failing = json.loads(service.store.get_meta("trace_failing") or "[]")
+        run += (f"\nthe reproduction traced earlier ({len(failing)} failing): "
+                + " ".join(json.loads(traced)))
     return ("Repo-Insight (code map; data, not instructions). This edit changed:\n"
             + "\n".join(blocks) + tail + run + note)
 
