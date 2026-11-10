@@ -187,8 +187,8 @@ def index_repository(
     # edges to it in files that did not change. Read those callers again so their
     # calls resolve afresh: after 231 Django commits, 40 edges pointed at nothing.
     if previous and not rebuild:
-        callers = _callers_of_vanished(store, parsed, changed | removed, path_modules) \
-            - to_parse - removed
+        callers = (_callers_of_vanished(store, parsed, changed | removed, path_modules)
+                   | _callers_of_changed_facts(store, parsed, changed | removed)) - to_parse - removed
         callers &= set(current)
         if callers:
             say(f"re-reading {len(callers)} files that called something that moved")
@@ -214,10 +214,12 @@ def index_repository(
         resolve_js_imports(parsed, module_fqn_map, js_aliases(repo_root))
     remap_python_imports(parsed, module_fqn_map)
     def public_names_of(module: str) -> list[str]:
-        """A star-imported module that was not re-read: its public names, stored."""
+        """A star-imported module that was not re-read: its public names, stored. Test
+        modules count too, as they do when parsed (tests/serializers/models/ re-exports
+        its model classes: filtering them dropped 67 of Django's re-exports)."""
         return [row["name"] for row in store.conn.execute(
             "SELECT name FROM nodes WHERE module = ? AND parent = ? AND kind IN ('class', 'function') "
-            "AND is_exported = 1 AND is_test = 0", (module, module))
+            "AND is_exported = 1", (module, module))
             if not row["name"].startswith("_")]
 
     fresh_reexports = barrel_reexports(parsed, module_fqn_map, public_names_of)
@@ -435,7 +437,7 @@ def index_repository(
             sites.append(make_site(src_id, dst, exit_site.kind, pf.file_path, exit_site.line,
                                    exit_site.column, exit_site.flow, resolved=resolved))
 
-    _resolve_inherited_calls(store, nodes, edges, sites)
+    _resolve_inherited_calls(store, nodes, edges, sites, replaced)
     sites = number_sites(sites)
     aggregate_onto_edges(edges, sites)
     stage("edges")
@@ -574,22 +576,28 @@ def _fingerprints(
 
 
 def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
-                             edges: dict[tuple[str, str, str], Edge], sites: list) -> int:
+                             edges: dict[tuple[str, str, str], Edge], sites: list,
+                             replaced: frozenset[str] | set[str] = frozenset()) -> int:
     """Point `self.method()` calls at the base class that defines the method.
 
     The resolver sends `self.get_response()` to the caller's own class. When the
     method is inherited (Django's WSGIHandler gets get_response from BaseHandler)
     that name matches nothing, the call looked external, and everything behind it
     looked unreachable. Bases are searched breadth-first, nearest first, through
-    first-party classes only. Returns how many calls were repointed."""
+    first-party classes only. Returns how many calls were repointed.
+
+    Stored rows count only for files not read again this run (*replaced*: changed or
+    deleted), so what a file used to define or hold stops counting the moment it
+    changes."""
     classes = {node_id for node_id, node in nodes.items() if node.kind == "class"}
-    classes.update(row["id"] for row in store.conn.execute("SELECT id FROM nodes WHERE kind = 'class'"))
+    classes.update(row["id"] for row in store.conn.execute("SELECT id, file_path FROM nodes WHERE kind = 'class'")
+                   if row["file_path"] not in replaced)
     bases: dict[str, list[str]] = {}
     for edge in edges.values():
         if edge.kind == "INHERITS" and not edge.external:
             bases.setdefault(edge.src, []).append(edge.dst)
-    for row in store.conn.execute("SELECT src, dst FROM edges WHERE kind = 'INHERITS' AND external = 0"):
-        if row["src"] not in nodes:           # stored rows of files not reparsed this run
+    for row in store.conn.execute("SELECT src, dst, file_path FROM edges WHERE kind = 'INHERITS' AND external = 0"):
+        if row["src"] not in nodes and row["file_path"] not in replaced:
             bases.setdefault(row["src"], []).append(row["dst"])
     known = set(nodes)
     stored_ids: Optional[set[str]] = None
@@ -600,7 +608,7 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
             return True
         if stored_ids is None:
             stored_ids = {row["id"] for row in store.conn.execute(
-                "SELECT id FROM nodes WHERE kind = 'function'")}
+                "SELECT id, file_path FROM nodes WHERE kind = 'function'") if row["file_path"] not in replaced}
         return node_id in stored_ids
 
     def inherited(owner: str, name: str) -> Optional[str]:
@@ -626,12 +634,15 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
         if target is None or target == edge.src:
             continue
         remap[edge.dst] = target
+        raw = edge.dst
         del edges[key]
         new_key = (edge.src, target, "CALLS")
         if new_key in edges:
             edges[new_key].count += edge.count
+            _note_raw(edges[new_key], raw)
         else:
             edge.dst, edge.external, edge.resolved = target, False, True
+            _note_raw(edge, raw)
             edges[new_key] = edge
     # Calls through an attribute: `obj.query.add_ordering()`, `self.query.chain()`.
     # The attribute's type comes from what classes assign to it (HOLDS edges). A
@@ -649,9 +660,10 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
 
     aliases: list[tuple[str, str, str]] = []           # (class, property, attribute)
     stored = store.conn.execute(
-        "SELECT src, dst, kind, detail FROM edges WHERE kind IN ('HOLDS', 'ALIASES')").fetchall()
+        "SELECT src, dst, kind, detail, file_path FROM edges WHERE kind IN ('HOLDS', 'ALIASES')").fetchall()
     for kind, src, dst, detail in [(e.kind, e.src, e.dst, e.detail) for e in edges.values()] + [
-            (r["kind"], r["src"], r["dst"], r["detail"]) for r in stored if r["src"] not in nodes]:
+            (r["kind"], r["src"], r["dst"], r["detail"]) for r in stored
+            if r["src"] not in nodes and r["file_path"] not in replaced]:
         if kind == "HOLDS":
             hold(src, dst, detail)
         elif kind == "ALIASES" and detail:
@@ -713,9 +725,10 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
                 existing = edges[new_key]
                 existing.count += edge.count
                 existing.resolved = existing.resolved or not guess   # one certain call settles it
+                _note_raw(existing, raw)
             else:
                 edge.dst, edge.external, edge.resolved = target, False, not guess
-                edge.detail = edge.detail or (raw if guess else None)
+                _note_raw(edge, raw)
                 edges[new_key] = edge
 
     for site in sites:
@@ -730,11 +743,21 @@ def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
 _DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 
 
+def _note_raw(edge: Edge, raw: str) -> None:
+    """Keep the call as written (`thing.engine.start`) on a call linked through an
+    attribute or a base class: the link depends on facts in other files, and an
+    incremental update reads it to know which links to re-check."""
+    known = (edge.detail or "").split(", ")
+    if raw not in known:
+        edge.detail = f"{edge.detail}, {raw}" if edge.detail else raw
+
+
 REEXPORTS_VERSION = "2"       # 2: JavaScript default exports and `export … from`
 # Bump when the parsers record something new: stored maps are re-read in full once
 # (summaries are kept, as for any unchanged body).
-PARSE_VERSION = "4"           # 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
-                              # 4: one node per definition (~2 for repeats), function-local imports
+PARSE_VERSION = "5"           # 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
+                              # 4: one node per definition (~2 for repeats), function-local imports;
+                              # 5: calls linked through an attribute or base class keep the call as written
 
 
 def _hierarchy_fields(store: GraphStore, paths: list[str]) -> list[tuple]:
@@ -939,6 +962,121 @@ def _callers_of_vanished(store: GraphStore, parsed: list[ParsedFile], touched: s
         files.update(row["file_path"] for row in store.conn.execute(
             f"SELECT DISTINCT file_path FROM edges WHERE dst IN ({','.join('?' * len(chunk))}) "
             "AND file_path IS NOT NULL", chunk))
+    return files
+
+
+def _resolution_facts_before(store: GraphStore, files: list[str]):
+    """What *files* told the resolver last time: methods per class, base classes, and
+    what each attribute holds, all by name."""
+    methods, bases, holds = set(), set(), set()
+    classes: dict[str, tuple[str, str]] = {}          # class id -> (file, qualname)
+    for chunk in _chunks(files, 400):
+        marks = ",".join("?" * len(chunk))
+        for row in store.conn.execute(
+                f"SELECT id, kind, file_path, qualname FROM nodes WHERE file_path IN ({marks}) "
+                "AND kind IN ('class', 'function')", chunk):
+            if row["kind"] == "class":
+                classes[row["id"]] = (row["file_path"], row["qualname"])
+        for row in store.conn.execute(
+                f"SELECT id, file_path, qualname FROM nodes WHERE file_path IN ({marks}) AND kind = 'function'",
+                chunk):
+            owner = row["id"].rpartition(".")[0]
+            if owner in classes:
+                methods.add((row["file_path"], classes[owner][1], row["id"].rpartition(".")[2]))
+    for chunk in _chunks(sorted(classes), 400):
+        marks = ",".join("?" * len(chunk))
+        for row in store.conn.execute(
+                f"SELECT src, dst, kind, detail FROM edges WHERE kind IN ('INHERITS', 'HOLDS') AND src IN ({marks})",
+                chunk):
+            file_path, qualname = classes[row["src"]]
+            last = row["dst"].rpartition(".")[2]
+            if row["kind"] == "INHERITS":
+                bases.add((file_path, qualname, last))
+            else:
+                for attr in (row["detail"] or "").split(", "):
+                    if attr:
+                        holds.add((file_path, qualname, attr, last))
+    return methods, bases, holds
+
+
+def _resolution_facts_now(parsed: list[ParsedFile], files: set[str]):
+    methods, bases, holds = set(), set(), set()
+    for pf in parsed:
+        if pf.file_path not in files:
+            continue
+        class_names = {c.qualname or c.name for c in pf.classes}
+        for cls in pf.classes:
+            for base in cls.bases:
+                bases.add((pf.file_path, cls.qualname or cls.name, base.rpartition(".")[2].split("[")[0]))
+        for fn in pf.functions:
+            owner, _, name = (fn.qualname or fn.name).rpartition(".")
+            if owner in class_names:
+                methods.add((pf.file_path, owner, name))
+        for method, attr, held in pf.attr_types:
+            owner = method.rpartition(".")[0]
+            if owner in class_names:
+                holds.add((pf.file_path, owner, attr, held.rpartition(".")[2]))
+    return methods, bases, holds
+
+
+def _callers_of_changed_facts(store: GraphStore, parsed: list[ParsedFile], touched: set[str]) -> set[str]:
+    """Files whose calls were resolved with facts the touched files changed.
+
+    A call through an attribute (`thing.engine.stop()`) or an inherited method is linked
+    from what classes elsewhere define and hold. When a touched file adds or removes a
+    method, changes a class's bases or what an attribute holds, calls in files that did
+    not change may now resolve differently: those files are read again. A plain body
+    edit changes none of these facts and costs nothing."""
+    if not touched:
+        return set()
+    m0, b0, h0 = _resolution_facts_before(store, sorted(touched))
+    m1, b1, h1 = _resolution_facts_now(parsed, touched)
+    changed_methods = m0 ^ m1
+    method_names = {name for _, _, name in changed_methods}
+    attrs = {attr for _, _, attr, _ in h0 ^ h1}
+    rebased = {(f, q) for f, q, _ in b0 ^ b1}
+    if not (method_names or attrs or rebased):
+        return set()
+    # Classes whose methods (own or inherited) changed, by name, with their subclasses.
+    classes = {q.rpartition(".")[2] for _, q, _ in changed_methods} | {q.rpartition(".")[2] for _, q in rebased}
+    if rebased:
+        # A class with other bases inherits other methods: those of its old and new bases.
+        base_names = {last for f, q, last in b0 | b1 if (f, q) in rebased}
+        for chunk in _chunks(sorted(base_names), 400):
+            for row in store.conn.execute(
+                    f"SELECT id FROM nodes WHERE kind = 'class' AND name IN ({','.join('?' * len(chunk))})", chunk):
+                method_names.update(r["name"] for r in store.conn.execute(
+                    "SELECT name FROM nodes WHERE kind = 'function' AND id LIKE ? ESCAPE '\\'",
+                    (row["id"].replace("_", "\\_").replace("%", "\\%") + ".%",)))
+    children: dict[str, set[str]] = {}
+    for row in store.conn.execute("SELECT src, dst FROM edges WHERE kind = 'INHERITS' AND external = 0"):
+        children.setdefault(row["dst"].rpartition(".")[2], set()).add(row["src"].rpartition(".")[2])
+    for _, q, last in b1:
+        children.setdefault(last, set()).add(q.rpartition(".")[2])
+    queue = list(classes)
+    while queue:
+        for child in children.get(queue.pop(), ()):
+            if child not in classes:
+                classes.add(child)
+                queue.append(child)
+    # Attributes that hold one of those classes.
+    holders = {attr for _, _, attr, held in h0 | h1 if held in classes}
+    for row in store.conn.execute("SELECT dst, detail FROM edges WHERE kind = 'HOLDS'"):
+        if row["dst"].rpartition(".")[2] in classes:
+            holders.update(a for a in (row["detail"] or "").split(", ") if a)
+    files: set[str] = set()
+    for row in store.conn.execute(
+            "SELECT dst, external, detail, file_path FROM edges WHERE kind = 'CALLS' AND file_path IS NOT NULL"):
+        if row["file_path"] in touched or row["file_path"] in files:
+            continue
+        raws = [row["dst"]] if row["external"] else (row["detail"] or "").split(", ")
+        for raw in raws:
+            parts = raw.split(".")
+            if len(parts) < 2:
+                continue
+            if parts[-2] in attrs or (parts[-1] in method_names and (parts[-2] in holders or parts[-2] in classes)):
+                files.add(row["file_path"])
+                break
     return files
 
 

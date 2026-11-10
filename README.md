@@ -468,10 +468,20 @@ repo-insight install-mcp [path]
 
 Files are diffed by content hash; unchanged files are never reparsed. Summaries
 and embeddings survive, including for untouched functions in a file you edited.
-When a function is deleted or moved to another file, the files that called it are
-re-read too, so no link is left pointing at something that is gone. Replaying a
-range of Django's history one commit at a time gives the same nodes as a fresh
-build, with no dangling links.
+Some links depend on other files: a call through an attribute (`thing.engine.start()`)
+or to an inherited method is linked from what classes elsewhere define and hold. So
+an update also re-reads the unchanged files whose links could now be different: the
+callers of a definition that was deleted or moved, and calls that went through a
+class whose methods or bases changed or an attribute whose contents changed. A
+plain edit inside a function body changes none of these and re-reads nothing more.
+
+Replaying 14 updates across Django's history gives exactly the map a fresh build
+gives: 41,561 nodes and 182,916 edges, no difference. Check any repository the same
+way:
+
+```bash
+python -m benchmarks.soundness PATH REV1 REV2 ...   # every definition present; updated == fresh
+```
 The MCP server notices changed files on its own and refreshes in the
 background, so agents don't need to call `reindex`.
 
@@ -535,9 +545,6 @@ model = "qwen2.5-coder"
   only when the guess is narrow, and is labelled `inferred`. Other unresolvable
   calls are kept as external references.
 - **observe** is Python only, and profiles only each process's main thread.
-- **Inferred links** are not re-checked on incremental runs, so after many edits
-  a few can differ from a fresh build (77 of Django's edges in one replay);
-  `index --rebuild` clears them.
 - **Type edges** come from annotations. Unannotated code yields no `ACCEPTS` or
   `RETURNS` edges.
 - **Summaries are generated text.** They are a map legend, not a specification;
