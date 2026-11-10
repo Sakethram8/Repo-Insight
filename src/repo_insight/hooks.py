@@ -26,6 +26,8 @@ from typing import Optional
 BRIEF_PLACES = 3
 ANNOTATE_LINES = 5
 _GREP_LINE = re.compile(r"^(?P<path>[^:\n]+\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs)):(?P<line>\d+)[:-]", re.M)
+# OpenCode's grep: a "path:" line, then "  Line N: text" for each match.
+_OC_GREP = re.compile(r"^(?P<path>\S[^\n]*\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs)):\s*$|^\s+Line (?P<line>\d+):", re.M)
 _FILE = re.compile(r"(?P<path>[\w./\\-]+\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs))\b")
 
 
@@ -93,6 +95,9 @@ def _line_for(service, node_id: str) -> Optional[str]:
     if node is None:
         return None
     parts = [you_are_here(service, node_id) or "", f"{node.fan_in} callers"]
+    tests = service.graph.tests_reaching(node_id, limit=1)
+    if tests and tests[0].node is not None:
+        parts.append(f"test: {tests[0].id}")
     exits = exits_of(service, node_id, ("network", "database", "filesystem", "process"), limit=2)
     if exits:
         parts.append("exits: " + ", ".join(exits))
@@ -114,7 +119,10 @@ def annotate(payload: dict) -> Optional[str]:
         except (ValueError, OSError):
             return None
 
-    tool, tool_input = payload.get("tool_name"), payload.get("tool_input") or {}
+    tool = {"read": "Read", "grep": "Grep"}.get(payload.get("tool_name"), payload.get("tool_name"))
+    tool_input = payload.get("tool_input") or payload.get("args") or {}
+    if "filePath" in tool_input and "file_path" not in tool_input:      # OpenCode's names
+        tool_input = {**tool_input, "file_path": tool_input["filePath"]}
     response = payload.get("tool_response")
     text = response if isinstance(response, str) else json.dumps(response, default=str)
     targets: list[str] = []
@@ -135,6 +143,12 @@ def annotate(payload: dict) -> Optional[str]:
             rel = relative(match.group("path"))
             if rel:
                 by_file.setdefault(rel, []).append(int(match.group("line")))
+        current = None
+        for match in _OC_GREP.finditer(text):
+            if match.group("path"):
+                current = relative(match.group("path").strip())
+            elif current:
+                by_file.setdefault(current, []).append(int(match.group("line")))
         for rel, lines in by_file.items():
             targets += _functions_at(service, rel, lines)
         if not by_file:                               # a list of files: their busiest function
@@ -308,6 +322,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if argv[:1] == ["brief"]:
             text, event = brief(payload), "UserPromptSubmit"
         elif argv[:1] == ["annotate"]:
+            payload.setdefault("tool_response", payload.get("output"))
             text, event = annotate(payload), "PostToolUse"
         elif argv[:1] == ["checked"]:
             text, event = checked(payload), "PostToolUse"

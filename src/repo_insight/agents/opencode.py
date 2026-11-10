@@ -27,19 +27,23 @@ PLUGIN_NAME = "repo-insight.js"
 # then hands the same object to the model.
 _PLUGIN = """\
 // Written by `repo-insight connect`; `repo-insight connect --agent opencode --remove` deletes it.
+// After a read or grep: where the functions shown sit, their callers and top test.
 // After an edit: what calls the changed definitions, and the tests most about them.
 import { spawnSync } from "node:child_process";
 
 const PYTHON = %(python)s;
 const ENV = %(env)s;
 const EDITS = new Set(["edit", "write", "apply_patch", "multiedit", "patch"]);
+const LOOKS = new Set(["read", "grep"]);
 
 export const RepoInsight = async ({ directory }) => ({
   "tool.execute.after": async (input, output) => {
-    if (!EDITS.has(input.tool) || !output || typeof output.output !== "string") return;
+    const hook = EDITS.has(input.tool) ? "checked" : LOOKS.has(input.tool) ? "annotate" : null;
+    if (!hook || !output || typeof output.output !== "string") return;
     try {
-      const done = spawnSync(PYTHON, ["-m", "repo_insight.hooks", "checked", "--plain"], {
-        input: JSON.stringify({ cwd: directory, tool_name: input.tool, tool_input: input.args || {} }),
+      const done = spawnSync(PYTHON, ["-m", "repo_insight.hooks", hook, "--plain"], {
+        input: JSON.stringify({ cwd: directory, tool_name: input.tool, tool_input: input.args || {},
+                                output: hook === "annotate" ? output.output : undefined }),
         env: { ...process.env, ...ENV }, encoding: "utf8", timeout: 30000,
       });
       const text = (done.stdout || "").trim();

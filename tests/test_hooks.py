@@ -138,3 +138,14 @@ def test_the_test_command_uses_the_repositorys_runner(tmp_path):
     assert test_command(plain, pytest_like) == \
         "python -m pytest tests/test_x.py::TestX tests/test_y.py::test_b"
     assert test_command(plain, []) is None
+
+
+def test_opencode_read_and_grep_are_annotated(repo):
+    pricing = repo / "shop" / "pricing.py"
+    out = hook("annotate", {"cwd": str(repo / "shop"), "tool_name": "read",
+                            "tool_input": {"filePath": str(pricing), "offset": 1, "limit": 40}})
+    assert "checkout" in out["hookSpecificOutput"]["additionalContext"]
+    grep_out = f"Found 1 matches\n{pricing}:\n  Line 11:     return _round(sum(prices))\n"
+    out = hook("annotate", {"cwd": str(repo / "shop"), "tool_name": "grep",
+                            "tool_input": {"pattern": "_round"}, "tool_response": grep_out})
+    assert "basket_total" in out["hookSpecificOutput"]["additionalContext"]
