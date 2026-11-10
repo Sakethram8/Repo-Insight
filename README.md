@@ -151,7 +151,9 @@ JSON and TOML.
   server won't index or read a directory just because an agent asked.
 - **First use.** If there's no index yet, the first call builds it. Small
   repositories answer straight away; larger ones return
-  `"status": "indexing"` until the map is ready.
+  `"status": "indexing"` until the map is written (Django: about 15 s). Embeddings
+  are made after that, in the background: until they are done, search uses names,
+  words and string literals, and says so.
 - **Staying current.** When files change, the map refreshes itself in the
   background.
 
