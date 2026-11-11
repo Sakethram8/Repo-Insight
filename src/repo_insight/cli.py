@@ -187,6 +187,8 @@ def cmd_index(args: argparse.Namespace) -> int:
         count = searcher.embed_missing(progress=_progress)
         if count:
             print(green("✓ ") + f"embedded {count} nodes ({searcher.backend.name})")
+        elif searcher.backend is not None:
+            print(dim(f"  embeddings up to date ({searcher.backend.name})"))
         else:
             print(dim("  semantic search unavailable — install 'repo-insight[embed]' "
                       "or set REPO_INSIGHT_EMBED_URL; keyword search still works"))
