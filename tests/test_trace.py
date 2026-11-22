@@ -111,6 +111,16 @@ def test_without_tests_it_says_so(tmp_path, monkeypatch):
         assert report.tests == 0 and not report.suspects and report.notes
 
 
+def test_without_tests_the_issue_still_ranks(tmp_path, monkeypatch):
+    # A reproduction that imports what the fix adds fails before any test runs: the
+    # issue text alone still says where to look.
+    root, store = _repo(tmp_path, monkeypatch, UNITTEST)
+    with store:
+        report = trace(store, [sys.executable, "-c", "raise ImportError('not yet')"], issue=ISSUE, cwd=root)
+        assert report.tests == 0 and report.notes
+        assert report.suspects and all(s.text_rank for s in report.suspects)
+
+
 def test_the_after_edit_report_names_the_traced_reproduction(tmp_path, monkeypatch):
     import subprocess
     from repo_insight.hooks import checked

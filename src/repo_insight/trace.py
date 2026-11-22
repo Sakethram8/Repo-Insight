@@ -170,8 +170,10 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
                     continue
     report = TraceReport(returncode=returncode, tests=len(records))
     if not records:
-        report.notes.append("no test was seen: run tests through pytest or unittest (Django's runner works)")
-        return report
+        report.notes.append("no test was seen: run tests through pytest or unittest (Django's runner works); "
+                            "a test that imports what the fix adds cannot load yet")
+        if not issue:
+            return report
     root = str(repo_root) + os.sep
     node = node_mapper(store)
     ran: dict[str, set[str]] = {}
@@ -187,7 +189,7 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
         failed[rec["test"]] = rec["failed"]
     failing = [t for t, f in failed.items() if f]
     report.failing = failing
-    if not failing:
+    if records and not failing:
         report.notes.append("no test failed: the reproduction should fail before the fix")
     ef: dict[str, int] = defaultdict(int)
     ep: dict[str, int] = defaultdict(int)
