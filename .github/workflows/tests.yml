@@ -8,7 +8,6 @@ on:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
       matrix:
@@ -17,9 +16,7 @@ jobs:
           - {os: ubuntu-latest, python-version: "3.12"}
           - {os: ubuntu-latest, python-version: "3.14"}
           - {os: macos-latest, python-version: "3.14"}
-          # Windows has never been run: no machine to try it on while building.
-          # Reported, not gating, until someone confirms it passes.
-          - {os: windows-latest, python-version: "3.14", experimental: true}
+          - {os: windows-latest, python-version: "3.14"}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
