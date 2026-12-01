@@ -30,12 +30,10 @@ summaries are optional upgrades.
 
 ## Install
 
-Not on PyPI yet, so install from the repository:
-
 ```bash
-pip install git+https://github.com/Sakethram8/Repo-Insight          # core: index, graph, search, MCP, browser map
-pip install 'repo-insight[js] @ git+https://github.com/Sakethram8/Repo-Insight'   # + JavaScript / TypeScript
-pip install 'repo-insight[go] @ git+https://github.com/Sakethram8/Repo-Insight'   # + Go
+pip install repo-insight                # core: index, graph, search, MCP, browser map
+pip install 'repo-insight[js]'          # + JavaScript / TypeScript
+pip install 'repo-insight[go]'          # + Go
 ```
 
 Other extras, added the same way: `embed` (semantic search: ONNX, ~150 MB, no
