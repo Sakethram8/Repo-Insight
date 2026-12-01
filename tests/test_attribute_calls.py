@@ -110,7 +110,7 @@ def test_the_link_survives_reindexing_only_the_caller(tmp_path, monkeypatch):
     repo = _repo(tmp_path, monkeypatch)
     with GraphStore.open(repo) as store:
         index_repository(repo, store)
-    (repo / "pkg/query.py").write_text(QUERYSET + "\n# touched\n")
+    (repo / "pkg/query.py").write_text(QUERYSET + "\n# touched\n", encoding="utf-8")
     with GraphStore.open(repo) as store:
         report = index_repository(repo, store)
         assert report.files_seen - report.files_unchanged == 1
@@ -121,7 +121,7 @@ def test_the_link_survives_reindexing_only_the_held_class(tmp_path, monkeypatch)
     repo = _repo(tmp_path, monkeypatch)
     with GraphStore.open(repo) as store:
         index_repository(repo, store)
-    (repo / "pkg/sql.py").write_text(QUERY + "\n# touched\n")
+    (repo / "pkg/sql.py").write_text(QUERY + "\n# touched\n", encoding="utf-8")
     with GraphStore.open(repo) as store:
         index_repository(repo, store)
         assert "pkg.sql.Query.add_ordering" in _calls(store, "pkg.query.QuerySet.order_by")

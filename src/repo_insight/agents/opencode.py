@@ -105,7 +105,7 @@ class OpenCode(FileConnector):
         entry = self.render(spec, scope)
         guide = str(self.guide_path)
         guide_stale = (not self.guide_path.exists()
-                       or self.guide_path.read_text() != _guide_text())
+                       or self.guide_path.read_text(encoding="utf-8") != _guide_text())
 
         def change(doc: dict) -> str:
             action = self._put(doc, spec.name, entry)
@@ -123,7 +123,7 @@ class OpenCode(FileConnector):
                                + f'\nand list the guide under "instructions": ["{guide}"]')
         if outcome.ok and guide_stale:
             if not dry_run:
-                original = self.guide_path.read_text() if self.guide_path.exists() else ""
+                original = self.guide_path.read_text(encoding="utf-8") if self.guide_path.exists() else ""
                 _write(self.guide_path, original, _guide_text())
             if outcome.action == "unchanged":
                 outcome.action = "updated"
@@ -131,15 +131,15 @@ class OpenCode(FileConnector):
         plugin = self.plugin_text(spec)
         if outcome.ok and not hooks:
             # Hooks are opt-in: a plugin this wrote before goes.
-            if self.plugin_path.exists() and self.plugin_path.read_text().startswith(_PLUGIN[:40]):
+            if self.plugin_path.exists() and self.plugin_path.read_text(encoding="utf-8").startswith(_PLUGIN[:40]):
                 if not dry_run:
                     self.plugin_path.unlink()
                 if outcome.action == "unchanged":
                     outcome.action = "updated"
                 outcome.notes.append(f"read and edit hooks removed: {self.plugin_path}")
-        elif outcome.ok and (not self.plugin_path.exists() or self.plugin_path.read_text() != plugin):
+        elif outcome.ok and (not self.plugin_path.exists() or self.plugin_path.read_text(encoding="utf-8") != plugin):
             if not dry_run:
-                original = self.plugin_path.read_text() if self.plugin_path.exists() else ""
+                original = self.plugin_path.read_text(encoding="utf-8") if self.plugin_path.exists() else ""
                 _write(self.plugin_path, original, plugin)
             if outcome.action == "unchanged":
                 outcome.action = "updated"

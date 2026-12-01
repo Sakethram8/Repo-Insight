@@ -20,7 +20,7 @@ def test_tsconfig_with_comments_and_urls_is_read(tmp_path):
           /* block comment */
           "compilerOptions": {"paths": {"@ui/*": ["./src/ui/*",],},},
         }
-    '''))
+    '''), encoding="utf-8")
     data = read_jsonc(tmp_path / "tsconfig.json")
     assert data["$schema"] == "http://json.schemastore.org/tsconfig"
     assert data["compilerOptions"]["paths"] == {"@ui/*": ["./src/ui/*"]}
@@ -78,7 +78,7 @@ def test_an_aliased_import_is_a_call_into_the_project(tmp_path):
             "SELECT 1 FROM boundaries WHERE kind = 'library' AND target LIKE 'app/%'").fetchone()
 
         # Edit only the importer: the unchanged target must still resolve.
-        (repo / "static/app/views/home.tsx").write_text(FILES["static/app/views/home.tsx"] + "\n// edit\n")
+        (repo / "static/app/views/home.tsx").write_text(FILES["static/app/views/home.tsx"] + "\n// edit\n", encoding="utf-8")
         report = index_repository(repo, store)
         assert report.files_parsed == 1
         edge = store.conn.execute(

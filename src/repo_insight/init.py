@@ -230,7 +230,7 @@ def _check_agents(root: Path) -> list[Check]:
             registered = True
             entry = connector.registered(where[0], root) or {}
             command = entry.get("command", "")
-            if command and not Path(command).exists() and "/" in command:
+            if command and ("/" in command or "\\" in command) and not Path(command).exists():
                 checks.append(Check(False, connector.display_name,
                                     f"registered ({', '.join(where)}) but {command} is missing",
                                     f"repo-insight connect --agent {connector.id}"))

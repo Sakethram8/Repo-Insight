@@ -141,7 +141,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
         return 2
     issue = args.issue
     if args.issue_file:
-        issue = Path(args.issue_file).read_text()
+        issue = Path(args.issue_file).read_text(encoding="utf-8")
     root = _repo(args).resolve()
     store = _open_store(root)
     try:
@@ -944,7 +944,7 @@ def _short_path(target: str, root: Path) -> str:
         return target
     for base, prefix in ((root, ""), (Path.home(), "~/")):
         try:
-            return prefix + str(path.relative_to(base))
+            return prefix + path.relative_to(base).as_posix()
         except ValueError:
             continue
     return target
@@ -1171,7 +1171,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _streams_that_cannot_fail() -> None:
+    """Windows pipes and consoles are often cp1252: a `✓` or `→` there would crash the
+    command after its work was done. Characters the stream cannot show become `?`."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        try:
+            "✓→…".encode(stream.encoding or "ascii")
+        except (UnicodeEncodeError, LookupError):
+            if reconfigure is not None:
+                reconfigure(errors="replace")
+        except AttributeError:
+            pass
+
+
 def main(argv: Optional[list[str]] = None) -> int:
+    _streams_that_cannot_fail()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):

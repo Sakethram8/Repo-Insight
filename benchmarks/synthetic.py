@@ -20,7 +20,7 @@ def generate(root: Path, files: int = 200, functions_per_file: int = 12, seed: i
                for m in range(files // packages + 1)][:files]
     for package in {p for p, _ in modules}:
         (root / package).mkdir(parents=True, exist_ok=True)
-        (root / package / "__init__.py").write_text(f'"""Package {package}."""\n')
+        (root / package / "__init__.py").write_text(f'"""Package {package}."""\n', encoding="utf-8")
 
     for index, (package, module) in enumerate(modules):
         others = rng.sample(modules[:index] or modules[:1], k=min(4, max(1, index)))
@@ -50,7 +50,7 @@ def generate(root: Path, files: int = 200, functions_per_file: int = 12, seed: i
                 f"            fn{(f + 1) % functions_per_file}(record, 0)",
                 "    return record", "", "",
             ]
-        (root / package / f"{module}.py").write_text("\n".join(lines))
+        (root / package / f"{module}.py").write_text("\n".join(lines), encoding="utf-8")
     return root
 
 

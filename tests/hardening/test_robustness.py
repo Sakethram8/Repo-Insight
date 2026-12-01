@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -22,7 +23,7 @@ def index(root: Path, files: dict[str, bytes | str]):
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data if isinstance(data, bytes) else data.encode())
-    (root / "ok.py").write_text(OK)
+    (root / "ok.py").write_text(OK, encoding="utf-8")
     store = GraphStore.open(root)
     return store, index_repository(root, store)
 
@@ -59,7 +60,8 @@ class TestFilesThatAreNotReallyCode:
         ("windows.py", b"\xef\xbb\xbfdef f():\r\n    return 1\r\n"),
         ("only_comments.js", b"// nothing here\n/* at all */\n"),
         ("sp ace/unié 中.py".encode(), b"def f():\n    return 1\n"),
-        ("quo'te\".py", b"def f():\n    return 1\n"),
+        pytest.param("quo'te\".py", b"def f():\n    return 1\n", marks=pytest.mark.skipif(
+            sys.platform == "win32", reason="Windows file names cannot contain a double quote")),
     ], ids=["binary", "bad-utf8", "nul-bytes", "empty", "bom-crlf", "js-comments-only",
             "unicode-name", "quotes-in-name"])
     def test_they_never_stop_the_run(self, tmp_path, name, data):
@@ -82,7 +84,7 @@ class TestFilesThatAreNotReallyCode:
     @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
                         reason="root can read anything; Windows has no chmod 000")
     def test_an_unreadable_file_is_reported_not_fatal(self, tmp_path):
-        (tmp_path / "locked.py").write_text("def f(): pass\n")
+        (tmp_path / "locked.py").write_text("def f(): pass\n", encoding="utf-8")
         os.chmod(tmp_path / "locked.py", 0)
         try:
             store, report = index(tmp_path, {})
@@ -128,7 +130,7 @@ class TestAnInterruptedRunLeavesTheOldIndex:
             login = store.get_node("app.auth.login").summary
 
         auth = sample_repo / "app" / "auth.py"
-        auth.write_text(auth.read_text() + "\n\ndef added():\n    pass\n")
+        auth.write_text(auth.read_text(encoding="utf-8") + "\n\ndef added():\n    pass\n", encoding="utf-8")
 
         def explode(self, edges):
             raise RuntimeError("disk full")
@@ -158,7 +160,7 @@ class TestQueriesWhileIndexing:
         errors = []
         for round_ in range(25):
             (git_repo / "app" / f"gen_{round_}.py").write_text(
-                f"from app.db import query\n\ndef job_{round_}():\n    return query('x')\n")
+                f"from app.db import query\n\ndef job_{round_}():\n    return query('x')\n", encoding="utf-8")
             for tool, arguments in (("search_code", {"query": "login"}),
                                     ("get_source", {"fqn": "app.db.query"}),
                                     ("who_calls", {"fqn": "app.db.query"})):
@@ -187,7 +189,7 @@ class TestQueriesWhileIndexing:
             # Each server owns its connection on its own thread, as a real one does.
             workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0)
             for i in range(15):
-                (git_repo / "app" / f"{tag}_{i}.py").write_text(f"def {tag}_{i}():\n    pass\n")
+                (git_repo / "app" / f"{tag}_{i}.py").write_text(f"def {tag}_{i}():\n    pass\n", encoding="utf-8")
                 results.append(call(workspace, "search_code", {"query": "login"}))   # refreshes as it goes
 
         threads = [threading.Thread(target=hammer, args=(tag,)) for tag in ("alpha", "beta")]

@@ -68,7 +68,7 @@ class TestCallsThroughParameters:
         for rel, content in files.items():
             path = root / rel
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+            path.write_text(content, encoding="utf-8")
         store = GraphStore.open(root)
         index_repository(root, store)
         return store

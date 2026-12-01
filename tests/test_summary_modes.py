@@ -92,6 +92,8 @@ class TestModes:
         for variable in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
             monkeypatch.delenv(variable, raising=False)
         monkeypatch.setenv("HOME", str(tmp_path))            # no `ant auth login` profile
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows reads the home folder from here
+        monkeypatch.setenv("APPDATA", f"{tmp_path}/AppData/Roaming")
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
         backend, reason = build_backend(load_settings(tmp_path, mode="api"))
         assert backend is None and "ant auth login" in reason
@@ -336,7 +338,7 @@ def sync(names):
     for name in names:
         query(name)
     connect()
-''')
+''', encoding="utf-8")
         with GraphStore.open(sample_repo) as store:
             index_repository(sample_repo, store)
             outline = store.get_node("app.sync.sync").flow_summary
@@ -369,7 +371,7 @@ def sync(names):
     def test_an_invented_step_leaves_the_generated_outline(self, sample_repo):
         (sample_repo / "app" / "sync.py").write_text(
             "from app.db import query, connect\n\ndef sync(names):\n"
-            "    if not names:\n        return None\n    query(names)\n    connect()\n")
+            "    if not names:\n        return None\n    query(names)\n    connect()\n", encoding="utf-8")
         with GraphStore.open(sample_repo) as store:
             index_repository(sample_repo, store)
             backend = ScriptedBackend(lambda item: {"summary": "Queries names and connects",
@@ -399,7 +401,7 @@ class TestRollups:
         summarize_repository(indexed, sample_repo, ScriptedBackend(), include_edges=False)
         written = indexed.get_node("dir:app").summary
         (sample_repo / "tests" / "test_login.py").write_text(
-            (sample_repo / "tests" / "test_login.py").read_text() + "\n# touched\n")
+            (sample_repo / "tests" / "test_login.py").read_text(encoding="utf-8") + "\n# touched\n", encoding="utf-8")
         index_repository(sample_repo, indexed)
         app = indexed.get_node("dir:app")
         assert (app.summary, app.summary_stale) == (written, False)
@@ -415,7 +417,7 @@ class TestRollups:
         app = indexed.get_node("dir:app")
         assert (app.summary, app.summary_stale) == (written, True)
 
-        (sample_repo / "app" / "jobs.py").write_text("def purge():\n    pass\n")
+        (sample_repo / "app" / "jobs.py").write_text("def purge():\n    pass\n", encoding="utf-8")
         index_repository(sample_repo, indexed)
         app = indexed.get_node("dir:app")
         assert app.summary_source == "heuristic" and not app.summary_stale

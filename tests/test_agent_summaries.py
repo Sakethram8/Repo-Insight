@@ -125,7 +125,7 @@ class TestChecks:
         work = dispatch("summary_work", {"level": "symbols", "limit": 25}, service)
         item = next(i for i in work["items"] if i["id"] == "app.models.AdminUser.display")
         models = agent_repo / "app" / "models.py"
-        models.write_text(models.read_text().replace('f"admin:{self.name}"', 'f"ADMIN:{self.name}"'))
+        models.write_text(models.read_text(encoding="utf-8").replace('f"admin:{self.name}"', 'f"ADMIN:{self.name}"'), encoding="utf-8")
         index_repository(agent_repo, indexed)
         result = dispatch("submit_summaries", {"items": [write_summary(item)]}, service)
         assert "changed after this was handed out" in result["rejected"][0]["reason"]
@@ -241,6 +241,8 @@ class TestCli:
     def repo(self, sample_repo, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # Windows reads the home folder from here
+        monkeypatch.setenv("APPDATA", f"{tmp_path}/home/AppData/Roaming")
         assert main(["index", str(sample_repo), "--no-embed"]) == 0
         return sample_repo
 

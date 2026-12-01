@@ -13,10 +13,14 @@ from repo_insight.store import GraphStore
 
 @pytest.fixture(autouse=True, scope="session")
 def _maps_in_a_temporary_folder(tmp_path_factory):
-    """Maps live in the user's data folder; a test never writes to the real one.
-    Session-wide, so fixtures of any scope see it before they build a map."""
+    """Maps live in the user's data folder, settings in the user's config folder; a test
+    never reads or writes the real ones. Session-wide, so fixtures of any scope see it
+    before they build a map."""
+    config = tmp_path_factory.mktemp("config-home")
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("REPO_INSIGHT_DATA_DIR", str(tmp_path_factory.mktemp("maps-home")))
+        patch.setenv("XDG_CONFIG_HOME", str(config))        # Linux, macOS
+        patch.setenv("APPDATA", str(config))                # Windows
         yield
 
 SAMPLE = {
@@ -110,7 +114,7 @@ def write_sample(root: Path) -> Path:
     for rel, content in SAMPLE.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content.lstrip("\n"))
+        path.write_text(content.lstrip("\n"), encoding="utf-8")
     return root
 
 

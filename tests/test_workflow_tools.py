@@ -117,6 +117,8 @@ def home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / "bin").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows reads the home folder from here
+    monkeypatch.setenv("APPDATA", f"{home}/AppData/Roaming")
     monkeypatch.setenv("PATH", str(home / "bin"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.delenv("REPO_INSIGHT_EMBED_BACKEND", raising=False)
@@ -162,7 +164,7 @@ def test_init_adds_hooks_only_with_with_hooks(sample_repo, home):
     assert (sample_repo / ".mcp.json").exists()
     assert not (sample_repo / ".claude/settings.local.json").exists()
     run_init(sample_repo, yes=True, agents="claude", hooks=True, say=lambda m: None)
-    settings = json.loads((sample_repo / ".claude/settings.local.json").read_text())
+    settings = json.loads((sample_repo / ".claude/settings.local.json").read_text(encoding="utf-8"))
     assert "repo_insight.hooks checked" in json.dumps(settings)
     # the choice is remembered: a later connect keeps the hooks
     assert main(["-C", str(sample_repo), "connect", "--agent", "claude", "--scope", "project"]) == 0

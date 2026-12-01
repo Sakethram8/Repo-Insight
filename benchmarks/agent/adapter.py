@@ -126,7 +126,7 @@ def handler(upstream: str, retry_empty: int = 0,
                     self._send(reply, buffered)
                     return
                 if retries_log is not None:
-                    with open(retries_log, "a") as log:
+                    with open(retries_log, "a", encoding="utf-8") as log:
                         log.write(json.dumps({"retry": attempt + 1}) + "\n")
             with reply:
                 self.send_response(reply.status)

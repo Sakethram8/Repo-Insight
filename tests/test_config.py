@@ -48,9 +48,9 @@ def test_user_config_location_follows_the_platform(home):
 
 def test_set_value_keeps_comments(tmp_path):
     path = tmp_path / "config.toml"
-    path.write_text("# mine\n[agents]\nscope = \"user\"  # why\n")
+    path.write_text("# mine\n[agents]\nscope = \"user\"  # why\n", encoding="utf-8")
     set_value(path, "summaries.mode", "local")
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     assert "# mine" in text and "# why" in text
     assert load_config(None, environ={"XDG_CONFIG_HOME": str(tmp_path / "none")},
                        home=tmp_path).get("summaries.mode") is None
@@ -65,7 +65,7 @@ def test_secrets_are_refused(tmp_path, key):
 def test_a_broken_file_names_itself(home, tmp_path):
     path = project_config_path(tmp_path)
     path.parent.mkdir(parents=True)
-    path.write_text("agents = [\n")
+    path.write_text("agents = [\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="config.toml"):
         load_config(tmp_path, environ={}, home=home)
 
@@ -79,7 +79,7 @@ class TestARepositorysOwnFile:
         repo = tmp_path / "cloned"
         shared = shared_config_path(repo)
         shared.parent.mkdir(parents=True)
-        shared.write_text(text)
+        shared.write_text(text, encoding="utf-8")
         return repo
 
     def test_it_cannot_send_the_code_or_the_key_anywhere(self, home, tmp_path):
@@ -119,4 +119,4 @@ def test_config_set_shared_refuses_what_a_clone_should_not_get(tmp_path, capsys)
     assert main(["-C", str(repo), "config", "set", "summaries.local.url", "http://x", "--shared"]) == 2
     assert not shared_config_path(repo).exists()
     assert main(["-C", str(repo), "config", "set", "summaries.mode", "off", "--shared"]) == 0
-    assert "off" in shared_config_path(repo).read_text()
+    assert "off" in shared_config_path(repo).read_text(encoding="utf-8")

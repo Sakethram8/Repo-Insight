@@ -318,7 +318,7 @@ def sync(names):
 
 @pytest.fixture
 def flow_repo(sample_repo):
-    (sample_repo / "app" / "sync.py").write_text(FLOW_MODULE)
+    (sample_repo / "app" / "sync.py").write_text(FLOW_MODULE, encoding="utf-8")
     store = GraphStore.open(sample_repo)
     index_repository(sample_repo, store)
     yield sample_repo, store
@@ -377,7 +377,7 @@ class TestIndexedFlow:
     def test_reindexing_replaces_sites_rather_than_adding(self, flow_repo):
         repo, store = flow_repo
         before = len(store.flow_sites(src="app.sync.sync"))
-        (repo / "app" / "sync.py").write_text(FLOW_MODULE + "\n# touched\n")
+        (repo / "app" / "sync.py").write_text(FLOW_MODULE + "\n# touched\n", encoding="utf-8")
         index_repository(repo, store)
         assert len(store.flow_sites(src="app.sync.sync")) == before
 
@@ -386,11 +386,11 @@ class TestIndexedFlow:
         node = store.get_node("app.sync.sync")
         store.set_flow_summary(node.id, "retries each name, then marks done", "agent", node.body_hash)
         store.commit()
-        (repo / "app" / "sync.py").write_text(FLOW_MODULE + "\n\ndef other():\n    pass\n")
+        (repo / "app" / "sync.py").write_text(FLOW_MODULE + "\n\ndef other():\n    pass\n", encoding="utf-8")
         index_repository(repo, store)
         assert store.get_node("app.sync.sync").flow_summary == "retries each name, then marks done"
 
-        (repo / "app" / "sync.py").write_text(FLOW_MODULE.replace('query("done")', 'query("finished")'))
+        (repo / "app" / "sync.py").write_text(FLOW_MODULE.replace('query("done")', 'query("finished")'), encoding="utf-8")
         index_repository(repo, store)
         assert store.get_node("app.sync.sync").flow_source == "heuristic"
 
@@ -468,7 +468,7 @@ class TestTools:
 
     def test_logic_flow_hides_noise_unless_asked(self, service):
         (service.repo_root / "app" / "noisy.py").write_text(
-            "def tidy(name):\n    name.strip()\n    print(name)\n    return name\n")
+            "def tidy(name):\n    name.strip()\n    print(name)\n    return name\n", encoding="utf-8")
         index_repository(service.repo_root, service.store)
         service.invalidate()
         assert dispatch("logic_flow", {"fqn": "tidy"}, service)["steps"] == []
@@ -512,7 +512,7 @@ def git(repo: Path, *args: str) -> None:
 
 @pytest.fixture
 def committed_flow_repo(git_repo):
-    (git_repo / "app" / "sync.py").write_text(FLOW_MODULE)
+    (git_repo / "app" / "sync.py").write_text(FLOW_MODULE, encoding="utf-8")
     git(git_repo, "add", "-A")
     git(git_repo, "-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-qm", "sync")
     store = GraphStore.open(git_repo)
@@ -525,7 +525,7 @@ class TestBehaviourChanges:
     def test_a_changed_guard_is_flagged(self, committed_flow_repo):
         repo, store = committed_flow_repo
         auth = repo / "app" / "auth.py"
-        auth.write_text(auth.read_text().replace("if not password:", "if not password or not name:"))
+        auth.write_text(auth.read_text(encoding="utf-8").replace("if not password:", "if not password or not name:"), encoding="utf-8")
         index_repository(repo, store)
         changes = diff_impact(store, repo)["behaviour_changes"]
         login = next(c for c in changes if c["fqn"] == "app.auth.login")
@@ -537,9 +537,9 @@ class TestBehaviourChanges:
     def test_a_moved_call_is_flagged_as_a_reorder(self, committed_flow_repo):
         repo, store = committed_flow_repo
         auth = repo / "app" / "auth.py"
-        text = auth.read_text()
+        text = auth.read_text(encoding="utf-8")
         auth.write_text(text.replace("    config.DEBUG = True\n    rows = query(name)\n",
-                                     "    rows = query(name)\n    config.DEBUG = True\n"))
+                                     "    rows = query(name)\n    config.DEBUG = True\n"), encoding="utf-8")
         index_repository(repo, store)
         login = next(c for c in diff_impact(store, repo)["behaviour_changes"]
                      if c["fqn"] == "app.auth.login")
@@ -548,7 +548,7 @@ class TestBehaviourChanges:
     def test_a_cosmetic_edit_is_not_a_behaviour_change(self, committed_flow_repo):
         repo, store = committed_flow_repo
         auth = repo / "app" / "auth.py"
-        auth.write_text(auth.read_text().replace('"password required"', '"a password is required"'))
+        auth.write_text(auth.read_text(encoding="utf-8").replace('"password required"', '"a password is required"'), encoding="utf-8")
         index_repository(repo, store)
         result = diff_impact(store, repo)
         assert [c["fqn"] for c in result["changed"]] == ["app.auth.login"]
@@ -557,7 +557,7 @@ class TestBehaviourChanges:
     def test_added_calls_in_a_committed_range(self, committed_flow_repo):
         repo, store = committed_flow_repo
         sync = repo / "app" / "sync.py"
-        sync.write_text(sync.read_text().replace('    query("done")\n', '    query("done")\n    connect()\n'))
+        sync.write_text(sync.read_text(encoding="utf-8").replace('    query("done")\n', '    query("done")\n    connect()\n'), encoding="utf-8")
         git(repo, "-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "-qam", "more")
         index_repository(repo, store)
         change = next(c for c in diff_impact(store, repo, "HEAD")["behaviour_changes"]

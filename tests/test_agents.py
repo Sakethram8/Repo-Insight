@@ -57,7 +57,7 @@ def spec() -> ServerSpec:
 
 def write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return path
 
 
@@ -91,7 +91,7 @@ class TestJsonConnectors:
         outcome = connector.install(spec, scope, repo)
         path = _where(rel, repo, home)
         assert outcome.action == "created" and outcome.target == str(path)
-        entry = json.loads(path.read_text())[key]["repo-insight"]
+        entry = json.loads(path.read_text(encoding="utf-8"))[key]["repo-insight"]
         assert entry["command"] == PYTHON
         assert entry["args"][:2] == ["-m", "repo_insight.mcp"]
         assert connector.registered(scope, repo) is not None
@@ -102,18 +102,18 @@ class TestJsonConnectors:
             key: {"other": {"command": "npx", "args": ["other-server"]}},
         }, indent=4))
         cls(FakeHost(home)).install(spec, scope, repo)
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         assert data["theme"] == "dark"
         assert data[key]["other"] == {"command": "npx", "args": ["other-server"]}
         assert "repo-insight" in data[key]
-        assert '\n    "theme"' in path.read_text()          # the file's own 4-space indent
+        assert '\n    "theme"' in path.read_text(encoding="utf-8")          # the file's own 4-space indent
 
     def test_installing_twice_changes_nothing(self, cls, scope, rel, key, home, repo, spec):
         connector = cls(FakeHost(home))
         connector.install(spec, scope, repo)
-        before = _where(rel, repo, home).read_text()
+        before = _where(rel, repo, home).read_text(encoding="utf-8")
         assert connector.install(spec, scope, repo).action == "unchanged"
-        assert _where(rel, repo, home).read_text() == before
+        assert _where(rel, repo, home).read_text(encoding="utf-8") == before
 
     def test_a_changed_interpreter_updates_the_entry(self, cls, scope, rel, key, home, repo, spec):
         connector = cls(FakeHost(home))
@@ -128,7 +128,7 @@ class TestJsonConnectors:
         connector.install(spec, scope, repo)
         connector.install(ServerSpec(command="/new/python"), scope, repo)
         backup = path.with_name(path.name + BACKUP_SUFFIX)
-        assert backup.read_text() == '{"theme": "dark"}\n'
+        assert backup.read_text(encoding="utf-8") == '{"theme": "dark"}\n'
 
     def test_dry_run_writes_nothing_but_shows_the_diff(self, cls, scope, rel, key, home, repo, spec):
         outcome = cls(FakeHost(home)).install(spec, scope, repo, dry_run=True)
@@ -142,7 +142,7 @@ class TestJsonConnectors:
         connector = cls(FakeHost(home))
         connector.install(spec, scope, repo)
         assert connector.remove(scope, repo).action == "removed"
-        assert json.loads(path.read_text())[key] == {"other": {"command": "npx"}}
+        assert json.loads(path.read_text(encoding="utf-8"))[key] == {"other": {"command": "npx"}}
         assert connector.remove(scope, repo).action == "absent"
 
     def test_a_file_with_comments_is_left_alone(self, cls, scope, rel, key, home, repo, spec):
@@ -152,42 +152,42 @@ class TestJsonConnectors:
         assert outcome.action == "manual" and not outcome.ok
         assert "comments" in outcome.notes[-1]
         assert "repo-insight" in json.loads(outcome.snippet)[key]
-        assert path.read_text() == original
+        assert path.read_text(encoding="utf-8") == original
 
     def test_invalid_json_is_left_alone(self, cls, scope, rel, key, home, repo, spec):
         path = write(_where(rel, repo, home), "{ not json")
         outcome = cls(FakeHost(home)).install(spec, scope, repo)
-        assert outcome.action == "manual" and path.read_text() == "{ not json"
+        assert outcome.action == "manual" and path.read_text(encoding="utf-8") == "{ not json"
 
 
 class TestRepoPinning:
     def test_claude_project_entry_uses_the_project_dir(self, home, repo, spec):
         ClaudeCode(FakeHost(home)).install(spec, PROJECT, repo)
-        args = json.loads((repo / ".mcp.json").read_text())["mcpServers"]["repo-insight"]["args"]
+        args = json.loads((repo / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["repo-insight"]["args"]
         assert args[-2:] == ["--repo", "."]
 
     def test_vscode_project_entry_follows_the_workspace(self, home, repo, spec):
         VSCode(FakeHost(home)).install(spec, PROJECT, repo)
-        entry = json.loads((repo / ".vscode/mcp.json").read_text())["servers"]["repo-insight"]
+        entry = json.loads((repo / ".vscode/mcp.json").read_text(encoding="utf-8"))["servers"]["repo-insight"]
         assert entry["type"] == "stdio"
         assert entry["args"][-2:] == ["--repo", "${workspaceFolder}"]
 
     def test_other_project_entries_name_the_repo(self, home, repo, spec):
         Gemini(FakeHost(home)).install(spec, PROJECT, repo)
-        entry = json.loads((repo / ".gemini/settings.json").read_text())["mcpServers"]["repo-insight"]
+        entry = json.loads((repo / ".gemini/settings.json").read_text(encoding="utf-8"))["mcpServers"]["repo-insight"]
         assert entry["args"][-2:] == ["--repo", str(repo)]
 
     def test_user_entry_is_repo_independent_when_the_agent_starts_in_the_project(
             self, home, repo, spec):
         outcome = Gemini(FakeHost(home)).install(spec, USER, repo)
-        entry = json.loads((home / ".gemini/settings.json").read_text())["mcpServers"]["repo-insight"]
+        entry = json.loads((home / ".gemini/settings.json").read_text(encoding="utf-8"))["mcpServers"]["repo-insight"]
         assert "--repo" not in entry["args"] and not outcome.notes
 
     def test_user_entry_is_never_pinned_even_when_the_agent_starts_elsewhere(
             self, home, repo, spec):
         outcome = Windsurf(FakeHost(home)).install(spec, USER, repo)
         path = home / ".codeium/windsurf/mcp_config.json"
-        assert "--repo" not in json.loads(path.read_text())["mcpServers"]["repo-insight"]["args"]
+        assert "--repo" not in json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["repo-insight"]["args"]
         assert "pass the repository path" in outcome.notes[0]
 
 
@@ -208,7 +208,7 @@ args = ["-y", "docs-mcp"]  # keep this comment
     def test_adds_a_table_and_keeps_comments(self, home, repo, spec):
         path = write(home / ".codex/config.toml", self.EXISTING)
         outcome = Codex(FakeHost(home)).install(spec, USER, repo)
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         assert outcome.action == "created"
         assert text.startswith(self.EXISTING)
         assert "# keep this comment" in text
@@ -221,7 +221,7 @@ args = ["-y", "docs-mcp"]  # keep this comment
     def test_env_is_written_as_a_subtable(self, home, repo):
         spec = ServerSpec(command=PYTHON, env={"REPO_INSIGHT_EMBED_BACKEND": "none"})
         Codex(FakeHost(home)).install(spec, USER, repo)
-        doc = tomlkit.parse((home / ".codex/config.toml").read_text()).unwrap()
+        doc = tomlkit.parse((home / ".codex/config.toml").read_text(encoding="utf-8")).unwrap()
         assert doc["mcp_servers"]["repo-insight"]["env"] == {"REPO_INSIGHT_EMBED_BACKEND": "none"}
 
     def test_codex_home_is_honoured(self, home, repo, spec, tmp_path):
@@ -241,20 +241,20 @@ args = ["-y", "docs-mcp"]  # keep this comment
         codex.install(spec, USER, repo)
         assert codex.install(spec, USER, repo).action == "unchanged"
         assert codex.remove(USER, repo).action == "removed"
-        assert path.read_text() == self.EXISTING
+        assert path.read_text(encoding="utf-8") == self.EXISTING
 
     def test_removing_the_last_server_drops_the_table(self, home, repo, spec):
         codex = Codex(FakeHost(home))
         codex.install(spec, USER, repo)
         codex.remove(USER, repo)
-        assert "mcp_servers" not in (home / ".codex/config.toml").read_text()
+        assert "mcp_servers" not in (home / ".codex/config.toml").read_text(encoding="utf-8")
 
     def test_invalid_toml_is_left_alone(self, home, repo, spec):
         path = write(home / ".codex/config.toml", "model = \n")
         outcome = Codex(FakeHost(home)).install(spec, USER, repo)
         assert outcome.action == "manual"
         assert "[mcp_servers.repo-insight]" in outcome.snippet
-        assert path.read_text() == "model = \n"
+        assert path.read_text(encoding="utf-8") == "model = \n"
 
 
 # ---------------------------------------------------------------------------
@@ -292,13 +292,13 @@ class TestClaudeUserScope:
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]}]}}))
         ClaudeCode(host).install(spec, USER, repo, hooks=True)
         ClaudeCode(host).install(spec, USER, repo, hooks=True)
-        settings = json.loads((home / ".claude/settings.json").read_text())
+        settings = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8"))
         groups = settings["hooks"]["PostToolUse"]
         assert settings["model"] == "opus" and groups[0]["hooks"][0]["command"] == "mine"
         ours = [g for g in groups if "repo_insight.hooks checked" in g["hooks"][0]["command"]]
         assert len(ours) == 1 and ours[0]["matcher"] == "Edit|Write|MultiEdit"
         ClaudeCode(host).remove(USER, repo)
-        settings = json.loads((home / ".claude/settings.json").read_text())
+        settings = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8"))
         assert settings["hooks"]["PostToolUse"] == groups[:1]
 
     def test_hooks_are_opt_in(self, home, repo, spec):
@@ -314,7 +314,7 @@ class TestClaudeUserScope:
     def test_project_scope_puts_the_hook_in_local_settings(self, home, repo, spec):
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
         ClaudeCode(host).install(spec, PROJECT, repo, hooks=True)
-        local = json.loads((repo / ".claude/settings.local.json").read_text())
+        local = json.loads((repo / ".claude/settings.local.json").read_text(encoding="utf-8"))
         assert "repo_insight.hooks checked" in local["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         assert not (repo / ".claude/settings.json").exists()
         ClaudeCode(host).remove(PROJECT, repo)
@@ -409,12 +409,12 @@ class TestOpenCode:
         oc = self.connector(home)
         outcome = oc.install(spec, USER, repo)
         assert outcome.action == "created"
-        config = json.loads((home / ".config/opencode/opencode.json").read_text())
+        config = json.loads((home / ".config/opencode/opencode.json").read_text(encoding="utf-8"))
         assert config["mcp"]["repo-insight"] == {
             "type": "local", "command": [PYTHON, "-m", "repo_insight.mcp"], "enabled": True}
         guide = home / ".config/opencode/repo-insight.md"
         assert config["instructions"] == [str(guide)]
-        assert guide.read_text() == AGENT_GUIDE
+        assert guide.read_text(encoding="utf-8") == AGENT_GUIDE
         assert not any(repo.iterdir())                       # nothing written into the repo
 
     def test_keeps_what_the_user_had_and_is_idempotent(self, home, repo, spec):
@@ -423,7 +423,7 @@ class TestOpenCode:
             "mcp": {"other": {"type": "remote", "url": "https://example.com"}}}))
         oc = self.connector(home)
         oc.install(spec, USER, repo)
-        config = json.loads(path.read_text())
+        config = json.loads(path.read_text(encoding="utf-8"))
         assert config["model"] == "x/y" and "other" in config["mcp"]
         assert config["instructions"][0] == "~/my-rules.md" and len(config["instructions"]) == 2
         assert oc.install(spec, USER, repo).action == "unchanged"
@@ -431,16 +431,16 @@ class TestOpenCode:
     def test_an_old_guide_is_rewritten(self, home, repo, spec):
         oc = self.connector(home)
         oc.install(spec, USER, repo)
-        oc.guide_path.write_text("old words")
+        oc.guide_path.write_text("old words", encoding="utf-8")
         assert oc.install(spec, USER, repo).action == "updated"
-        assert oc.guide_path.read_text() != "old words"
+        assert oc.guide_path.read_text(encoding="utf-8") != "old words"
 
     def test_remove_takes_out_entry_guide_and_listing(self, home, repo, spec):
         path = write(home / ".config/opencode/opencode.json", json.dumps({"instructions": ["a.md"]}))
         oc = self.connector(home)
         oc.install(spec, USER, repo)
         assert oc.remove(USER, repo).action == "removed"
-        config = json.loads(path.read_text())
+        config = json.loads(path.read_text(encoding="utf-8"))
         assert config == {"instructions": ["a.md"], "mcp": {}}
         assert not oc.guide_path.exists() and not oc.plugin_path.exists()
 
@@ -456,7 +456,7 @@ class TestOpenCode:
     def test_writes_the_after_edit_plugin(self, home, repo, spec):
         oc = self.connector(home)
         oc.install(spec, USER, repo, hooks=True)
-        plugin = (home / ".config/opencode/plugin/repo-insight.js").read_text()
+        plugin = (home / ".config/opencode/plugin/repo-insight.js").read_text(encoding="utf-8")
         assert '"tool.execute.after"' in plugin and json.dumps(PYTHON) in plugin
         assert "repo_insight.hooks" in plugin and "checked" in plugin
 
@@ -464,7 +464,7 @@ class TestOpenCode:
         path = write(home / ".config/opencode/opencode.jsonc", '{\n  // mine\n  "model": "a/b"\n}\n')
         outcome = self.connector(home).install(spec, USER, repo)
         assert outcome.action == "manual" and "instructions" in outcome.snippet
-        assert "// mine" in path.read_text()
+        assert "// mine" in path.read_text(encoding="utf-8")
         assert not (home / ".config/opencode/opencode.json").exists()
 
     def test_dry_run_writes_nothing(self, home, repo, spec):

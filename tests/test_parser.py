@@ -180,7 +180,7 @@ class TestFullCalleeExpression:
     """Parser must return full callee expression, not just the method name."""
 
     def _parse_snippet(self, code: str) -> list[CallEdge]:
-        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False, encoding="utf-8") as f:
             f.write(code)
             f.flush()
             tmp_path = Path(f.name)
@@ -229,7 +229,7 @@ class TestImportedNames:
     """from X import a, b → two ImportRef objects, each with imported_name set."""
 
     def _parse_snippet(self, code: str):
-        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False, encoding="utf-8") as f:
             f.write(code)
             f.flush()
             tmp_path = Path(f.name)
@@ -272,7 +272,7 @@ class TestEdgeCases:
     def test_self_dot_call_returns_full_expr(self):
         """self.foo() → callee_expr must be 'self.foo', not just 'foo'."""
         code = "class MyClass:\n    def bar(self):\n        self.foo()\n"
-        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
+        with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False, encoding="utf-8") as f:
             f.write(code)
             f.flush()
             tmp_path = Path(f.name)

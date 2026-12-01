@@ -154,36 +154,35 @@ def test_a_compiled_frame_maps_back_to_its_typescript_line(tmp_path):
     dist = tmp_path / "dist"
     dist.mkdir()
     (dist / "service.js").write_text("a\nb\nfunction promote() {}\nc\n    function create() {}\n"
-                                     "//# sourceMappingURL=service.js.map\n")
-    (dist / "service.js.map").write_text(json.dumps(smap))
+                                     "//# sourceMappingURL=service.js.map\n", encoding="utf-8")
+    (dist / "service.js.map").write_text(json.dumps(smap), encoding="utf-8")
     found = SourceMap(smap, dist).original(2, 0)
     assert found == (str(tmp_path / "src" / "service.ts"), 5)
     assert SourceMap(smap, dist).original(4, 4) == (str(tmp_path / "src" / "service.ts"), 11)
     # inline maps work too, and a Node profile's frames land on the .ts lines
     inline = base64.b64encode(json.dumps(smap).encode()).decode()
     (dist / "inline.js").write_text("a\nb\nfunction promote() {}\n"
-                                    f"//# sourceMappingURL=data:application/json;base64,{inline}\n")
+                                    f"//# sourceMappingURL=data:application/json;base64,{inline}\n", encoding="utf-8")
     profile = {"nodes": [
-        {"id": 1, "callFrame": {"url": f"file://{dist}/inline.js", "lineNumber": -1, "functionName": ""},
+        {"id": 1, "callFrame": {"url": (dist / "inline.js").as_uri(), "lineNumber": -1, "functionName": ""},
          "children": [2]},
-        {"id": 2, "callFrame": {"url": f"file://{dist}/inline.js", "lineNumber": 2, "columnNumber": 0,
+        {"id": 2, "callFrame": {"url": (dist / "inline.js").as_uri(), "lineNumber": 2, "columnNumber": 0,
                                 "functionName": "caller"}, "children": [3]},
-        {"id": 3, "callFrame": {"url": f"file://{dist}/service.js", "lineNumber": 4, "columnNumber": 4,
+        {"id": 3, "callFrame": {"url": (dist / "service.js").as_uri(), "lineNumber": 4, "columnNumber": 4,
                                 "functionName": "create"}, "children": []}]}
-    (tmp_path / "p.cpuprofile").write_text(json.dumps(profile))
+    (tmp_path / "p.cpuprofile").write_text(json.dumps(profile), encoding="utf-8")
     pairs = node_pairs([str(tmp_path / "p.cpuprofile")], tmp_path)
     assert (("src/service.ts", 6, "caller"), ("src/service.ts", 12, "create")) in pairs
 
 
-def test_frames_node_already_mapped_are_kept():
-    frame = {"url": "/repo/src/a.ts", "lineNumber": 9, "functionName": "f", "mapped": True}
+def test_frames_node_already_mapped_are_kept(tmp_path):
+    repo = tmp_path / "repo"
+    frame = {"url": str(repo / "src" / "a.ts"), "lineNumber": 9, "functionName": "f", "mapped": True}
     profile = {"nodes": [{"id": 1, "callFrame": frame, "children": [2]},
                          {"id": 2, "callFrame": {**frame, "lineNumber": 19, "functionName": "g"},
                           "children": []}]}
-    import tempfile
-    with tempfile.TemporaryDirectory() as tmp:
-        (Path(tmp) / "p.cpuprofile").write_text(json.dumps(profile))
-        pairs = node_pairs([str(Path(tmp) / "p.cpuprofile")], Path("/repo"))
+    (tmp_path / "p.cpuprofile").write_text(json.dumps(profile), encoding="utf-8")
+    pairs = node_pairs([str(tmp_path / "p.cpuprofile")], repo)
     assert (("src/a.ts", 10, "f"), ("src/a.ts", 20, "g")) in pairs
 
 

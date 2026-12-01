@@ -26,7 +26,7 @@ def settle(workspace: Workspace, root: Path) -> None:
 
 def touch_later(path: Path, text: str) -> None:
     """Rewrite a file with an mtime safely after anything already indexed."""
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     future = time.time() + 5
     os.utime(path, (future, future))
 
@@ -157,7 +157,7 @@ class TestFirstUse:
 
         other = write_sample(tmp_path / "other")
         (other / ".git").mkdir()
-        (other / "app" / "extra.py").write_text("def only_in_other():\n    pass\n")
+        (other / "app" / "extra.py").write_text("def only_in_other():\n    pass\n", encoding="utf-8")
         with GraphStore.open(other) as store:        # the user set this repository up
             index_repository(other, store)
         result = call(workspace, "get_source", {"fqn": "only_in_other", "repo": str(other)})
@@ -169,20 +169,20 @@ class TestStaleness:
     def test_a_changed_file_is_picked_up(self, workspace, git_repo):
         call(workspace, "start_here")
         touch_later(git_repo / "app" / "db.py",
-                    (git_repo / "app" / "db.py").read_text() + "\n\ndef vacuum_tables():\n    pass\n")
+                    (git_repo / "app" / "db.py").read_text(encoding="utf-8") + "\n\ndef vacuum_tables():\n    pass\n")
         result = call(workspace, "get_source", {"fqn": "vacuum_tables"})
         assert result["fqn"] == "app.db.vacuum_tables"
 
     def test_a_new_file_is_picked_up(self, workspace, git_repo):
         call(workspace, "start_here")
-        (git_repo / "app" / "cache.py").write_text("def warm_cache():\n    pass\n")
+        (git_repo / "app" / "cache.py").write_text("def warm_cache():\n    pass\n", encoding="utf-8")
         assert call(workspace, "get_source", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
 
     def test_a_slow_refresh_answers_from_the_old_index_with_a_note(self, git_repo, monkeypatch):
         workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0, refresh_wait=0)
         call(workspace, "start_here")
         release = hold_index_runs(monkeypatch)
-        touch_later(git_repo / "app" / "db.py", (git_repo / "app" / "db.py").read_text() + "\n")
+        touch_later(git_repo / "app" / "db.py", (git_repo / "app" / "db.py").read_text(encoding="utf-8") + "\n")
         result = call(workspace, "get_source", {"fqn": "app.db.query"})
         assert result["fqn"] == "app.db.query"
         assert "refreshing" in result["index_note"]
@@ -217,7 +217,7 @@ class TestStaleness:
             return real_parse(path, root)
 
         monkeypatch.setattr(indexer, "parse_file", picky_parse)
-        (git_repo / "app" / "broken.py").write_text("def x(:\n")
+        (git_repo / "app" / "broken.py").write_text("def x(:\n", encoding="utf-8")
         call(workspace, "start_here")
         state = workspace.state(git_repo.resolve())
         first_job = state.job
@@ -228,7 +228,7 @@ class TestStaleness:
     def test_a_touch_without_an_edit_refreshes_once_then_settles(self, workspace, git_repo):
         call(workspace, "start_here")
         state = workspace.state(git_repo.resolve())
-        touch_later(git_repo / "app" / "db.py", (git_repo / "app" / "db.py").read_text())
+        touch_later(git_repo / "app" / "db.py", (git_repo / "app" / "db.py").read_text(encoding="utf-8"))
         call(workspace, "search_code", {"query": "login"})
         refresh = state.job
         assert refresh.kind == "refresh"
@@ -242,7 +242,7 @@ class TestStaleness:
         first = Workspace(cwd=git_repo, embed=False, legacy_tools=True)
         call(first, "start_here")
         settle(first, git_repo)
-        (git_repo / "app" / "cache.py").write_text("def warm_cache():\n    pass\n")
+        (git_repo / "app" / "cache.py").write_text("def warm_cache():\n    pass\n", encoding="utf-8")
         later = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0)
         assert call(later, "get_source", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
 

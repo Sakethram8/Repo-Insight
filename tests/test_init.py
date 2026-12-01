@@ -18,6 +18,8 @@ def home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / "bin").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows reads the home folder from here
+    monkeypatch.setenv("APPDATA", f"{home}/AppData/Roaming")
     monkeypatch.setenv("PATH", str(home / "bin"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     for variable in ("REPO_INSIGHT_SUMMARY_BACKEND", "REPO_INSIGHT_SUMMARY_URL",
@@ -42,7 +44,7 @@ class TestInit:
     def test_it_registers_the_agents_it_is_told_to(self, sample_repo, home):
         said: list[str] = []
         run_init(sample_repo, yes=True, agents="claude", say=said.append)
-        entry = json.loads((sample_repo / ".mcp.json").read_text())["mcpServers"]["repo-insight"]
+        entry = json.loads((sample_repo / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["repo-insight"]
         assert entry["args"][:2] == ["-m", "repo_insight.mcp"]
         assert "Claude Code" in lines(said)
 
@@ -102,10 +104,10 @@ class TestInit:
     def test_running_it_twice_is_safe(self, sample_repo, home):
         run_init(sample_repo, yes=True, agents="claude", summaries="off",
                  say=lambda message: None)
-        before = (sample_repo / ".mcp.json").read_text()
+        before = (sample_repo / ".mcp.json").read_text(encoding="utf-8")
         said: list[str] = []
         run_init(sample_repo, yes=True, agents="claude", say=said.append)
-        assert (sample_repo / ".mcp.json").read_text() == before
+        assert (sample_repo / ".mcp.json").read_text(encoding="utf-8") == before
         assert load_config(sample_repo).get("summaries.mode") == "off"     # kept
 
 
@@ -126,7 +128,7 @@ class TestDoctor:
 
     def test_changed_files_are_noticed(self, sample_repo, home):
         run_init(sample_repo, yes=True, agents="", summaries="off", say=lambda message: None)
-        (sample_repo / "app" / "extra.py").write_text("def added():\n    pass\n")
+        (sample_repo / "app" / "extra.py").write_text("def added():\n    pass\n", encoding="utf-8")
         assert "1 files changed since" in self.titles(sample_repo)["index"].detail
 
     def test_an_agent_that_is_installed_but_not_registered(self, sample_repo, home):
@@ -139,9 +141,9 @@ class TestDoctor:
         run_init(sample_repo, yes=True, agents="claude", summaries="off", say=lambda message: None)
         (home / ".claude").mkdir()
         config = sample_repo / ".mcp.json"
-        config.write_text(config.read_text().replace(
-            json.loads(config.read_text())["mcpServers"]["repo-insight"]["command"],
-            "/gone/python"))
+        data = json.loads(config.read_text(encoding="utf-8"))
+        data["mcpServers"]["repo-insight"]["command"] = "/gone/python"
+        config.write_text(json.dumps(data), encoding="utf-8")
         check = self.titles(sample_repo)["Claude Code"]
         assert not check.ok and "/gone/python is missing" in check.detail
 

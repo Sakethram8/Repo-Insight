@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pytest
 
@@ -121,6 +123,8 @@ class TestWhereTheMapLives:
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
         assert store_path(tmp_path / "r").parent.parent == (tmp_path / "xdg" / "repo-insight" / "maps").resolve()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no mode bits: the map folder "
+                        "is under the user's own profile, which only they can read")
     def test_only_the_user_can_read_it(self, tmp_path):
         import stat
         GraphStore.open(tmp_path / "repo").close()
@@ -182,8 +186,8 @@ def test_a_v12_map_moves_its_edges_into_key_order(tmp_path):
     from repo_insight.store import SCHEMA_VERSION, store_path
     repo = tmp_path / "repo"
     (repo / "pkg").mkdir(parents=True)
-    (repo / "pkg" / "__init__.py").write_text("")
-    (repo / "pkg" / "a.py").write_text("def f():\n    return g()\n\ndef g():\n    return 1\n")
+    (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pkg" / "a.py").write_text("def f():\n    return g()\n\ndef g():\n    return 1\n", encoding="utf-8")
     with GraphStore.open(repo) as store:
         index_repository(repo, store)
         before = sorted(tuple(r) for r in store.conn.execute("SELECT src, dst, kind, line FROM edges"))

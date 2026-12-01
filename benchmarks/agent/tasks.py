@@ -45,7 +45,7 @@ def fetch_verified(cache: Path, opener=urllib.request.urlopen) -> list[dict]:
     """SWE-bench Verified rows, fetched once through the datasets-server JSON API."""
     cached = cache / "swebench_verified.jsonl"
     if cached.exists():
-        return [json.loads(line) for line in cached.read_text().splitlines() if line.strip()]
+        return [json.loads(line) for line in cached.read_text(encoding="utf-8").splitlines() if line.strip()]
     cache.mkdir(parents=True, exist_ok=True)
     rows, offset = [], 0
     while True:
@@ -57,7 +57,7 @@ def fetch_verified(cache: Path, opener=urllib.request.urlopen) -> list[dict]:
         offset += len(batch)
         if not batch or offset >= page.get("num_rows_total", 0):
             break
-    cached.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    cached.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
     return rows
 
 
@@ -167,7 +167,7 @@ def select(rows: list[dict], count: int, seed: int = 7,
 
 
 def git(cwd: Path, *args: str) -> str:
-    result = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    result = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {result.stderr.strip()[:300]}")
     return result.stdout

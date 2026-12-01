@@ -108,13 +108,13 @@ class GraphStore:
         # SQLite's ~2 MB default cache the B-trees thrash. Up to 128 MB, used as needed.
         self.conn.execute("PRAGMA cache_size = -131072")
         try:
-            self.conn.executescript(_SCHEMA_PATH.read_text())
+            self.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
             self._check_version()
         except sqlite3.OperationalError:
             # The script indexes a column an older file's table lacks (v11's
             # reading_tree has no `origin`): migrate first, then finish the script.
             self._check_version()
-            self.conn.executescript(_SCHEMA_PATH.read_text())
+            self.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
         self._note_location()
 
     # -- lifecycle ----------------------------------------------------------
@@ -864,7 +864,7 @@ def _migrate_6_to_7(store: GraphStore) -> str:
 
     The search table is derived data: drop it and refill it from the nodes."""
     store.conn.execute("DROP TABLE IF EXISTS nodes_fts")
-    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
     store.conn.execute(_FILL_SEARCH_ROWS)
     return "7"
 
@@ -873,7 +873,7 @@ def _migrate_7_to_8(store: GraphStore) -> str:
     """v8 slims the step table (no text primary key, no file column). Steps are
     derived from the parse, so the table is recreated and every file reparsed once."""
     store.conn.execute("DROP TABLE IF EXISTS flow_sites")
-    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
     store.conn.execute("UPDATE files SET content_hash = '', indexed_at = 0")
     return "8"
 
@@ -881,13 +881,13 @@ def _migrate_7_to_8(store: GraphStore) -> str:
 def _migrate_8_to_9(store: GraphStore) -> str:
     """v9 adds entry and exit points. They are derived from the graph, so the table
     starts empty and the next index run fills it (even when no file changed)."""
-    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
     return "9"
 
 
 def _migrate_9_to_10(store: GraphStore) -> str:
     """v10 adds the reading tree: derived, filled by the next index run."""
-    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
     return "10"
 
 
@@ -895,7 +895,7 @@ def _migrate_10_to_11(store: GraphStore) -> str:
     """v11 records how each route step is linked. The tree is derived: recreate it
     and let the next index run fill it."""
     store.conn.execute("DROP TABLE IF EXISTS reading_tree")
-    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
     store.conn.execute("DELETE FROM meta WHERE key = 'tree_version'")
     return "11"
 
@@ -903,7 +903,7 @@ def _migrate_10_to_11(store: GraphStore) -> str:
 def _migrate_11_to_12(store: GraphStore) -> str:
     """v12 records which entry point each route starts at. Derived: recreated."""
     store.conn.execute("DROP TABLE IF EXISTS reading_tree")
-    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
     store.conn.execute("DELETE FROM meta WHERE key = 'tree_version'")
     return "12"
 
@@ -918,7 +918,7 @@ def _migrate_12_to_13(store: GraphStore) -> str:
     conn.execute("DROP INDEX IF EXISTS idx_edges_dst")
     conn.execute("DROP INDEX IF EXISTS idx_edges_kind")
     conn.execute("ALTER TABLE edges RENAME TO edges_v12")
-    conn.executescript(_SCHEMA_PATH.read_text())          # the new edges table and indexes
+    conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))          # the new edges table and indexes
     listed = ", ".join(columns)
     conn.execute(f"INSERT OR IGNORE INTO edges ({listed}) SELECT {listed} FROM edges_v12")
     conn.execute("DROP TABLE edges_v12")
@@ -929,7 +929,7 @@ def _migrate_13_to_14(store: GraphStore) -> str:
     """v14 searches identifiers by their words and modules by their path. The search
     table is derived: refilled from the nodes."""
     store.conn.execute("DROP TABLE IF EXISTS nodes_fts")
-    store.conn.executescript(_SCHEMA_PATH.read_text())
+    store.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
     store.conn.execute(_FILL_SEARCH_ROWS)
     return "14"
 

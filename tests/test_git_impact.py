@@ -20,7 +20,7 @@ def indexed_git_repo(git_repo):
 
 
 def edit(path, old, new):
-    path.write_text(path.read_text().replace(old, new))
+    path.write_text(path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
 
 
 class TestHunks:

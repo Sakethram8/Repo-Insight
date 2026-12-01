@@ -136,8 +136,9 @@ def parse_answer(text: str, worktree: Optional[Path] = None) -> tuple[list[str],
 def _clean_path(path: str, worktree: Optional[Path]) -> str:
     path = path.strip().replace("\\", "/")
     if worktree is not None:
-        for prefix in (str(worktree), str(worktree.resolve())):
-            if path.startswith(prefix):
+        for prefix in (worktree.as_posix(), worktree.resolve().as_posix()):
+            same = path.lower().startswith(prefix.lower()) if os.name == "nt" else path.startswith(prefix)
+            if same:                           # Windows paths ignore case
                 path = path[len(prefix):]
     while path.startswith(("./", "/")):
         path = path[2:] if path.startswith("./") else path[1:]
@@ -194,7 +195,7 @@ class ClaudeCode:
     def version(self) -> str:
         try:
             return subprocess.run([*self.binary, "--version"], capture_output=True, text=True,
-                                  timeout=30).stdout.strip()[:80]
+                                  timeout=30, encoding="utf-8", errors="replace").stdout.strip()[:80]
         except (OSError, subprocess.TimeoutExpired):
             return ""
 
@@ -258,22 +259,22 @@ def run_once(agent: ClaudeCode, task: Task, arm: Arm, repeat: int, worktree: Pat
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{arm.name}-{repeat}"
     config_path = out_dir / f"{stem}.mcp.json"
-    config_path.write_text(json.dumps(agent.mcp_config(worktree, arm.with_map), indent=2))
+    config_path.write_text(json.dumps(agent.mcp_config(worktree, arm.with_map), indent=2), encoding="utf-8")
     settings = agent.settings(arm) if arm.with_map else None
     settings_path = None
     if settings:
         settings_path = out_dir / f"{stem}.settings.json"
-        settings_path.write_text(json.dumps(settings, indent=2))
+        settings_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     transcript = out_dir / f"{stem}.jsonl"
     record = RunRecord(task=task.instance_id, arm=arm.name, rung=arm.rung, with_map=arm.with_map,
                        repeat=repeat, agent=agent.name, transcript=str(transcript))
     started = time.perf_counter()
     try:
-        with transcript.open("w") as log, (out_dir / f"{stem}.stderr").open("w") as errors:
+        with transcript.open("w", encoding="utf-8") as log, (out_dir / f"{stem}.stderr").open("w", encoding="utf-8") as errors:
             subprocess.run(agent.command(arm, config_path, settings_path),
                            input=localise_prompt(task, arm, agent.stage),
                            stdout=log, stderr=errors, text=True, cwd=worktree, timeout=timeout,
-                           env=agent.environment(arm))
+                           env=agent.environment(arm), encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         record.status, record.detail = "timeout", f"killed after {timeout}s"
     except OSError as exc:
@@ -298,7 +299,7 @@ def keep_patch(record: RunRecord, worktree: Path, target: Path) -> None:
     as its answer, and put the checkout back for the next run."""
     def git(*args: str) -> str:
         return subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True,
-                              check=True).stdout
+                              check=True, encoding="utf-8", errors="replace").stdout
     # The map's folder keeps its own .gitignore visible on purpose, so it is left
     # out by name: it is not part of the fix, and it must survive the clean-up.
     outside_map = ["--", ".", ":(exclude).repo-insight"]
@@ -306,7 +307,7 @@ def keep_patch(record: RunRecord, worktree: Path, target: Path) -> None:
     patch = git("diff", "--no-color", "--no-ext-diff", *outside_map)
     git("reset", "--quiet", "--hard")
     git("clean", "-fdq", "--exclude", ".repo-insight")
-    target.write_text(patch)
+    target.write_text(patch, encoding="utf-8")
     record.patch_file = str(target)
     from .tasks import _is_test_path, changed_lines, gold_functions
     record.answered = bool(patch.strip())
@@ -383,7 +384,7 @@ def read_transcript(path: Path, record: RunRecord, gold_files: list[str],
 
 def _events(path: Path) -> Iterable[dict]:
     try:
-        with path.open() as handle:
+        with path.open(encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
                 if line.startswith("{"):

@@ -59,17 +59,17 @@ class TestPayload:
 class TestHTML:
     def test_writes_one_self_contained_file(self, indexed, tmp_path):
         out = build_viewer(indexed, tmp_path / "map.html", repo_name="sample")
-        html = out.read_text()
+        html = out.read_text(encoding="utf-8")
         assert html.startswith("<!doctype html>")
         assert "/*__GRAPH_DATA__*/" not in html
         assert "<canvas" in html
 
     def test_pulls_nothing_from_the_network(self, indexed, tmp_path):
-        html = build_viewer(indexed, tmp_path / "map.html").read_text()
+        html = build_viewer(indexed, tmp_path / "map.html").read_text(encoding="utf-8")
         assert not re.search(r'(src|href)\s*=\s*["\']https?://', html)
 
     def test_the_embedded_data_is_valid_json(self, indexed, tmp_path):
-        html = build_viewer(indexed, tmp_path / "map.html").read_text()
+        html = build_viewer(indexed, tmp_path / "map.html").read_text(encoding="utf-8")
         raw = html.split("const DATA = ", 1)[1].split(";\n", 1)[0]
         assert json.loads(raw)["nodes"]
 
@@ -167,7 +167,7 @@ def test_no_field_of_a_node_overwrites_its_position(tmp_path):
     from repo_insight.store import GraphStore
     root = tmp_path / "repo"
     (root / "pkg").mkdir(parents=True)
-    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
     (root / "pkg" / "io.py").write_text(textwrap.dedent('''
         import subprocess
 
@@ -175,7 +175,7 @@ def test_no_field_of_a_node_overwrites_its_position(tmp_path):
             with open(path, "w") as handle:
                 handle.write("x")
             subprocess.run(["sync"])
-    '''))
+    '''), encoding="utf-8")
     with GraphStore.open(root) as store:
         index_repository(root, store)
         nodes = {n["id"]: n for n in build_payload(store)["nodes"]}
@@ -259,7 +259,7 @@ def test_ui_serves_the_page_to_this_machine_at_a_secret_path(tmp_path):
     from repo_insight.cli import serve_page
 
     page = tmp_path / "map.html"
-    page.write_text("<html>the map</html>")
+    page.write_text("<html>the map</html>", encoding="utf-8")
     server, url = serve_page(page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:

@@ -157,7 +157,7 @@ def iter_source_files(repo_root: Path, extensions: Optional[set[str]] = None,
             continue
         # A link (or a file under a linked folder) that leads out of the repo
         # is someone else's code, and possibly someone else's secrets.
-        rel = str(path.relative_to(repo_root))
+        rel = path.relative_to(repo_root).as_posix()
         if not within(path, rel):
             continue
         if _worth_parsing(path, skipped, rel):
@@ -170,7 +170,7 @@ def _git_listed_files(repo_root: Path, only_tracked: bool = False) -> Optional[l
     try:
         out = subprocess.run(
             ["git", "-C", str(repo_root), "ls-files", *which],
-            capture_output=True, text=True, timeout=30, check=False,
+            capture_output=True, text=True, timeout=30, check=False, encoding="utf-8", errors="replace"
         )
     except (OSError, subprocess.SubprocessError):
         return None

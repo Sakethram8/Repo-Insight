@@ -117,8 +117,8 @@ class TestLLMTier:
         backend = RecordingBackend()
         summarize_repository(indexed, sample_repo, backend, include_edges=False)
         path = sample_repo / "app" / "models.py"
-        path.write_text(path.read_text().replace(
-            'return f"admin:{self.name}"', 'return f"ADMIN:{self.name}"'))
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            'return f"admin:{self.name}"', 'return f"ADMIN:{self.name}"'), encoding="utf-8")
         index_repository(sample_repo, indexed)
 
         backend.batches.clear()

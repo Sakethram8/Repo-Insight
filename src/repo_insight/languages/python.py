@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..model import ParsedFile
-from .base import Pairs
+from .base import Pairs, repo_relative
 
 _HOOK = '''\
 # Written by repo-insight observe: profile this process, write the call table on exit.
@@ -97,13 +97,13 @@ class PythonRecorder:
     name = "python"
 
     def prepare(self, hook_dir: Path, out_dir: Path, env: dict[str, str]) -> None:
-        (hook_dir / "sitecustomize.py").write_text(_HOOK)
+        (hook_dir / "sitecustomize.py").write_text(_HOOK, encoding="utf-8")
         env["PYTHONPATH"] = os.pathsep.join([str(hook_dir)] + [p for p in [env.get("PYTHONPATH")] if p])
         env["REPO_INSIGHT_OBSERVE_DIR"] = str(out_dir)
 
     def pairs(self, out_dir: Path, repo_root: Path) -> tuple[Pairs, int]:
         profiles = sorted(glob.glob(str(out_dir / "prof.*")))
-        root = str(repo_root.resolve()) + os.sep
+        relative = repo_relative(repo_root)
         pairs: Pairs = defaultdict(int)
         for path in profiles:
             try:
@@ -111,12 +111,14 @@ class PythonRecorder:
             except Exception:
                 continue
             for callee, (_, _, _, _, callers) in stats.items():
-                if not callee[0].startswith(root):
+                callee_file = relative(callee[0])
+                if callee_file is None:
                     continue
                 for caller, (_, ncalls, _, _) in callers.items():
-                    if caller[0].startswith(root):
-                        pairs[((caller[0][len(root):], caller[1], caller[2]),
-                               (callee[0][len(root):], callee[1], callee[2]))] += ncalls
+                    caller_file = relative(caller[0])
+                    if caller_file is not None:
+                        pairs[((caller_file, caller[1], caller[2]),
+                               (callee_file, callee[1], callee[2]))] += ncalls
         return pairs, len({Path(p).name.split(".")[1] for p in profiles})
 
 

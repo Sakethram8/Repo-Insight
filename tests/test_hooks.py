@@ -26,7 +26,7 @@ def repo(tmp_path, monkeypatch):
 
 def hook(command: str, payload: dict) -> dict | None:
     done = subprocess.run([sys.executable, "-m", "repo_insight.hooks", command], input=json.dumps(payload),
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout) if done.stdout.strip() else None
 
@@ -58,7 +58,7 @@ def test_grep_lines_are_annotated_by_the_function_around_them(repo):
 def test_no_map_or_bad_input_means_silence_not_failure(tmp_path):
     assert hook("brief", {"cwd": str(tmp_path), "prompt": "fix the login bug in the session code"}) is None
     done = subprocess.run([sys.executable, "-m", "repo_insight.hooks", "annotate"], input="not json",
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
     assert done.returncode == 0 and not done.stdout.strip()
 
 
@@ -79,9 +79,9 @@ def committed(repo):
 def test_an_edit_shows_the_callers_of_what_it_changed(committed):
     pricing = committed / "shop" / "pricing.py"
     # Lines above the change shift, so the map's line numbers are stale: matching is by name.
-    pricing.write_text(pricing.read_text()
+    pricing.write_text(pricing.read_text(encoding="utf-8")
                        .replace("from shop.notify import Notifier\n", "from shop.notify import Notifier\n\n\n# note\n")
-                       .replace("return _round(sum(prices))", "return _round(sum(prices), 3)"))
+                       .replace("return _round(sum(prices))", "return _round(sum(prices), 3)"), encoding="utf-8")
     patch = "*** Begin Patch\n*** Update File: shop/pricing.py\n@@\n-x\n+y\n*** End Patch"
     out = hook("checked", {"cwd": str(committed), "tool_name": "apply_patch",
                            "tool_input": {"patchText": patch}})
@@ -102,11 +102,11 @@ def test_an_edit_outside_the_map_or_unchanged_says_nothing(committed):
 
 def test_plain_output_for_plugins(committed):
     cli = committed / "shop" / "cli.py"
-    cli.write_text(cli.read_text().replace("return read_file(path)", "return read_file(path).strip()"))
+    cli.write_text(cli.read_text(encoding="utf-8").replace("return read_file(path)", "return read_file(path).strip()"), encoding="utf-8")
     done = subprocess.run([sys.executable, "-m", "repo_insight.hooks", "checked", "--plain"],
                           input=json.dumps({"cwd": str(committed), "tool_name": "edit",
                                             "args": {"filePath": str(cli)}}),
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
     assert done.stdout.startswith("Repo-Insight (code map") and "- load  shop/cli.py:" in done.stdout
     assert "1 caller: main (cli.py:" in done.stdout
 
@@ -127,7 +127,7 @@ def test_the_test_command_uses_the_repositorys_runner(tmp_path):
                    N(id="ordering.tests.OrderingTests.test_b", qualname="OrderingTests.test_b", name="test_b",
                      file_path="tests/ordering/tests.py", language="python")]
     (tmp_path / "tests").mkdir()
-    (tmp_path / "tests/runtests.py").write_text("")
+    (tmp_path / "tests/runtests.py").write_text("", encoding="utf-8")
     assert test_command(tmp_path, django_like) == "python tests/runtests.py ordering.tests.OrderingTests"
     plain = tmp_path / "plain"
     plain.mkdir()

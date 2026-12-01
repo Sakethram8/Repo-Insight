@@ -13,7 +13,7 @@ RATES = {"resolved", "recall", "all_found", "hit1", "precision", "function_recal
 
 
 def load(run_dir: Path) -> tuple[dict, list[dict], dict[str, dict]]:
-    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     runs = _latest(_jsonl(run_dir / "results.jsonl"))
     verdicts = {(e["task"], e["arm"], e["repeat"]): e["resolved"] for e in _jsonl(run_dir / "evaluations.jsonl")}
     for run in runs:
@@ -28,7 +28,7 @@ def load(run_dir: Path) -> tuple[dict, list[dict], dict[str, dict]]:
 def _jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def _latest(runs: list[dict]) -> list[dict]:
@@ -170,7 +170,7 @@ def _format(key: str, value, signed: bool = False) -> str:
 
 def write(run_dir: Path) -> Path:
     summary = summarise(run_dir)
-    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     target = run_dir / "report.md"
-    target.write_text(render(summary))
+    target.write_text(render(summary), encoding="utf-8")
     return target

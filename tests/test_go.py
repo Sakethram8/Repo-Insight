@@ -92,9 +92,9 @@ def test_go_declarations():
 
 
 def test_go_mod_says_which_imports_are_the_repositorys(tmp_path):
-    (tmp_path / "go.mod").write_text("module example.com/shop\n\ngo 1.22\n")
+    (tmp_path / "go.mod").write_text("module example.com/shop\n\ngo 1.22\n", encoding="utf-8")
     (tmp_path / "tools").mkdir()
-    (tmp_path / "tools" / "go.mod").write_text('module "example.com/shop/tools"\n')
+    (tmp_path / "tools" / "go.mod").write_text('module "example.com/shop/tools"\n', encoding="utf-8")
     modules = go_modules(tmp_path)
     assert modules == [("tools", "example.com/shop/tools"), ("", "example.com/shop")]
     assert package_dir("example.com/shop/internal/store", modules) == "internal/store"
@@ -117,7 +117,7 @@ def test_a_coverprofile_gives_the_lines_run(tmp_path):
     profile.write_text("mode: set\n"
                        "example.com/shop/internal/store/memory.go:12.40,14.2 2 1\n"
                        "example.com/shop/internal/store/memory.go:20.2,22.3 1 0\n"
-                       "github.com/other/lib/x.go:1.1,2.2 1 1\n")
+                       "github.com/other/lib/x.go:1.1,2.2 1 1\n", encoding="utf-8")
     assert _covered(profile, [("", "example.com/shop")]) == {"internal/store/memory.go": {12, 13, 14}}
 
 
@@ -184,6 +184,8 @@ def test_init_observe_debug_context_and_test_diff_on_a_go_module(go_app, monkeyp
     home = go_app.parent / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows reads the home folder from here
+    monkeypatch.setenv("APPDATA", f"{home}/AppData/Roaming")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     _git(go_app, "init", "-q")
     _git(go_app, "add", "-A")
@@ -202,7 +204,7 @@ def test_init_observe_debug_context_and_test_diff_on_a_go_module(go_app, monkeyp
 
     # test --diff: a change to Save selects the tests that ran it, and --run runs them
     path = go_app / "internal/store/memory.go"
-    path.write_text(path.read_text().replace("r.users[u.ID] = u", "r.users[u.ID+\" \"] = u // bug"))
+    path.write_text(path.read_text(encoding="utf-8").replace("r.users[u.ID] = u", "r.users[u.ID+\" \"] = u // bug"), encoding="utf-8")
     capsys.readouterr()
     assert main(["-C", str(go_app), "test", "--diff"]) == 0
     selected = capsys.readouterr().out.split()
@@ -234,7 +236,7 @@ def test_an_incremental_index_matches_a_fresh_one_when_an_interface_grows(tmp_pa
         index_repository(trees[0], store)
     for root in trees:
         path = root / "internal/store/repo.go"
-        path.write_text(path.read_text().replace("Save(u *model.User) error", "Save(u *model.User) error\n\tClose() error"))
+        path.write_text(path.read_text(encoding="utf-8").replace("Save(u *model.User) error", "Save(u *model.User) error\n\tClose() error"), encoding="utf-8")
     snapshots = []
     for root in trees:
         with GraphStore.open(root) as store:

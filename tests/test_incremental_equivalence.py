@@ -30,7 +30,7 @@ def _apply(root: Path, files: dict[str, str | None]) -> None:
             path.unlink()
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(textwrap.dedent(text))
+            path.write_text(textwrap.dedent(text), encoding="utf-8")
 
 
 def _snapshot(root: Path) -> tuple[dict, set]:

@@ -77,9 +77,9 @@ def shop(tmp_path, monkeypatch):
 
 def edit(root, rel, old, new):
     path = root / rel
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     assert old in text
-    path.write_text(text.replace(old, new))
+    path.write_text(text.replace(old, new), encoding="utf-8")
 
 
 def selected(root, capsys, *extra) -> list[str]:
@@ -103,12 +103,12 @@ def test_a_helper_edit_selects_its_callers_tests_through_the_graph(shop, capsys)
 
 
 def test_a_file_that_is_not_code_selects_nothing(shop, capsys):
-    (shop / "README.md").write_text("# shop\n\nNow with docs.\n")
+    (shop / "README.md").write_text("# shop\n\nNow with docs.\n", encoding="utf-8")
     assert selected(shop, capsys) == []
 
 
 def test_no_code_changed_says_so(shop, capsys):
-    (shop / "README.md").write_text("# shop, again\n")
+    (shop / "README.md").write_text("# shop, again\n", encoding="utf-8")
     capsys.readouterr()
     assert main(["-C", str(shop), "test", "--diff"]) == 0
     captured = capsys.readouterr()

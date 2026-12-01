@@ -30,7 +30,7 @@ from pathlib import Path
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
 
 
 def _index(tree: Path, data: Path, rebuild: bool = False) -> float:

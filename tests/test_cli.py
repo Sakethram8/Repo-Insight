@@ -94,6 +94,8 @@ class TestConnect:
         home = tmp_path / "home"
         (home / "bin").mkdir(parents=True)
         monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))  # Windows reads the home folder from here
+        monkeypatch.setenv("APPDATA", f"{home}/AppData/Roaming")
         monkeypatch.setenv("PATH", str(home / "bin"))
         for variable in ("XDG_CONFIG_HOME", "CODEX_HOME", "REPO_INSIGHT_AGENT_SCOPE"):
             monkeypatch.delenv(variable, raising=False)
@@ -102,13 +104,13 @@ class TestConnect:
     def test_registers_with_detected_agents(self, repo, home, capsys):
         (home / ".gemini").mkdir()
         assert main(["connect", str(repo)]) == 0
-        settings = json.loads((repo / ".gemini/settings.json").read_text())
+        settings = json.loads((repo / ".gemini/settings.json").read_text(encoding="utf-8"))
         assert "repo-insight" in settings["mcpServers"]
         assert "Gemini CLI" in capsys.readouterr().out
 
     def test_named_agent_and_scope(self, repo, home):
         assert main(["connect", str(repo), "--agent", "codex", "--scope", "user"]) == 0
-        assert "[mcp_servers.repo-insight]" in (home / ".codex/config.toml").read_text()
+        assert "[mcp_servers.repo-insight]" in (home / ".codex/config.toml").read_text(encoding="utf-8")
 
     def test_dry_run_writes_nothing(self, repo, home, capsys):
         assert main(["connect", str(repo), "--agent", "cursor", "--dry-run"]) == 0
@@ -119,7 +121,7 @@ class TestConnect:
     def test_remove(self, repo, home):
         main(["connect", str(repo), "--agent", "cursor"])
         assert main(["connect", str(repo), "--agent", "cursor", "--remove"]) == 0
-        assert json.loads((repo / ".cursor/mcp.json").read_text())["mcpServers"] == {}
+        assert json.loads((repo / ".cursor/mcp.json").read_text(encoding="utf-8"))["mcpServers"] == {}
 
     def test_an_agent_without_the_scope_falls_back_and_says_so(self, repo, home, capsys):
         assert main(["connect", str(repo), "--agent", "windsurf", "--scope", "project"]) == 0

@@ -48,7 +48,7 @@ print(json.dumps({
 
 
 def index_in_child(root: Path) -> dict:
-    result = subprocess.run([sys.executable, "-c", CHILD, str(root)], capture_output=True, text=True)
+    result = subprocess.run([sys.executable, "-c", CHILD, str(root)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         return {"error": (result.stderr or result.stdout).strip().splitlines()[-1][:300]}
     return json.loads(result.stdout.strip().splitlines()[-1])
@@ -169,7 +169,7 @@ def main() -> None:
         print(f"measuring {path} …", file=sys.stderr)
         results.append(measure(path, keep_index=args.keep_index))
     if args.json:
-        args.json.write_text(json.dumps(results, indent=2))
+        args.json.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(table(results))
 
 

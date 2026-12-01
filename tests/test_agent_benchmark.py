@@ -149,7 +149,7 @@ def test_a_run_does_not_inherit_the_session_it_was_started_from():
 def test_answers_are_read_from_the_last_json_block(tmp_path):
     text = ('First guess:\n```json\n{"files": ["a.py"]}\n```\nOn reflection:\n```json\n'
             '{"files": ["./shop/pricing.py", "%s/shop/b.py", "shop/pricing.py"], '
-            '"functions": ["./shop/pricing.py::Basket.total"]}\n```' % tmp_path)
+            '"functions": ["./shop/pricing.py::Basket.total"]}\n```' % tmp_path.as_posix())
     files, functions, answered = parse_answer(text, tmp_path)
     assert files == ["shop/pricing.py", "shop/b.py"]
     assert functions == ["shop/pricing.py::Basket.total"]
@@ -169,7 +169,7 @@ def test_more_files_than_asked_for_are_cut_not_rewarded():
 
 def _transcript(tmp_path: Path, events: list[dict]) -> Path:
     path = tmp_path / "run.jsonl"
-    path.write_text("not json\n" + "\n".join(json.dumps(e) for e in events) + "\n")
+    path.write_text("not json\n" + "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
     return path
 
 
@@ -276,7 +276,7 @@ def test_the_spending_ceiling_holds_even_if_every_run_hits_its_cap():
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.com",
                            "-c", "commit.gpgsign=false", *args],
-                          check=True, capture_output=True, text=True).stdout.strip()
+                          check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
 
 
 @pytest.fixture
@@ -288,7 +288,7 @@ def bench(tmp_path, monkeypatch):
     project = tmp_path / "shop"
     (project / "shop").mkdir(parents=True)
     (project / "tests").mkdir()
-    (project / "shop" / "__init__.py").write_text("")
+    (project / "shop" / "__init__.py").write_text("", encoding="utf-8")
     (project / "shop" / "pricing.py").write_text(textwrap.dedent('''\
         """Prices and baskets."""
 
@@ -302,7 +302,7 @@ def bench(tmp_path, monkeypatch):
             def basket_total(self):
                 """Add up the basket."""
                 return sum(self.prices)
-        '''))
+        '''), encoding="utf-8")
     (project / "shop" / "shipping.py").write_text(textwrap.dedent('''\
         """Delivery costs."""
 
@@ -310,23 +310,23 @@ def bench(tmp_path, monkeypatch):
         def delivery_fee(weight):
             """What it costs to send a parcel."""
             return 4 if weight < 2 else 9
-        '''))
-    (project / "tests" / "test_pricing.py").write_text("def test_basket_total():\n    assert True\n")
+        '''), encoding="utf-8")
+    (project / "tests" / "test_pricing.py").write_text("def test_basket_total():\n    assert True\n", encoding="utf-8")
     _git(project, "init", "-q")
     _git(project, "add", ".")
     _git(project, "commit", "-q", "-m", "shop")
     base = _git(project, "rev-parse", "HEAD")
-    fixed = (project / "shop" / "pricing.py").read_text().replace("sum(self.prices)", "round(sum(self.prices), 2)")
-    (project / "shop" / "pricing.py").write_text(fixed)
+    fixed = (project / "shop" / "pricing.py").read_text(encoding="utf-8").replace("sum(self.prices)", "round(sum(self.prices), 2)")
+    (project / "shop" / "pricing.py").write_text(fixed, encoding="utf-8")
     _git(project, "commit", "-q", "-am", "fix")
     row = {"instance_id": "shop-1", "repo": str(project), "base_commit": base,
            "patch": _git(project, "diff", "HEAD~1", "HEAD"),
            "problem_statement": "`basket_total` shows float noise\n\nBasket totals come out as 0.30000000000000004."}
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    (run_dir / "patches.jsonl").write_text(json.dumps(row) + "\n")
+    (run_dir / "patches.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
     tasks_file = tmp_path / "tasks.jsonl"
-    tasks_file.write_text(json.dumps(row) + "\n")
+    tasks_file.write_text(json.dumps(row) + "\n", encoding="utf-8")
     assert main(["prepare", "--run-dir", str(run_dir), "--tasks-file", str(tasks_file), "--force"]) == 0
     return run_dir
 
@@ -346,9 +346,9 @@ def test_the_whole_pipeline_runs_with_a_stand_in_agent(bench, tmp_path, capsys):
     assert gold["gold_functions"] == ["shop/pricing.py::Basket.basket_total"]
     assert gold["map"]["nodes"] > 0 and gold["map"]["embedded"] is False
 
-    summary = json.loads((bench / "summary.json").read_text())
+    summary = json.loads((bench / "summary.json").read_text(encoding="utf-8"))
     assert all(check["passed"] for check in summary["shakedown"]), summary["shakedown"]
-    assert "Stand-in agent" in (bench / "report.md").read_text()
+    assert "Stand-in agent" in (bench / "report.md").read_text(encoding="utf-8")
     assert not list((tmp_path / "bench" / "worktrees").rglob("pricing.py"))          # checkouts were removed
 
     capsys.readouterr()
@@ -374,9 +374,9 @@ def test_runs_stop_at_the_spending_ceiling(bench, tmp_path, capsys):
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
                           "total_cost_usd": 0.6, "result": text,
                           "usage": {"input_tokens": 10, "output_tokens": 5}}))
-        '''))
+        '''), encoding="utf-8")
     fake.chmod(0o755)
-    manifest = json.loads((bench / "manifest.json").read_text())
+    manifest = json.loads((bench / "manifest.json").read_text(encoding="utf-8"))
     assert {arm["max_budget_usd"] for arm in manifest["arms"]} == {2.0}
 
     # 2.5 allows one run (its 2.0 worst case fits); after it costs 0.6, a second would not fit.
@@ -432,7 +432,7 @@ def test_tasks_can_be_chosen_by_how_hard_they_are_to_fix(tmp_path, monkeypatch):
     run_dir = tmp_path / "run"
     assert main(["prepare", "--run-dir", str(run_dir), "--tasks", "10", "--difficulty", "1-4 hours",
                  "--model", "qwen3-coder:30b", "--no-clone"]) == 0
-    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert [task["instance_id"] for task in manifest["tasks"]] == ["o__p-1", "o__p-2"]
     assert manifest["difficulty"] == ["1-4 hours"]
     assert {arm["model"] for arm in manifest["arms"]} == {"qwen3-coder:30b"}
@@ -448,12 +448,12 @@ def test_a_self_hosted_run_records_no_spend(bench, tmp_path):
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
                           "total_cost_usd": 0.6, "result": '```json\\n{"files": ["shop/pricing.py"]}\\n```',
                           "usage": {"input_tokens": 10, "output_tokens": 5}}))
-        '''))
+        '''), encoding="utf-8")
     fake.chmod(0o755)
     assert main(["run", "--run-dir", str(bench), "--agent-binary", str(fake), "--base-url", "http://gpu:8000"]) == 0
     runs = report._jsonl(bench / "results.jsonl")
     assert len(runs) == 2 and all(r["self_hosted"] and r["cost_usd"] == 0 for r in runs)
-    summary = json.loads((bench / "summary.json").read_text())
+    summary = json.loads((bench / "summary.json").read_text(encoding="utf-8"))
     assert dict((c["check"], c["passed"]) for c in summary["shakedown"])["cost and tokens were recorded"]
 
 
@@ -468,12 +468,12 @@ def test_an_end_to_end_run_keeps_each_patch_and_scores_it_with_the_evaluator(ben
     runs = report._jsonl(bench / "results.jsonl")
     assert len(runs) == 4
     for run in runs:
-        patch = Path(run["patch_file"]).read_text()
+        patch = Path(run["patch_file"]).read_text(encoding="utf-8")
         assert patch.count("looked at by the stand-in agent") == 1     # each run started from a clean checkout
         assert run["answered"] and run["answer_files"] == ["shop/pricing.py"]
     tree = next((tmp_path / "bench" / "worktrees").rglob("w1"))
     assert subprocess.run(["git", "-C", str(tree), "status", "--porcelain", "--", ".", ":(exclude).repo-insight"],
-                          capture_output=True, text=True).stdout == ""    # reset after the last run
+                          capture_output=True, text=True, encoding="utf-8", errors="replace").stdout == ""    # reset after the last run
     from repo_insight.store import store_path
     assert store_path(tree).exists()                                      # the map survives the reset
 
@@ -487,12 +487,12 @@ def test_an_end_to_end_run_keeps_each_patch_and_scores_it_with_the_evaluator(ben
         model = rows[0]["model_name_or_path"]
         resolved = [r["instance_id"] for r in rows if model.startswith("r0-map")]
         json.dump({"resolved_ids": resolved, "error_ids": []}, open(f"{model}.{value('--run_id')}.json", "w"))
-        '''))
+        '''), encoding="utf-8")
     fake.chmod(0o755)
     assert main(["evaluate", "--run-dir", str(bench), "--evaluator", str(fake)]) == 0
-    summary = json.loads((bench / "summary.json").read_text())
+    summary = json.loads((bench / "summary.json").read_text(encoding="utf-8"))
     assert summary["arms"]["r0-map"]["resolved"] == 1.0 and summary["arms"]["r0-plain"]["resolved"] == 0.0
-    assert "issues fixed" in (bench / "report.md").read_text()
+    assert "issues fixed" in (bench / "report.md").read_text(encoding="utf-8")
 
     capsys.readouterr()
     assert main(["evaluate", "--run-dir", str(bench), "--evaluator", str(fake)]) == 0
@@ -598,7 +598,7 @@ def test_the_adapter_asks_again_when_a_reply_neither_says_nor_does_anything(tmp_
                                          data=b'{"messages": []}', headers={"content-type": "application/json"})
         with urllib.request.urlopen(request, timeout=10) as reply:
             assert reply.read() == useful
-        assert log.read_text().count("retry") == 2
+        assert log.read_text(encoding="utf-8").count("retry") == 2
     finally:
         model.shutdown()
         adapter.shutdown()

@@ -37,7 +37,7 @@ BACKUP_SUFFIX = ".repo-insight.bak"
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
 
 
 @dataclass
@@ -398,7 +398,7 @@ class FileConnector(Connector):
         if not path.exists():
             return None
         try:
-            found = self.format.get(self.format.read(path.read_text()), name)
+            found = self.format.get(self.format.read(path.read_text(encoding="utf-8")), name)
         except Unwritable:
             return None
         return found if isinstance(found, dict) else None
@@ -421,7 +421,7 @@ class FileConnector(Connector):
     def _edit(self, path: Path, scope: str, dry_run: bool,
               change: Callable[[Any], str]) -> Outcome:
         outcome = Outcome(agent=self.id, scope=scope, target=str(path), action="", dry_run=dry_run)
-        original = path.read_text() if path.exists() else ""
+        original = path.read_text(encoding="utf-8") if path.exists() else ""
         try:
             doc = self.format.parse(original)
         except Unwritable as exc:
@@ -448,9 +448,9 @@ def _write(path: Path, original: str, updated: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = path.with_name(path.name + BACKUP_SUFFIX)
     if path.exists() and not backup.exists():
-        backup.write_text(original)
+        backup.write_text(original, encoding="utf-8")
     temp = path.with_name(path.name + ".tmp")
-    temp.write_text(updated)
+    temp.write_text(updated, encoding="utf-8")
     os.replace(temp, path)
 
 

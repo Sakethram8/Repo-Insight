@@ -16,14 +16,33 @@ runs the tests itself, one at a time.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Optional, Protocol, runtime_checkable
+from typing import Callable, Optional, Protocol, runtime_checkable
 
 from ..model import ParsedFile
 
 # A function as a recorder sees it: (file relative to the repository, first line, name).
 Key = tuple[str, int, str]
 Pairs = dict[tuple[Key, Key], int]          # caller → callee → times seen
+
+
+def repo_relative(repo_root: Path) -> Callable[[str], Optional[str]]:
+    """A function from a path a running program reported to the map's file name for it
+    (`shop/pricing.py`), or None when it is outside the repository. Programs report the
+    root as given or resolved; on Windows with either slash and in any case."""
+    prefixes = {os.path.normcase(str(root)).rstrip(os.sep) + os.sep
+                for root in (Path(repo_root), Path(repo_root).resolve())}
+
+    def relative(path: str) -> Optional[str]:
+        if not isinstance(path, str):
+            return None
+        folded = os.path.normcase(path)                 # same length: only case and slashes
+        for prefix in prefixes:
+            if folded.startswith(prefix):
+                return path[len(prefix):].replace(os.sep, "/")
+        return None
+    return relative
 
 
 @runtime_checkable

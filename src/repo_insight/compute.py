@@ -150,7 +150,7 @@ def estimate_minutes(input_tokens: int, output_tokens: int, tokens_per_second: f
 
 def _run(argv: list[str]) -> Optional[str]:
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=15, check=False)
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=15, check=False, encoding="utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout if result.returncode == 0 else None
@@ -181,7 +181,7 @@ def _ram_mb(run: Callable, platform: str) -> int:
         except Exception:
             return 0
     try:
-        with open("/proc/meminfo") as handle:
+        with open("/proc/meminfo", encoding="utf-8") as handle:
             for line in handle:
                 if line.startswith("MemTotal:"):
                     return int(int(line.split()[1]) / 1024)
@@ -220,7 +220,7 @@ def _sysfs_vram_mb(root: Path) -> int:
         return 0
     for entry in entries:
         try:
-            best = max(best, int(entry.read_text().strip()) // (1024 * 1024))
+            best = max(best, int(entry.read_text(encoding="utf-8").strip()) // (1024 * 1024))
         except (OSError, ValueError):
             continue
     return best if best >= MIN_DISCRETE_MB else 0

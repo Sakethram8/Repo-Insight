@@ -27,7 +27,7 @@ LIMIT = 10
 
 
 def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
 
 
 def _lines(span) -> range:
@@ -118,7 +118,7 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     os.environ.setdefault("REPO_INSIGHT_EMBED_BACKEND", "none")
 
-    rows = [json.loads(line) for line in args.tasks.read_text().splitlines() if line.strip()]
+    rows = [json.loads(line) for line in args.tasks.read_text(encoding="utf-8").splitlines() if line.strip()]
     tasks = [(row, task) for row in rows if (task := to_task(row)) is not None][: args.limit]
     repo = Path(tasks[0][0]["repo"])
     order = {sha: i for i, sha in enumerate(
@@ -129,7 +129,7 @@ def main(argv=None) -> int:
         _git(repo, "worktree", "add", "--detach", "--force", str(args.worktree), tasks[0][1].base_commit)
 
     results = []
-    with args.out.open("w") as out:
+    with args.out.open("w", encoding="utf-8") as out:
         for row, task in tasks:
             result = evaluate(row, task, args.worktree)
             results.append(result)
@@ -138,7 +138,7 @@ def main(argv=None) -> int:
             print(f"{task.instance_id}: file rank {result['file_rank']}, function rank "
                   f"{result['function_rank']}, index {result['index_seconds']} s", flush=True)
     summary = summarize(results)
-    args.out.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2))
+    args.out.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
     return 0
 

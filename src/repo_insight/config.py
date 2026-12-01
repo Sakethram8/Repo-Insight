@@ -160,7 +160,7 @@ def set_value(path: str | Path, dotted: str, value: Any) -> None:
     if _SECRET_KEY.search(dotted):
         raise ConfigError(f"'{dotted}' looks like a secret; set it in the environment instead")
     path = Path(path)
-    doc = tomlkit.parse(path.read_text()) if path.exists() else tomlkit.document()
+    doc = tomlkit.parse(path.read_text(encoding="utf-8")) if path.exists() else tomlkit.document()
     *parents, leaf = dotted.split(".")
     node: Any = doc
     for part in parents:
@@ -172,12 +172,12 @@ def set_value(path: str | Path, dotted: str, value: Any) -> None:
     node[leaf] = value
     if not path.parent.exists():
         make_private_dir(path.parent)
-    path.write_text(tomlkit.dumps(doc))
+    path.write_text(tomlkit.dumps(doc), encoding="utf-8")
 
 
 def _read(path: Path) -> dict[str, Any]:
     try:
-        return tomlkit.parse(path.read_text()).unwrap()
+        return tomlkit.parse(path.read_text(encoding="utf-8")).unwrap()
     except tomlkit.exceptions.ParseError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 

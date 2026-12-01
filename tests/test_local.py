@@ -43,7 +43,8 @@ class TestHardware:
         assert hardware.usable_mb == int(32768 * 0.65)
 
     def test_a_machine_with_no_gpu_tools_reports_ram_and_cores(self, tmp_path):
-        hardware = probe_hardware(run=lambda argv: None, which=lambda name: None, platform="linux",
+        here = "win32" if sys.platform == "win32" else "linux"     # RAM is read from this machine
+        hardware = probe_hardware(run=lambda argv: None, which=lambda name: None, platform=here,
                                   sysfs=tmp_path)
         assert hardware.gpu is None and hardware.ram_mb > 0 and hardware.cpus >= 1
 
@@ -52,7 +53,7 @@ class TestHardware:
         was reported as "CPU only", because only nvidia-smi and rocm-smi were asked."""
         for card, vram in (("card0", 536870912), ("card1", 6425673728), ("card2", "not a number")):
             (tmp_path / card / "device").mkdir(parents=True)
-            (tmp_path / card / "device" / "mem_info_vram_total").write_text(f"{vram}\n")
+            (tmp_path / card / "device" / "mem_info_vram_total").write_text(f"{vram}\n", encoding="utf-8")
         hardware = probe_hardware(run=lambda argv: None, which=lambda name: None, platform="linux",
                                   sysfs=tmp_path)
         assert (hardware.gpu, hardware.gpu_memory_mb) == ("AMD GPU", 6128)     # not the 512 MB integrated one
@@ -61,14 +62,14 @@ class TestHardware:
 
     def test_an_integrated_gpu_alone_is_not_a_reason_to_pick_a_bigger_model(self, tmp_path):
         (tmp_path / "card0" / "device").mkdir(parents=True)
-        (tmp_path / "card0" / "device" / "mem_info_vram_total").write_text("536870912\n")
+        (tmp_path / "card0" / "device" / "mem_info_vram_total").write_text("536870912\n", encoding="utf-8")
         hardware = probe_hardware(run=lambda argv: None, which=lambda name: None, platform="linux",
                                   sysfs=tmp_path)
         assert hardware.gpu is None and hardware.gpu_memory_mb == 0
 
     def test_unreadable_output_never_raises(self, tmp_path):
         (tmp_path / "card0" / "device").mkdir(parents=True)
-        (tmp_path / "card0" / "device" / "mem_info_vram_total").write_text("garbage")
+        (tmp_path / "card0" / "device" / "mem_info_vram_total").write_text("garbage", encoding="utf-8")
         hardware = probe_hardware(run=lambda argv: "garbage", which=lambda name: True,
                                   platform="linux", sysfs=tmp_path)
         assert hardware.gpu_memory_mb == 0

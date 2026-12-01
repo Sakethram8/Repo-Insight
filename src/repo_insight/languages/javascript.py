@@ -13,13 +13,12 @@ from __future__ import annotations
 
 import glob
 import json
-import os
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 
 from ..model import ParsedFile
-from .base import Key, Pairs
+from .base import Key, Pairs, repo_relative
 from .sourcemap import SourceMaps
 
 _NODE_HOOK = r"""// Written by repo-insight observe: sample this process's calls, write them on exit.
@@ -78,7 +77,7 @@ class NodeRecorder:
     def prepare(self, hook_dir: Path, out_dir: Path, env: dict[str, str]) -> None:
         node_dir = out_dir / "node"
         node_dir.mkdir(exist_ok=True)
-        (hook_dir / "ri-observe.cjs").write_text(_NODE_HOOK)
+        (hook_dir / "ri-observe.cjs").write_text(_NODE_HOOK, encoding="utf-8")
         env["REPO_INSIGHT_OBSERVE_NODE_DIR"] = str(node_dir)
         options = [env.get("NODE_OPTIONS"), "--require", json.dumps(str(hook_dir / "ri-observe.cjs"))]
         if "--enable-source-maps" not in (env.get("NODE_OPTIONS") or ""):
@@ -93,26 +92,28 @@ class NodeRecorder:
 def node_pairs(profiles: list[str], repo_root: Path) -> Pairs:
     """Caller -> callee from Node CPU profiles: each node of the sampled call tree is a
     function (file URL, 0-based first line, name) under its caller."""
-    from urllib.parse import unquote, urlparse
-    root = str(repo_root.resolve()) + os.sep
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
+    relative = repo_relative(repo_root)
     maps = SourceMaps()
     pairs: Pairs = defaultdict(int)
 
     def key(frame: dict) -> Optional[Key]:
         url = frame.get("url") or ""
-        path = unquote(urlparse(url).path) if url.startswith("file:") else url
+        path = url2pathname(urlparse(url).path) if url.startswith("file:") else url   # file:///C:/x too
         line = int(frame.get("lineNumber", -1))
         if not frame.get("mapped") and path.endswith((".js", ".cjs", ".mjs")):
             found = maps.original(path, line, int(frame.get("columnNumber", 0)))
             if found is not None:
                 path, line = found
-        if not path.startswith(root) or "/node_modules/" in path:
+        rel = relative(path)
+        if rel is None or "node_modules" in rel.split("/"):
             return None
-        return (path[len(root):], line + 1, frame.get("functionName") or "<anonymous>")
+        return (rel, line + 1, frame.get("functionName") or "<anonymous>")
 
     for path in profiles:
         try:
-            nodes = json.loads(Path(path).read_text()).get("nodes", [])
+            nodes = json.loads(Path(path).read_text(encoding="utf-8")).get("nodes", [])
         except (OSError, ValueError):
             continue
         by_id = {node["id"]: node for node in nodes}

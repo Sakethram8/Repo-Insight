@@ -121,7 +121,7 @@ def without_map(root: Path, issue: str, log: Transcript, budget: int) -> tuple[l
     for folder, names, files in os.walk(root):
         names[:] = [n for n in names if n not in SKIP_DIRS]
         for name in files:
-            relative = os.path.relpath(os.path.join(folder, name), root)
+            relative = os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/")
             if name.endswith((".py", ".js", ".ts", ".tsx", ".jsx")) and not is_test(relative):
                 try:
                     sources[relative] = Path(folder, name).read_text(encoding="utf-8", errors="replace")
@@ -161,7 +161,7 @@ def main() -> int:
     issue = (found.group(1) if found else prompt).strip()
     servers = {}
     if arguments.mcp_config:
-        servers = json.loads(Path(arguments.mcp_config).read_text()).get("mcpServers", {})
+        servers = json.loads(Path(arguments.mcp_config).read_text(encoding="utf-8")).get("mcpServers", {})
     server = servers.get("repo-insight")
 
     log = Transcript()
@@ -179,7 +179,7 @@ def main() -> int:
         # End to end: a stand-in "fix", so the patch, reset and evaluation steps are exercised.
         target = Path.cwd() / files[0]
         log.call("Edit", {"file_path": str(target)}, "edited")
-        target.write_text(target.read_text() + "\n# looked at by the stand-in agent\n")
+        target.write_text(target.read_text(encoding="utf-8") + "\n# looked at by the stand-in agent\n", encoding="utf-8")
         answer = f"Edited {files[0]}."
     log.emit({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": answer}]}})
     log.emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": log.calls + 1,

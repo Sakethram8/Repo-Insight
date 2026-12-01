@@ -102,7 +102,7 @@ def _load(js: Path) -> Optional[SourceMap]:
         else:
             if "://" in url:
                 return None                              # only files beside the code
-            data = json.loads((js.parent / unquote(url)).read_text())
+            data = json.loads((js.parent / unquote(url)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return SourceMap(data, js.parent)

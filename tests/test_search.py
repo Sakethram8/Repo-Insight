@@ -107,10 +107,10 @@ class TestTestCodeDoesNotCrowdOutSource:
         (tmp_path / "shop").mkdir()
         (tmp_path / "tests").mkdir()
         (tmp_path / "shop" / "router.py").write_text(
-            'def allow_migrate(db):\n    """Whether the router lets this database migrate."""\n    return True\n')
+            'def allow_migrate(db):\n    """Whether the router lets this database migrate."""\n    return True\n', encoding="utf-8")
         (tmp_path / "tests" / "test_router.py").write_text("".join(
             f'def test_allow_migrate_{i}():\n    """allow_migrate allow_migrate router migrate."""\n    assert True\n\n\n'
-            for i in range(150)))
+            for i in range(150)), encoding="utf-8")
         store = GraphStore.open(tmp_path)
         index_repository(tmp_path, store)
         yield store

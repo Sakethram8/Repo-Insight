@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from .languages.base import repo_relative
 from .store import GraphStore
 
 RRF_K = 60
@@ -189,9 +190,9 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
         hook, out = Path(tmp) / "hook", Path(tmp) / "out"
         hook.mkdir()
         out.mkdir()
-        (hook / "ri_trace_state.py").write_text(_STATE)
-        (hook / "sitecustomize.py").write_text(_SITECUSTOMIZE)
-        (hook / "ri_trace_pytest.py").write_text(_PYTEST_PLUGIN)
+        (hook / "ri_trace_state.py").write_text(_STATE, encoding="utf-8")
+        (hook / "sitecustomize.py").write_text(_SITECUSTOMIZE, encoding="utf-8")
+        (hook / "ri_trace_pytest.py").write_text(_PYTEST_PLUGIN, encoding="utf-8")
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join([str(hook)] + [p for p in [env.get("PYTHONPATH")] if p])
         env["PYTEST_PLUGINS"] = ",".join([p for p in [env.get("PYTEST_PLUGINS")] if p] + ["ri_trace_pytest"])
@@ -204,20 +205,21 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
             return report
         records = []
         for path in sorted(glob.glob(str(out / "tests.*.jsonl"))):
-            for line in Path(path).read_text().splitlines():
+            for line in Path(path).read_text(encoding="utf-8").splitlines():
                 try:
                     records.append(json.loads(line))
                 except ValueError:
                     continue
-    root = str(repo_root) + os.sep
+    relative = repo_relative(Path(repo_root))
     node = node_mapper(store)
     ran: dict[str, set[str]] = {}
     failed: dict[str, bool] = {}
     for rec in records:
         fns = set()
         for path, line, name in rec["functions"]:
-            if isinstance(path, str) and path.startswith(root):
-                found = node((path[len(root):], int(line), name))
+            rel = relative(path)
+            if rel is not None:
+                found = node((rel, int(line), name))
                 if found:
                     fns.add(found)
         ran[rec["test"]] = fns

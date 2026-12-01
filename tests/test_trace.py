@@ -132,6 +132,6 @@ def test_the_after_edit_report_names_the_traced_reproduction(tmp_path, monkeypat
     for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
         subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env)
     pricing = root / "shop" / "pricing.py"
-    pricing.write_text(pricing.read_text().replace("* (1 - rate) * (1 - rate)", "* (1 - rate)"))
+    pricing.write_text(pricing.read_text(encoding="utf-8").replace("* (1 - rate) * (1 - rate)", "* (1 - rate)"), encoding="utf-8")
     text = checked({"cwd": str(root), "tool_name": "Edit", "tool_input": {"file_path": str(pricing)}})
     assert "the reproduction traced earlier (1 failing):" in text and "unittest tests.test_pricing" in text

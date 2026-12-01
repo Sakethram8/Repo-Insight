@@ -63,7 +63,7 @@ class TestIncremental:
         index_repository(sample_repo, store)
         (sample_repo / "app" / "api.py").write_text(
             "from app.auth import login\n\n\ndef handler(request):\n"
-            '    """Entry point."""\n    return login(request["name"], "")\n'
+            '    """Entry point."""\n    return login(request["name"], "")\n', encoding="utf-8"
         )
         report = index_repository(sample_repo, store)
         # api.py plus the barrel file that decides canonical names
@@ -82,7 +82,7 @@ class TestIncremental:
         store = GraphStore.open(sample_repo)
         index_repository(sample_repo, store)
         path = sample_repo / "app" / "api.py"
-        path.write_text(path.read_text() + '\n\ndef health():\n    """Liveness probe."""\n    return "ok"\n')
+        path.write_text(path.read_text(encoding="utf-8") + '\n\ndef health():\n    """Liveness probe."""\n    return "ok"\n', encoding="utf-8")
         index_repository(sample_repo, store)
         assert store.get_node("app.api.health") is not None
 
@@ -97,8 +97,8 @@ class TestIncremental:
                           "llm", "test-model")
 
         path = sample_repo / "app" / "models.py"
-        path.write_text(path.read_text().replace(
-            'return f"admin:{self.name}"', 'return f"ADMIN:{self.name}"'))
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            'return f"admin:{self.name}"', 'return f"ADMIN:{self.name}"'), encoding="utf-8")
         index_repository(sample_repo, store)
 
         assert store.get_node("app.models.User.__init__").summary == "Stores the display name"
@@ -133,7 +133,7 @@ class TestSourceLayouts:
         for rel, content in files.items():
             path = root / rel
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+            path.write_text(content, encoding="utf-8")
         return root
 
     def test_src_prefix_is_not_part_of_the_fqn(self, tmp_path):
@@ -191,14 +191,14 @@ class TestWhichFoldersAreLeftOut:
     def _names(repo):
         from repo_insight.parse import iter_source_files
 
-        return sorted(str(p.relative_to(repo)) for p in iter_source_files(repo))
+        return sorted(p.relative_to(repo).as_posix() for p in iter_source_files(repo))
 
     @staticmethod
     def _write(repo, *paths):
         for path in paths:
             target = repo / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("def f():\n    return 1\n")
+            target.write_text("def f():\n    return 1\n", encoding="utf-8")
 
     def test_a_migrations_package_is_source_but_generated_migrations_are_not(self, tmp_path):
         self._write(tmp_path, "framework/migrations/executor.py", "framework/migrations/operations/models.py",
@@ -237,7 +237,7 @@ class TestParallelParsing:
             repo = tmp_path / f"w{workers}"
             for rel, text in files.items():
                 (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-                (repo / rel).write_text(text)
+                (repo / rel).write_text(text, encoding="utf-8")
             monkeypatch.setenv("REPO_INSIGHT_WORKERS", workers)
             with GraphStore.open(repo) as store:
                 report = indexer.index_repository(repo, store)
@@ -253,7 +253,7 @@ class TestParallelParsing:
         # Every worker dies at once: all files are still parsed, once each, in order.
         monkeypatch.setattr(indexer, "WORKER_COMMAND", [sys.executable, "-c", "import sys; sys.exit(3)"])
         for i in range(70):
-            (tmp_path / f"m{i}.py").write_text(f"def f{i}():\n    return {i}\n")
+            (tmp_path / f"m{i}.py").write_text(f"def f{i}():\n    return {i}\n", encoding="utf-8")
         files = [(f"m{i}.py", tmp_path / f"m{i}.py") for i in range(70)]
         results = list(indexer._parse_all(files, tmp_path))
         assert [rel for rel, _, _ in results] == [rel for rel, _ in files]
@@ -265,27 +265,27 @@ class TestParallelParsing:
         repo = tmp_path / "repo"
         for i in range(80):
             (repo / f"m{i}.py").parent.mkdir(parents=True, exist_ok=True)
-            (repo / f"m{i}.py").write_text(f"def f{i}():\n    return {i}\n")
+            (repo / f"m{i}.py").write_text(f"def f{i}():\n    return {i}\n", encoding="utf-8")
         marker = tmp_path / "runs.txt"
         script = tmp_path / "unguarded.py"
         script.write_text(
             "from repo_insight.indexer import index_repository\n"
             f"open({str(marker)!r}, 'a').write('run\\n')\n"
-            f"index_repository({str(repo)!r})\n")
+            f"index_repository({str(repo)!r})\n", encoding="utf-8")
         env = {**os.environ, "REPO_INSIGHT_WORKERS": "4", "REPO_INSIGHT_EMBED_BACKEND": "none"}
         subprocess.run([sys.executable, str(script)], check=True, env=env, timeout=120)
-        assert marker.read_text().count("run") == 1
+        assert marker.read_text(encoding="utf-8").count("run") == 1
 
 
 def test_search_rows_match_the_nodes_after_an_index(tmp_path):
     # Written once at the end (deferred), they must still carry the docstring
     # summary and the step list that were set after the node itself.
     (tmp_path / "pkg").mkdir()
-    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "pkg" / "a.py").write_text(
         'def checkout(cart):\n    """Charge the basket and send a receipt."""\n'
         '    if cart:\n        pay(cart)\n    return send(cart)\n\n'
-        'def pay(cart):\n    return 1\n\ndef send(cart):\n    return 2\n')
+        'def pay(cart):\n    return 1\n\ndef send(cart):\n    return 2\n', encoding="utf-8")
     with GraphStore.open(tmp_path) as store:
         index_repository(tmp_path, store)
         rows = store.conn.execute(
@@ -316,7 +316,7 @@ class TestStoredReexports:
     def _write(self, root, files):
         for rel, text in files.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
-            (root / rel).write_text(text)
+            (root / rel).write_text(text, encoding="utf-8")
 
     def _graph(self, root):
         with GraphStore.open(root) as store:
@@ -378,7 +378,7 @@ class TestSkippingWholeRepoPasses:
         root = tmp_path / name
         for rel, text in files.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
-            (root / rel).write_text(text)
+            (root / rel).write_text(text, encoding="utf-8")
         index_repository(root)
         return self._derived(root)
 
@@ -387,18 +387,18 @@ class TestSkippingWholeRepoPasses:
         repo = tmp_path / "live"
         for rel, text in files.items():
             (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-            (repo / rel).write_text(text)
+            (repo / rel).write_text(text, encoding="utf-8")
         index_repository(repo)
 
         # Calls nothing new (a new call, even to a builtin, is structure: exits are made of them).
         files["shop/pricing.py"] = files["shop/pricing.py"].replace("sum(prices)", "sum(prices) * 1")
-        (repo / "shop/pricing.py").write_text(files["shop/pricing.py"])
+        (repo / "shop/pricing.py").write_text(files["shop/pricing.py"], encoding="utf-8")
         report = index_repository(repo)
         assert not report.structure_changed and "hierarchy" not in report.stage_seconds
         assert self._derived(repo) == self._fresh(tmp_path, files, "fresh1")
 
         files["shop/nested.py"] += "# a comment\n"
-        (repo / "shop/nested.py").write_text(files["shop/nested.py"])
+        (repo / "shop/nested.py").write_text(files["shop/nested.py"], encoding="utf-8")
         report = index_repository(repo)
         assert not report.structure_changed
         assert self._derived(repo) == self._fresh(tmp_path, files, "fresh1b")
@@ -406,14 +406,14 @@ class TestSkippingWholeRepoPasses:
         # A new call changes the structure: the passes run, and the tree shows it.
         files["shop/pricing.py"] = files["shop/pricing.py"].replace(
             "return sum(prices) * 1", "return tax(sum(prices) * 1)")
-        (repo / "shop/pricing.py").write_text(files["shop/pricing.py"])
+        (repo / "shop/pricing.py").write_text(files["shop/pricing.py"], encoding="utf-8")
         report = index_repository(repo)
         assert report.structure_changed
         assert self._derived(repo) == self._fresh(tmp_path, files, "fresh2")
 
         # A `__main__` guard is structure too: it makes an entry point.
         files["shop/tool.py"] += '\nif __name__ == "__main__":\n    run()\n'
-        (repo / "shop/tool.py").write_text(files["shop/tool.py"])
+        (repo / "shop/tool.py").write_text(files["shop/tool.py"], encoding="utf-8")
         report = index_repository(repo)
         assert report.structure_changed
         with GraphStore.open(repo) as store:

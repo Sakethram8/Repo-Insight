@@ -48,7 +48,7 @@ def go_modules(repo_root: Path) -> list[tuple[str, str]]:
         dirs[:] = [d for d in dirs if d not in _SKIP and not d.startswith(".")]
         if "go.mod" in files:
             try:
-                match = _MODULE.search((Path(folder) / "go.mod").read_text(errors="replace"))
+                match = _MODULE.search((Path(folder) / "go.mod").read_text(errors="replace", encoding="utf-8"))
             except OSError:
                 continue
             if match:
@@ -319,7 +319,7 @@ def run_go_tests(command: list[str], repo_root: Path, cwd: Optional[Path] = None
     env = {**os.environ, "GOFLAGS": os.environ.get("GOFLAGS", "")}
     # No stdin: inside the MCP server it carries the protocol.
     first = subprocess.run([go, "test", "-json", "-count=1", *flags, *patterns], cwd=cwd, env=env,
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
     outcome: dict[tuple[str, str], bool] = {}
     output = []
     for line in first.stdout.splitlines():
@@ -340,7 +340,7 @@ def run_go_tests(command: list[str], repo_root: Path, cwd: Optional[Path] = None
             subprocess.run([go, "test", "-count=1", *flags, f"-run=^{re.escape(name)}$",
                             f"-coverprofile={profile}", "-coverpkg=./...", package],
                            cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           timeout=timeout)
+                           timeout=timeout, encoding="utf-8", errors="replace")
             tests.append(GoTest(package, name, failed, _covered(profile, modules)))
     return first.returncode, tests, "".join(output) + first.stderr
 
@@ -349,7 +349,7 @@ def _covered(profile: Path, modules: list[tuple[str, str]]) -> dict[str, set[int
     """Lines run, by repository file, from a coverprofile (`file:l1.c1,l2.c2 stmts count`)."""
     lines: dict[str, set[int]] = defaultdict(set)
     try:
-        text = profile.read_text()
+        text = profile.read_text(encoding="utf-8")
     except OSError:
         return {}
     for row in text.splitlines()[1:]:

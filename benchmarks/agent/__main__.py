@@ -58,7 +58,7 @@ def prepare(args: argparse.Namespace) -> int:
         print(f"{run_dir} already has a manifest; the task list is fixed once made (--force to redo)", file=sys.stderr)
         return 2
     if args.tasks_file:
-        rows = [json.loads(line) for line in Path(args.tasks_file).read_text().splitlines() if line.strip()]
+        rows = [json.loads(line) for line in Path(args.tasks_file).read_text(encoding="utf-8").splitlines() if line.strip()]
         tasks = [task for task in map(to_task, rows) if task]
     else:
         rows = fetch_verified(repos.bench_dir() / "datasets")
@@ -87,7 +87,7 @@ def prepare(args: argparse.Namespace) -> int:
         "versions": _versions(),
     }
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     runs = len(tasks) * len(chosen) * args.repeats
     by_repo: dict[str, int] = {}
     for task in tasks:
@@ -106,7 +106,7 @@ def prepare(args: argparse.Namespace) -> int:
 def _versions() -> dict:
     def out(*command: str) -> str:
         try:
-            return subprocess.run(command, capture_output=True, text=True, timeout=20).stdout.strip()
+            return subprocess.run(command, capture_output=True, text=True, timeout=20, encoding="utf-8", errors="replace").stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             return ""
     from importlib.metadata import PackageNotFoundError, version
@@ -124,7 +124,7 @@ def _versions() -> dict:
 
 def run(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
-    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     tasks = [Task(**task) for task in manifest["tasks"]][: args.limit_tasks or None]
     chosen = [Arm(**arm) for arm in manifest["arms"] if not args.arm or arm["name"] in args.arm]
     standin = args.agent == "standin"
@@ -156,7 +156,7 @@ def run(args: argparse.Namespace) -> int:
         example = agent.command(chosen[-1], run_dir / "example.mcp.json")
         print("  e.g. " + " ".join(example))
         return 0
-    (run_dir / "invocations.jsonl").open("a").write(json.dumps({
+    (run_dir / "invocations.jsonl").open("a", encoding="utf-8").write(json.dumps({
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "agent": agent.name,
         "agent_version": agent.version(), "ceiling_usd": args.max_total_usd if metered else None,
         "base_url": args.base_url,
@@ -165,7 +165,7 @@ def run(args: argparse.Namespace) -> int:
     write_lock, stopped, out_of_time = threading.Lock(), threading.Event(), threading.Event()
 
     def record(path: Path, data: dict) -> None:
-        with write_lock, path.open("a") as handle:
+        with write_lock, path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(data) + "\n")
 
     def one_task(item: tuple[Task, list[tuple[Arm, int]]]) -> None:
@@ -235,7 +235,7 @@ def evaluate(args: argparse.Namespace) -> int:
     """Score end-to-end patches with SWE-bench's own evaluator (it needs Docker):
     each patch is applied in the task's container and the hidden tests are run."""
     run_dir = Path(args.run_dir)
-    manifest = json.loads((run_dir / "manifest.json").read_text())
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("stage") != "end-to-end":
         print("only an end-to-end run has patches to evaluate", file=sys.stderr)
         return 2
@@ -254,8 +254,8 @@ def evaluate(args: argparse.Namespace) -> int:
         predictions = work / f"{model}.jsonl"
         predictions.write_text("".join(json.dumps({
             "instance_id": run["task"], "model_name_or_path": model,
-            "model_patch": Path(run["patch_file"]).read_text() if run.get("patch_file") else ""}) + "\n"
-            for run in runs))
+            "model_patch": Path(run["patch_file"]).read_text(encoding="utf-8") if run.get("patch_file") else ""}) + "\n"
+            for run in runs), encoding="utf-8")
         run_id = f"{run_dir.name}-{model}"
         print(f"evaluating {len(runs)} patches from {model}")
         subprocess.run([*evaluator, "--dataset_name", args.dataset, "--predictions_path", str(predictions),
@@ -266,9 +266,9 @@ def evaluate(args: argparse.Namespace) -> int:
         if not verdicts.exists():
             print(f"  no report from the evaluator for {model}; see {work}", file=sys.stderr)
             continue
-        outcome = json.loads(verdicts.read_text())
+        outcome = json.loads(verdicts.read_text(encoding="utf-8"))
         resolved, failed = set(outcome.get("resolved_ids", [])), set(outcome.get("error_ids", []))
-        with (run_dir / "evaluations.jsonl").open("a") as handle:
+        with (run_dir / "evaluations.jsonl").open("a", encoding="utf-8") as handle:
             for run in runs:
                 if run["task"] in failed:      # the evaluator broke, not the patch: try again next time
                     continue
@@ -284,7 +284,7 @@ def args_patch(run_dir: Path, task: Task) -> str:
     only to work out which functions the fix touched."""
     for source in (run_dir / "patches.jsonl", repos.bench_dir() / "datasets" / "swebench_verified.jsonl"):
         if source.exists():
-            for line in source.read_text().splitlines():
+            for line in source.read_text(encoding="utf-8").splitlines():
                 if task.instance_id in line:
                     row = json.loads(line)
                     if row.get("instance_id") == task.instance_id:
@@ -294,7 +294,7 @@ def args_patch(run_dir: Path, task: Task) -> str:
 
 def show(args: argparse.Namespace) -> int:
     target = report.write(Path(args.run_dir))
-    print(target.read_text())
+    print(target.read_text(encoding="utf-8"))
     print(f"written to {target}", file=sys.stderr)
     return 0
 

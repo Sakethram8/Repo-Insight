@@ -55,7 +55,7 @@ class ClaudeCode(FileConnector):
     def _set_hook(self, spec: ServerSpec, scope: str, repo_root: Path, dry_run: bool,
                   remove: bool = False) -> Optional[str]:
         path = self.settings_path(scope, repo_root)
-        original = path.read_text() if path.exists() else ""
+        original = path.read_text(encoding="utf-8") if path.exists() else ""
         try:
             doc = JsonServers().parse(original) if original.strip() else {}
         except Unwritable:
@@ -171,7 +171,7 @@ class ClaudeCode(FileConnector):
             return super().registered(scope, repo_root, name)
         path = self.config_path(scope, repo_root)
         try:
-            found = (json.loads(path.read_text()).get("mcpServers") or {}).get(name)
+            found = (json.loads(path.read_text(encoding="utf-8")).get("mcpServers") or {}).get(name)
         except (OSError, ValueError, AttributeError):
             return None
         return found if isinstance(found, dict) else None

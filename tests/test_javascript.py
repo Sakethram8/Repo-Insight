@@ -36,7 +36,7 @@ export const hydrate = (row, level) => normalize(row);
 
 @pytest.fixture
 def parsed(tmp_path):
-    (tmp_path / "service.ts").write_text(SERVICE_TS.lstrip())
+    (tmp_path / "service.ts").write_text(SERVICE_TS.lstrip(), encoding="utf-8")
     return parse_file(tmp_path / "service.ts", tmp_path)
 
 
@@ -101,10 +101,10 @@ class TestSpecifierResolution:
 
 class TestMixedRepo:
     def test_python_and_typescript_land_in_one_graph(self, tmp_path):
-        (tmp_path / "api.py").write_text("def handler():\n    return 1\n")
-        (tmp_path / "db.ts").write_text("export function query(sql: string) { return []; }\n")
+        (tmp_path / "api.py").write_text("def handler():\n    return 1\n", encoding="utf-8")
+        (tmp_path / "db.ts").write_text("export function query(sql: string) { return []; }\n", encoding="utf-8")
         (tmp_path / "service.ts").write_text(
-            "import { query } from './db';\n\nexport function findAll() { return query('all'); }\n")
+            "import { query } from './db';\n\nexport function findAll() { return query('all'); }\n", encoding="utf-8")
         store = GraphStore.open(tmp_path)
         index_repository(tmp_path, store)
 

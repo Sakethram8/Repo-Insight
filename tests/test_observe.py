@@ -94,7 +94,7 @@ def test_observed_calls_survive_reindexing(tmp_path, monkeypatch):
     repo, store = _repo(tmp_path, monkeypatch)
     with store:
         observe(store, [sys.executable, "run.py"], cwd=repo)
-        (repo / "shop/orders.py").write_text((repo / "shop/orders.py").read_text() + "\n\ndef extra():\n    pass\n")
+        (repo / "shop/orders.py").write_text((repo / "shop/orders.py").read_text(encoding="utf-8") + "\n\ndef extra():\n    pass\n", encoding="utf-8")
         index_repository(repo, store)
         assert ("shop.orders.dispatch", "shop.orders.handle_pay") in {
             (s, d) for s, d, _ in store.observed_calls()}

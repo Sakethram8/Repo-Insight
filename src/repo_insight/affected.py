@@ -94,7 +94,7 @@ def is_test_case(node) -> bool:
 
 def _runnable(node) -> str:
     if node.language == "go":                    # ./internal/store:TestFind
-        folder = str(Path(node.file_path).parent)
+        folder = Path(node.file_path).parent.as_posix()
         return f"./{folder}:{node.name}" if folder != "." else f".:{node.name}"
     if node.kind == "module":
         return node.file_path
@@ -214,8 +214,9 @@ def python_for(root: Path) -> str:
             if candidate.is_file():
                 return str(candidate)
     active = os.environ.get("VIRTUAL_ENV")
-    if active and (Path(active) / "bin" / "python").is_file():
-        return str(Path(active) / "bin" / "python")
+    for candidate in ((Path(active) / "bin" / "python", Path(active) / "Scripts" / "python.exe") if active else ()):
+        if candidate.is_file():
+            return str(candidate)
     return "python"
 
 

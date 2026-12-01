@@ -35,7 +35,7 @@ def ensure(directory: Path = DEFAULT_DIR, names: list[str] | None = None) -> lis
         if not (target / ".git").exists():
             print(f"cloning {name} at {tag} …", file=sys.stderr)
             result = subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", tag,
-                                     url, str(target)], capture_output=True, text=True)
+                                     url, str(target)], capture_output=True, text=True, encoding="utf-8", errors="replace")
             if result.returncode != 0:
                 print(f"  {name}: {result.stderr.strip().splitlines()[-1][:160]}", file=sys.stderr)
                 continue

@@ -27,7 +27,7 @@ def open_files() -> int:
 
 def edit(repo: Path, round_: int) -> None:
     (repo / "app" / "churn.py").write_text(
-        f"from app.db import query\n\ndef churn():\n    return query('{round_}')\n")
+        f"from app.db import query\n\ndef churn():\n    return query('{round_}')\n", encoding="utf-8")
 
 
 class TestRepeatedIndexing:

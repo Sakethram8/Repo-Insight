@@ -149,7 +149,7 @@ def test_reindexing_keeps_the_ids(tmp_path, monkeypatch):
                 pass
     """})
     with store:
-        (repo / "qs.py").write_text((repo / "qs.py").read_text() + "\n\ndef extra():\n    return 2\n")
+        (repo / "qs.py").write_text((repo / "qs.py").read_text(encoding="utf-8") + "\n\ndef extra():\n    return 2\n", encoding="utf-8")
         report = index_repository(repo, store)
         assert {"qs.QuerySet.query", "qs.QuerySet.query~2", "qs.extra"} <= {n.id for n in store.iter_nodes()}
         assert not report.lost_definitions
@@ -183,7 +183,7 @@ def test_a_deleted_function_leaves_no_edge_to_nothing(tmp_path, monkeypatch):
     })
     with store:
         assert _calls(store, "app.run") == {"lib.old", "lib.keep"}
-        (repo / "lib.py").write_text("def keep():\n    return 2\n")
+        (repo / "lib.py").write_text("def keep():\n    return 2\n", encoding="utf-8")
         index_repository(repo, store)
         internal = {row["dst"] for row in store.conn.execute(
             "SELECT dst FROM edges WHERE src = 'app.run' AND kind = 'CALLS' AND external = 0")}

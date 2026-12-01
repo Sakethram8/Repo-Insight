@@ -49,7 +49,7 @@ def test_a_one_file_change_costs_a_fraction_of_a_full_index(repos):
     full, store = timed_index(large)
     with store:
         target = large / "pkg0" / "mod1.py"
-        target.write_text(target.read_text() + "\n\ndef added():\n    return 1\n")
+        target.write_text(target.read_text(encoding="utf-8") + "\n\ndef added():\n    return 1\n", encoding="utf-8")
         started = time.perf_counter()
         report = index_repository(large, store)
         refresh = time.perf_counter() - started
@@ -96,7 +96,7 @@ def test_peak_memory_stays_in_proportion(repos, tmp_path):
 
     _, large = repos
     fresh = generate(tmp_path / "fresh", files=400)
-    out = subprocess.run([sys.executable, "-c", CHILD, str(fresh)], capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", CHILD, str(fresh)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     measured = json.loads(out.stdout.strip().splitlines()[-1])
     per_entry_kb = measured["peak_rss_mb"] * 1024 / measured["nodes"]
     assert measured["peak_rss_mb"] < 400 and per_entry_kb < 40, measured
@@ -114,10 +114,10 @@ def test_leaving_tests_out_of_search_costs_next_to_nothing(tmp_path):
     for i in range(60):
         (tmp_path / "pkg" / f"m{i}.py").write_text("".join(
             f'def handle_{i}_{j}(request):\n    """Handle the request and save the record."""\n    return request\n\n\n'
-            for j in range(40)))
+            for j in range(40)), encoding="utf-8")
         (tmp_path / "tests" / f"test_m{i}.py").write_text("".join(
             f'def test_handle_{i}_{j}():\n    """The request handler saves the record."""\n    assert True\n\n\n'
-            for j in range(80)))
+            for j in range(80)), encoding="utf-8")
     with GraphStore.open(tmp_path) as store:
         index_repository(tmp_path, store)
         timings = {}

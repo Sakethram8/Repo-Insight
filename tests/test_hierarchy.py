@@ -31,7 +31,7 @@ def write(root: Path, files: dict[str, str]) -> Path:
     for rel, text in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
     return root
 
 
@@ -126,12 +126,12 @@ class TestSummaries:
         indexed.commit()
 
         (sample_repo / "tests" / "test_login.py").write_text(
-            (sample_repo / "tests" / "test_login.py").read_text() + "\n# touched\n")
+            (sample_repo / "tests" / "test_login.py").read_text(encoding="utf-8") + "\n# touched\n", encoding="utf-8")
         index_repository(sample_repo, indexed)
         assert indexed.get_node("dir:app").summary == "The application"
 
         (sample_repo / "app" / "auth.py").write_text(
-            (sample_repo / "app" / "auth.py").read_text() + "\n\ndef rotate_keys():\n    pass\n")
+            (sample_repo / "app" / "auth.py").read_text(encoding="utf-8") + "\n\ndef rotate_keys():\n    pass\n", encoding="utf-8")
         index_repository(sample_repo, indexed)
         app = indexed.get_node("dir:app")
         assert app.summary_source == "heuristic"

@@ -40,7 +40,7 @@ def source_url(repo: str) -> str:
 
 
 def _git(*args: str, cwd: Path | None = None, timeout: int = 1800) -> str:
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise CheckoutError(f"git {' '.join(args[:3])}…: {result.stderr.strip()[-300:]}")
     return result.stdout
@@ -102,7 +102,7 @@ def build_map(worktree: Path, embed: bool = False, summaries: str = "off",
     command = [sys.executable, "-m", "repo_insight.cli", "index", str(worktree)]
     if not embed:
         command.append("--no-embed")
-    result = subprocess.run(command, capture_output=True, text=True, timeout=3600)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=3600, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         raise CheckoutError(f"index failed: {(result.stderr or result.stdout).strip()[-300:]}")
     info: dict = {"index_seconds": round(time.perf_counter() - started, 2)}
@@ -113,7 +113,7 @@ def build_map(worktree: Path, embed: bool = False, summaries: str = "off",
                    "--mode", summaries, "--yes"]
         if summary_limit:
             command += ["--limit", str(summary_limit)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=6 * 3600)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=6 * 3600, encoding="utf-8", errors="replace")
         info["summarize_seconds"] = round(time.perf_counter() - began, 1)
         info["summarize_output"] = (result.stdout + result.stderr).strip()[-600:]
         if result.returncode != 0:
