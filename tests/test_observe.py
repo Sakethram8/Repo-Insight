@@ -41,7 +41,7 @@ APP = {
             return Money(a) == Money(b)
     """,
     "run.py": """
-        import multiprocessing
+        import multiprocessing, sys
         from shop.orders import dispatch, same
 
 
@@ -52,9 +52,17 @@ APP = {
         if __name__ == "__main__":
             dispatch("pay", 5)
             same(1, 1)
-            ctx = multiprocessing.get_context("fork")
-            with ctx.Pool(1) as pool:
+            if sys.platform == "win32":
+                # No fork, and terminate() kills a worker before it can write its table:
+                # a spawned worker that is let finish.
+                pool = multiprocessing.get_context("spawn").Pool(1)
                 pool.map(work, [0])
+                pool.close()
+                pool.join()
+            else:
+                ctx = multiprocessing.get_context("fork")
+                with ctx.Pool(1) as pool:                # ends its worker with SIGTERM
+                    pool.map(work, [0])
     """,
 }
 

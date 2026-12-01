@@ -31,6 +31,7 @@ def write_summary(item: dict) -> dict:
 @pytest.fixture
 def agent_repo(indexed, sample_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))          # Windows
     set_value(project_config_path(sample_repo), "summaries.mode", "agent")
     return sample_repo
 
@@ -177,6 +178,7 @@ class TestLimits:
     def test_nothing_is_offered_unless_agent_mode_was_chosen(self, indexed, sample_repo, tmp_path,
                                                              monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))          # Windows
         service = RepoInsightService(sample_repo, store=indexed)
         for tool, args in (("summary_work", {}), ("submit_summaries", {"items": []})):
             result = dispatch(tool, args, service)
@@ -240,6 +242,7 @@ class TestCli:
     @pytest.fixture
     def repo(self, sample_repo, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))          # Windows
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
         monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # Windows reads the home folder from here
         monkeypatch.setenv("APPDATA", f"{tmp_path}/home/AppData/Roaming")

@@ -8,8 +8,10 @@ Everything that opens a file by such a path goes through `inside`.
 
 from __future__ import annotations
 
+import os
+import shutil
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
 
 def inside(root: str | Path, relative: str | Path) -> Optional[Path]:
@@ -29,3 +31,13 @@ def inside(root: str | Path, relative: str | Path) -> Optional[Path]:
 
 
 __all__ = ["inside"]
+
+
+def launchable(command: list[str], env: Optional[Mapping[str, str]] = None) -> list[str]:
+    """*command* as the operating system can start it. On Windows `npm`, `npx` and most
+    tools are `npm.cmd` or `.exe` files a shell would find through PATHEXT but process
+    creation does not: look the program up on the command's own PATH."""
+    if os.name != "nt" or not command:
+        return command
+    found = shutil.which(command[0], path=(env or os.environ).get("PATH"))
+    return [found, *command[1:]] if found else command

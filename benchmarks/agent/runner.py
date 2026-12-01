@@ -337,7 +337,7 @@ def read_transcript(path: Path, record: RunRecord, gold_files: list[str],
                     name = block.get("name", "?")
                     record.tool_calls[name] = record.tool_calls.get(name, 0) + 1
                     record.map_calls += name.startswith(MAP_TOOL_PREFIX)
-                    given = json.dumps(block.get("input") or {})
+                    given = json.dumps(block.get("input") or {}).replace("\\\\", "/")   # C:\\x\\y → C:/x/y
                     opened = (block.get("input") or {}).get("file_path")
                     if name == "Read" and isinstance(opened, str):
                         record.files_opened.append(_clean_path(opened, worktree))

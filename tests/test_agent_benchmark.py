@@ -363,9 +363,23 @@ def test_a_real_agent_never_runs_without_a_spending_ceiling(bench, capsys):
     assert not (bench / "results.jsonl").exists()
 
 
+def _program(path: Path, code: str) -> Path:
+    """A Python program the harness can start by its path: a script with a #! line, or on
+    Windows (which ignores #!) a .cmd file that runs it."""
+    code = textwrap.dedent(code)
+    if sys.platform != "win32":
+        path.write_text(f"#!{sys.executable}\n" + code, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+    script = path.with_suffix(".py")
+    script.write_text(code, encoding="utf-8")
+    launcher = path.with_suffix(".cmd")
+    launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    return launcher
+
+
 def test_runs_stop_at_the_spending_ceiling(bench, tmp_path, capsys):
-    fake = tmp_path / "fake-claude"
-    fake.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+    fake = _program(tmp_path / "fake-claude", '''\
         import json, sys
         if "--version" in sys.argv:
             print("fake 1"); sys.exit(0)
@@ -374,8 +388,7 @@ def test_runs_stop_at_the_spending_ceiling(bench, tmp_path, capsys):
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
                           "total_cost_usd": 0.6, "result": text,
                           "usage": {"input_tokens": 10, "output_tokens": 5}}))
-        '''), encoding="utf-8")
-    fake.chmod(0o755)
+        ''')
     manifest = json.loads((bench / "manifest.json").read_text(encoding="utf-8"))
     assert {arm["max_budget_usd"] for arm in manifest["arms"]} == {2.0}
 
@@ -439,8 +452,7 @@ def test_tasks_can_be_chosen_by_how_hard_they_are_to_fix(tmp_path, monkeypatch):
 
 
 def test_a_self_hosted_run_records_no_spend(bench, tmp_path):
-    fake = tmp_path / "fake-claude"
-    fake.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+    fake = _program(tmp_path / "fake-claude", '''\
         import json, sys
         if "--version" in sys.argv:
             print("fake 1"); sys.exit(0)
@@ -448,8 +460,7 @@ def test_a_self_hosted_run_records_no_spend(bench, tmp_path):
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
                           "total_cost_usd": 0.6, "result": '```json\\n{"files": ["shop/pricing.py"]}\\n```',
                           "usage": {"input_tokens": 10, "output_tokens": 5}}))
-        '''), encoding="utf-8")
-    fake.chmod(0o755)
+        ''')
     assert main(["run", "--run-dir", str(bench), "--agent-binary", str(fake), "--base-url", "http://gpu:8000"]) == 0
     runs = report._jsonl(bench / "results.jsonl")
     assert len(runs) == 2 and all(r["self_hosted"] and r["cost_usd"] == 0 for r in runs)
@@ -478,8 +489,7 @@ def test_an_end_to_end_run_keeps_each_patch_and_scores_it_with_the_evaluator(ben
     assert store_path(tree).exists()                                      # the map survives the reset
 
     # A fake evaluator: SWE-bench's writes <model>.<run_id>.json with the resolved ids.
-    fake = tmp_path / "fake-eval"
-    fake.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+    fake = _program(tmp_path / "fake-eval", '''\
         import json, sys
         args = sys.argv[1:]
         value = lambda name: args[args.index(name) + 1]
@@ -487,8 +497,7 @@ def test_an_end_to_end_run_keeps_each_patch_and_scores_it_with_the_evaluator(ben
         model = rows[0]["model_name_or_path"]
         resolved = [r["instance_id"] for r in rows if model.startswith("r0-map")]
         json.dump({"resolved_ids": resolved, "error_ids": []}, open(f"{model}.{value('--run_id')}.json", "w"))
-        '''), encoding="utf-8")
-    fake.chmod(0o755)
+        ''')
     assert main(["evaluate", "--run-dir", str(bench), "--evaluator", str(fake)]) == 0
     summary = json.loads((bench / "summary.json").read_text(encoding="utf-8"))
     assert summary["arms"]["r0-map"]["resolved"] == 1.0 and summary["arms"]["r0-plain"]["resolved"] == 0.0

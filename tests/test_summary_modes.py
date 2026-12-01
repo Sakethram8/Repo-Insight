@@ -93,7 +93,7 @@ class TestModes:
             monkeypatch.delenv(variable, raising=False)
         monkeypatch.setenv("HOME", str(tmp_path))            # no `ant auth login` profile
         monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows reads the home folder from here
-        monkeypatch.setenv("APPDATA", f"{tmp_path}/AppData/Roaming")
+        monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
         backend, reason = build_backend(load_settings(tmp_path, mode="api"))
         assert backend is None and "ant auth login" in reason
@@ -522,6 +522,7 @@ class TestCli:
     @pytest.fixture
     def repo(self, sample_repo, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))          # Windows
         for variable in ("REPO_INSIGHT_SUMMARY_BACKEND", "REPO_INSIGHT_SUMMARY_URL",
                          "REPO_INSIGHT_SUMMARY_MODEL"):
             monkeypatch.delenv(variable, raising=False)

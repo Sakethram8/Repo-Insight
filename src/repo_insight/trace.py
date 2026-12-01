@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional
 
 from .languages.base import repo_relative
+from .paths import launchable
 from .store import GraphStore
 
 RRF_K = 60
@@ -154,6 +155,7 @@ def _run(command: list[str], cwd, env: dict, capture: bool, timeout: Optional[fl
          ) -> tuple[int, str, bool]:
     """(exit code, output, timed out). Captured, the command reads nothing (an MCP server's
     stdin and stdout carry its protocol) and its whole process group goes on timeout."""
+    command = launchable(command, env)
     if not capture and timeout is None:
         return subprocess.call(command, cwd=cwd, env=env), "", False
     kwargs = dict(cwd=cwd, env=env, start_new_session=True)
@@ -166,7 +168,7 @@ def _run(command: list[str], cwd, env: dict, capture: bool, timeout: Optional[fl
     except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+        except (ProcessLookupError, PermissionError, AttributeError):   # no killpg on Windows
             process.kill()
         out, _ = process.communicate()
         timed_out = True

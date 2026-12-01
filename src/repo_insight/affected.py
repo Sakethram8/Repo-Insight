@@ -21,6 +21,7 @@ from typing import Optional
 
 from .git_impact import GitError, _git, check_revision
 from .parse import language_of
+from .paths import launchable
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
@@ -240,7 +241,7 @@ def run_command(root: Path, tests: list[SelectedTest]) -> Optional[list[str]]:
 
 
 def run_tests(root: Path, command: list[str]) -> int:
-    return subprocess.call(command, cwd=root)
+    return subprocess.call(launchable(command), cwd=root)
 
 
 __all__ = ["Selection", "SelectedTest", "is_test_case", "changed_lines", "select_tests", "run_command", "run_tests",

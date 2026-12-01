@@ -366,6 +366,7 @@ class TestCli:
     @pytest.fixture
     def repo(self, sample_repo, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))          # Windows
         for variable in ("REPO_INSIGHT_SUMMARY_URL", "REPO_INSIGHT_SUMMARY_MODEL", "OLLAMA_HOST"):
             monkeypatch.delenv(variable, raising=False)
         assert main(["index", str(sample_repo), "--no-embed"]) == 0
@@ -566,6 +567,7 @@ def test_a_real_local_run(sample_repo, tmp_path, monkeypatch, capsys):
     # already learned about its GPU: no need to crash the driver on every run.
     known = load_config(None).get("summaries.local.gpu")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))          # Windows
     if known:
         path = user_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
