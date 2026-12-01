@@ -1,0 +1,224 @@
+# affected.py
+"""`repo-insight test --diff`: the tests your change can affect, best first.
+
+    git diff -U0 <base> (+ untracked files)  →  changed lines
+    → the definitions holding them (re-parsed, so moved lines still match the map)
+    → what calls them, up to --depth hops (code links, and calls seen running the tests)
+    → the tests among those, ranked: the tests most about each changed function first
+      (the same ranking who_calls uses), then the rest nearest first
+
+A change outside any function (imports, constants) selects the test modules that
+import that module. A changed test is selected itself. Files that are not code
+select nothing.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from .git_impact import GitError, _git, check_revision
+from .parse import language_of
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass
+class SelectedTest:
+    id: str                      # map id of the test function
+    file: str
+    runnable: str                # pytest node id, or the map id for other runners
+    reason: str                  # what made it selected
+
+
+@dataclass
+class Selection:
+    base: str
+    changed_files: list[str] = field(default_factory=list)
+    changed: list[str] = field(default_factory=list)          # definitions the diff touches
+    affected: int = 0                                          # what calls them, within depth
+    tests: list[SelectedTest] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {"base": self.base, "changed_files": self.changed_files, "changed": self.changed,
+                "affected": self.affected,
+                "tests": [{"id": t.id, "file": t.file, "run": t.runnable, "reason": t.reason}
+                          for t in self.tests],
+                "notes": self.notes}
+
+
+def changed_lines(root: Path, base: str = "HEAD") -> dict[str, list[tuple[int, int]]]:
+    """{file: [(start, end), ...]}: the working tree against *base*, untracked files whole."""
+    check_revision(base)
+    out = _git(root, "diff", "--unified=0", "--no-color", "--no-renames", "--end-of-options", base, "--")
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    current: Optional[str] = None
+    old: Optional[str] = None
+    for line in out.splitlines():
+        if line.startswith("--- "):
+            old = line[6:].strip() if line.startswith("--- a/") else None
+        elif line.startswith("+++ "):
+            current = line[6:].strip() if line.startswith("+++ b/") else None
+            if current:
+                ranges.setdefault(current, [])
+            elif old:
+                ranges[old] = []                 # deleted: all of it, as the map knows it
+        elif line.startswith("@@") and current:
+            match = _HUNK.match(line)
+            if match:
+                start, length = int(match.group(1)), int(match.group(2) or 1)
+                ranges[current].append((max(start, 1), max(start + length - 1, start, 1)))
+    for path in _git(root, "ls-files", "--others", "--exclude-standard").splitlines():
+        if path.strip():
+            ranges[path.strip()] = [(1, 10 ** 9)]
+    return ranges
+
+
+def is_test_case(node) -> bool:
+    """A test a runner collects: in a test file, a function, not nested in another, and in
+    Python named test* (helpers and fixtures in test files are not tests)."""
+    if not node.is_test or node.kind != "function" or "<locals>" in (node.qualname or ""):
+        return False
+    return node.language != "python" or node.name.startswith("test")
+
+
+def _runnable(node) -> str:
+    if node.language == "python" and node.qualname:
+        return f"{node.file_path}::{node.qualname.replace('.', '::')}"
+    return node.id
+
+
+def select_tests(service, base: str = "HEAD", depth: int = 2, per_function: int = 15) -> Selection:
+    """The tests the working tree's change against *base* can affect."""
+    from .hooks import _definitions_changed
+    store, graph, root = service.store, service.graph, service.repo_root
+    selection = Selection(base=base)
+    ranges = changed_lines(root, base)
+    selection.changed_files = sorted(ranges)
+
+    changed: list[str] = []
+    modules: list[str] = []
+    for rel, spans in sorted(ranges.items()):
+        if language_of(Path(rel)) is None:
+            continue
+        on_disk = (root / rel).is_file()
+        ids = _definitions_changed(service, rel, spans) if on_disk else []
+        if not on_disk:                               # deleted: everything the map had there
+            ids = [r["id"] for r in store.conn.execute(
+                "SELECT id FROM nodes WHERE file_path = ? AND kind IN ('function', 'class')", (rel,))]
+        changed += [i for i in ids if i not in changed]
+        if on_disk and _outside_definitions(service, rel, spans):
+            module = store.conn.execute("SELECT id FROM nodes WHERE file_path = ? AND kind = 'module'",
+                                        (rel,)).fetchone()
+            if module:
+                modules.append(module["id"])
+    selection.changed = changed
+
+    chosen: dict[str, SelectedTest] = {}
+
+    def take(node, reason: str) -> None:
+        if node is not None and is_test_case(node) and node.id not in chosen:
+            chosen[node.id] = SelectedTest(node.id, node.file_path, _runnable(node), reason)
+
+    # 1. Tests the change edits itself.
+    for node_id in changed:
+        node = graph.node(node_id)
+        if node is not None and node.is_test:
+            if node.kind == "class":
+                for child in graph.out.get(node_id, ()):
+                    if child.kind == "CONTAINS":
+                        take(graph.node(child.dst), "edited")
+            take(node, "edited")
+    # 2. The tests most about each changed function, as who_calls ranks them.
+    reached: list[tuple[int, str, str]] = []
+    affected: set[str] = set()
+    for node_id in changed:
+        node = graph.node(node_id)
+        if node is None or is_test_case(node):     # a helper in a test file has callers too
+            continue
+        for hit in graph.tests_reaching(node_id, max_depth=depth, limit=per_function):
+            take(hit.node, f"tests {_short(node_id)}" + (f" ({hit.link})" if hit.link != "code" else ""))
+        for hit in graph.blast_radius(node_id, max_depth=depth):
+            affected.add(hit.id)
+            if hit.node is not None and hit.node.is_test:
+                reached.append((hit.distance, hit.id, node_id))
+    # 3. Every other test that reaches a changed function within depth, nearest first.
+    for _, test_id, target in sorted(reached):
+        take(graph.node(test_id), f"calls {_short(target)}")
+    # 4. Code outside any function changed: the test modules importing that module.
+    for module in modules:
+        for row in store.conn.execute(
+                "SELECT e.src FROM edges e JOIN nodes n ON n.id = e.src "
+                "WHERE e.kind = 'IMPORTS' AND e.dst = ? AND n.is_test = 1", (module,)):
+            for child in store.conn.execute(
+                    "SELECT id FROM nodes WHERE file_path = (SELECT file_path FROM nodes WHERE id = ?) "
+                    "AND kind = 'function' AND is_test = 1 ORDER BY start_line", (row["src"],)):
+                take(graph.node(child["id"]), f"imports {_short(module)}")
+    selection.affected = len({a for a in affected if not (graph.node(a) and graph.node(a).is_test)})
+    selection.tests = list(chosen.values())
+
+    if not changed and not modules:
+        selection.notes.append("no code changed")
+    elif not store.conn.execute("SELECT 1 FROM observed_calls LIMIT 1").fetchone():
+        selection.notes.append("links from the code only; `repo-insight observe -- <your test command>` "
+                               "adds calls seen running, for code reached through dispatch")
+    return selection
+
+
+def _short(node_id: str) -> str:
+    return node_id.rsplit(".", 2)[-2] + "." + node_id.rsplit(".", 1)[-1] if node_id.count(".") >= 2 else node_id
+
+
+def _outside_definitions(service, rel: str, spans: list[tuple[int, int]]) -> bool:
+    """Whether a changed line sits outside every function and class of *rel*."""
+    from .parse import parse_source
+    try:
+        parsed = parse_source((service.repo_root / rel).read_bytes(), rel)
+    except OSError:
+        return False
+    defs = [(d.start_line, d.end_line) for d in parsed.functions + parsed.classes]
+    for start, end in spans:
+        end = min(end, start + 10_000)
+        for line in range(start, end + 1):
+            if not any(s <= line <= e for s, e in defs):
+                return True
+    return False
+
+
+def python_for(root: Path) -> str:
+    """The repository's own interpreter: its virtualenv if it has one, else the active
+    one, else `python` on PATH."""
+    import os
+    for folder in (".venv", "venv", "env"):
+        for candidate in (root / folder / "bin" / "python", root / folder / "Scripts" / "python.exe"):
+            if candidate.is_file():
+                return str(candidate)
+    active = os.environ.get("VIRTUAL_ENV")
+    if active and (Path(active) / "bin" / "python").is_file():
+        return str(Path(active) / "bin" / "python")
+    return "python"
+
+
+def run_command(root: Path, tests: list[SelectedTest]) -> Optional[list[str]]:
+    """The command that runs *tests* with the repository's runner, or None if they are
+    not Python tests (other runners come with their languages)."""
+    if not tests:
+        return None
+    if any(not t.runnable.split("::")[0].endswith(".py") for t in tests):
+        return None
+    runtests = next((p for p in ("tests/runtests.py", "runtests.py") if (root / p).is_file()), None)
+    if runtests:                                 # Django and projects built like it
+        labels = list(dict.fromkeys(t.id.rsplit(".", 1)[0] for t in tests))
+        return [python_for(root), runtests, *labels]
+    return [python_for(root), "-m", "pytest", *dict.fromkeys(t.runnable for t in tests)]
+
+
+def run_tests(root: Path, command: list[str]) -> int:
+    return subprocess.call(command, cwd=root)
+
+
+__all__ = ["Selection", "SelectedTest", "is_test_case", "changed_lines", "select_tests", "run_command", "run_tests",
+           "GitError"]

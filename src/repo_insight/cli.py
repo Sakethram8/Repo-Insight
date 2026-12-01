@@ -729,6 +729,53 @@ def cmd_impact(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_test(args: argparse.Namespace) -> int:
+    """The tests a change can affect: ids on stdout (one per line), the rest on stderr."""
+    import shlex
+
+    from .affected import GitError, run_command, run_tests, select_tests
+
+    if not args.diff:
+        print("usage: repo-insight test --diff [--base REF] [--depth N] [--run] [--json]", file=sys.stderr)
+        return 2
+    root = _repo(args).resolve()
+    if not store_path(root).exists():
+        print(yellow("! no map for this repository: run `repo-insight init` (or `repo-insight index`) "
+                     "first"), file=sys.stderr)
+        return 2
+    store = GraphStore.open(root)
+    try:
+        if not args.no_refresh:                  # the map follows the working tree
+            index_repository(root, store)
+        service = RepoInsightService(root, store=store)
+        try:
+            selection = select_tests(service, base=args.base, depth=args.depth)
+        except GitError as exc:
+            print(yellow(f"! {exc}"), file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    command = run_command(root, selection.tests)
+    if args.json:
+        print(json.dumps({**selection.to_dict(), "command": command}, indent=1))
+    else:
+        for test in selection.tests:
+            print(test.runnable)
+        print(dim(f"{len(selection.tests)} tests for {len(selection.changed)} changed definitions "
+                  f"({selection.affected} callers within {args.depth} hops) since {args.base}"),
+              file=sys.stderr)
+        for note in selection.notes:
+            print(dim("  " + note), file=sys.stderr)
+    if not args.run or not selection.tests:
+        return 0
+    if command is None:
+        print(yellow("! --run runs Python tests only for now; run these with your test runner"),
+              file=sys.stderr)
+        return 2
+    print(dim("$ " + shlex.join(command)), file=sys.stderr)
+    return run_tests(root, command)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     store = _open_store(_repo(args))
     stats = store.stats()
@@ -1079,6 +1126,17 @@ def build_parser() -> argparse.ArgumentParser:
     impact_parser.add_argument("ref", nargs="?", help="commit or range; default working tree")
     impact_parser.add_argument("--depth", type=int, default=3)
     impact_parser.set_defaults(func=cmd_impact)
+
+    test_parser = add("test", "the tests your change can affect, best first", cmd_test)
+    test_parser.add_argument("--diff", action="store_true",
+                             help="select from the working tree's diff against --base")
+    test_parser.add_argument("--base", default="HEAD", help="compare against this revision (default HEAD)")
+    test_parser.add_argument("--depth", type=int, default=2,
+                             help="caller hops from a changed function (default 2)")
+    test_parser.add_argument("--run", action="store_true", help="run the selected tests")
+    test_parser.add_argument("--json", action="store_true", help="print the selection as JSON")
+    test_parser.add_argument("--no-refresh", action="store_true",
+                             help="use the map as it is instead of updating it first")
 
     add("status", "what is indexed", cmd_status)
 

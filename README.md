@@ -487,6 +487,32 @@ ran is worse (80 / 111 / 118): a fix often adds code the failing test never reac
 developers' test is a better reproduction than one an agent writes, so these numbers are
 an upper bound.
 
+## Only the tests your change can affect
+
+No agent needed: `repo-insight test --diff` lists the tests that can see your
+uncommitted change (against `HEAD`, or `--base REF`), best first, one id per line,
+so a pre-commit hook or a CI step can run just those.
+
+```bash
+repo-insight test --diff                    # the ids, on stdout
+repo-insight test --diff --base main --run  # run them (pytest, or tests/runtests.py)
+python -m pytest $(repo-insight test --diff)
+```
+
+It reads the diff's hunks (untracked files count whole), finds the definitions
+that hold the changed lines, and walks up to `--depth` callers (default 2), using
+calls seen running when `observe` has recorded them. The tests most about each
+changed function come first (the ranking `who_calls` uses), then every other test
+that reaches it, nearest first. A change outside any function, such as an import or
+a constant, selects the test modules importing that module; an edited test selects
+itself; a file that is not code selects nothing. The map is brought up to date
+first (`--no-refresh` skips that).
+
+It is a selection, not a proof. A test that reaches the change only through
+dynamic dispatch or string lookups is missed unless `observe` saw the call, and
+deeper than `--depth` hops is not followed. `--run` runs Python tests only, with the
+repository's own virtualenv when it has one.
+
 ## Measured with a coding agent
 
 Five hard Django tasks from SWE-bench Verified, solved by gpt-5-mini in OpenCode,
@@ -542,6 +568,7 @@ repo-insight flow FQN
 repo-insight browse [PATH]
 repo-insight map [MODULE]
 repo-insight impact [REF]
+repo-insight test --diff [--base REF] [--depth N] [--run] [--json] [--no-refresh]
 repo-insight ui [path] [--out FILE]
 repo-insight status [path]
 repo-insight serve [path] [--legacy-tools]
