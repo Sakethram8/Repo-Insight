@@ -4,5 +4,6 @@
     "target": "ES2022", "module": "commonjs", "strict": true,
     "baseUrl": ".",
     "paths": { "@/*": ["src/*"], "@store": ["src/store/index.ts"] }
-  }
+  },
+  "include": ["src"]
 }

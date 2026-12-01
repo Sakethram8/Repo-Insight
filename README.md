@@ -444,8 +444,17 @@ caller is linked to its callee. It survives re-indexing and is replaced by the n
 repo-insight observe -- npx vitest run             # Node: sampled every 50 us
 ```
 
+TypeScript is recorded on its `.ts` lines however it runs: compiled by `tsc`, loaded
+by `tsx` or `ts-node`, or with Node's own type stripping. The recorder turns on
+`--enable-source-maps` and asks Node for each sampled function's source map; a
+compiled file whose map Node did not load is mapped from its `.map` file or inline
+map. An unnamed callback in a test file (`test("…", () => …)`) counts as that test
+file, so `test --diff` and `who_calls` see which test files reach a function.
+
 Node's profile is sampled, so a call shorter than the interval can be missed; what is
-recorded did run. Node support is tested on a small project, not yet on a large one.
+recorded did run. Tests that finish in microseconds may record little. Node support is
+tested on small projects (`tests/fixtures/ts_app`: tsconfig aliases, an interface, an
+abstract base, run through tsx), not yet on a large one.
 
 Every link an agent sees says how the map knows it: from the code, `observed`, or
 `inferred` (a guess from an attribute's name, right about 84% of the time on Django).
@@ -650,9 +659,13 @@ model = "qwen2.5-coder"
 
 ## Limits worth knowing
 
-- **Languages**: Python, JavaScript, TypeScript. Python resolution is the most
-  complete (star imports, re-exports, aliases); JS/TS resolves relative specifiers
-  and `require`, but not path aliases from `tsconfig.json`.
+- **Languages**: Python, JavaScript, TypeScript, each an adapter in
+  `src/repo_insight/languages/` (grammar, parser, import resolution, call recorder).
+  Python resolution is the most complete (star imports, re-exports, aliases); JS/TS
+  resolves relative specifiers, `require`, `tsconfig.json` paths and workspace
+  packages. TypeScript interfaces, enums, type aliases and abstract classes are kept
+  as classes that say what they are, and `implements` links an interface's methods
+  to the classes implementing them.
 - **Dynamic dispatch**: reading the code alone, calls through operators,
   registries or `getattr` are not resolved; run `observe` to record them. Overrides
   and constructors are linked (`DISPATCHES`, `INITS`); a call through an attribute

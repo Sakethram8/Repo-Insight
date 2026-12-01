@@ -84,11 +84,14 @@ def node_mapper(store: GraphStore):
     function around it; module code to the module. None when the map has nothing there."""
     spans: dict[str, list[tuple[int, int, str, str]]] = defaultdict(list)
     modules: dict[str, str] = {}
+    test_modules: dict[str, str] = {}
     for row in store.conn.execute(
-            "SELECT id, kind, name, file_path, start_line, end_line FROM nodes "
+            "SELECT id, kind, name, file_path, start_line, end_line, is_test FROM nodes "
             "WHERE kind IN ('function', 'module')"):
         if row["kind"] == "module":
             modules[row["file_path"]] = row["id"]
+            if row["is_test"]:
+                test_modules[row["file_path"]] = row["id"]
         else:
             spans[row["file_path"]].append((row["start_line"], row["end_line"] or row["start_line"],
                                             row["id"], row["name"]))
@@ -119,6 +122,11 @@ def node_mapper(store: GraphStore):
                 if line - s > 5000:
                     break
             found = best[2] if best else None
+            if found is None and anonymous:
+                # In a test file an unnamed function outside every named one is a test
+                # (`test("…", () => …)`): it is the file's code. Elsewhere it is stepped
+                # over (a handler table's lambda links its caller to its callee).
+                found = test_modules.get(fp)
         cache[key] = found
         return found
     return node

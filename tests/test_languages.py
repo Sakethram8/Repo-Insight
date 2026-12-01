@@ -89,7 +89,7 @@ def ts_app(tmp_path, monkeypatch):
     monkeypatch.setenv("REPO_INSIGHT_EMBED_BACKEND", "none")
     monkeypatch.setenv("REPO_INSIGHT_DATA_DIR", str(tmp_path / "maps"))
     root = tmp_path / "ts_app"
-    shutil.copytree(FIXTURE, root)
+    shutil.copytree(FIXTURE, root, ignore=shutil.ignore_patterns("node_modules"))
     store = GraphStore.open(root)
     index_repository(root, store)
     yield root, store
@@ -187,21 +187,22 @@ def test_frames_node_already_mapped_are_kept():
     assert (("src/a.ts", 10, "f"), ("src/a.ts", 20, "g")) in pairs
 
 
-# -- Node running TypeScript, recorded (needs node and the fixture's dev dependencies) --
+# -- Node running TypeScript, recorded (needs node, and `npm ci` in the fixture) -------
 
 def _node_ready() -> bool:
-    return shutil.which("node") is not None and (FIXTURE / "node_modules" / ".bin" / "tsc").exists()
+    return shutil.which("node") is not None and (FIXTURE / "node_modules" / ".bin" / "tsx").exists()
 
 
-@pytest.mark.skipif(not _node_ready(), reason="needs node and `npm ci` in tests/fixtures/ts_app")
-def test_observe_records_typescript_calls_through_source_maps(ts_app):
+@pytest.mark.skipif(not _node_ready(), reason="needs node on PATH and `npm ci` in tests/fixtures/ts_app")
+def test_observe_records_typescript_calls_on_their_ts_lines(ts_app):
+    """tsx compiles each file in memory; the recorder asks Node for its source map, so the
+    calls land on the .ts functions, and a test's unnamed callback on its test file."""
     from repo_insight.observe import observe
     root, store = ts_app
     (root / "node_modules").symlink_to(FIXTURE / "node_modules")
-    subprocess.run(["npm", "run", "-s", "build"], cwd=root, check=True, capture_output=True)
     report = observe(store, ["npm", "test", "-s"], cwd=root)
     assert report.returncode == 0, report.notes
     seen = {(r["src"], r["dst"]) for r in store.conn.execute("SELECT src, dst FROM observed_calls")}
-    assert ("src.service.promote", "src.store.memory.MemoryRepo.find") in seen    # .ts nodes, not dist/
-    assert ("src.service.createService", "src.store.memory.MemoryRepo") in seen or \
-        any(dst.startswith("src.store.memory.MemoryRepo") for _, dst in seen)
+    # Statically promote() only reaches the interface; running, it reaches the class.
+    assert ("src.service.promote", "src.store.memory.MemoryRepo.find") in seen, seen
+    assert ("test.service.test", "src.service.promote") in seen, seen
