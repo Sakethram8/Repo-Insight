@@ -162,6 +162,10 @@ class ParsedFile:
     top_level_aliases: list[tuple[str, str]] = field(default_factory=list)
     docstring: Optional[str] = None                           # the module's own
     parse_error: Optional[str] = None
+    # Fields declared with a type: (type qualname, field, type as written). Go's struct
+    # fields, so `h.repo.Find()` can be followed to the type the field holds.
+    field_types: list[tuple[str, str, str]] = field(default_factory=list)
+    package: Optional[str] = None                             # Go: the `package` clause
 
 
 # ---------------------------------------------------------------------------

@@ -83,6 +83,9 @@ def is_test_case(node) -> bool:
     itself, since `test("…", () => …)` callbacks have no names."""
     if not node.is_test:
         return False
+    if node.language == "go":                    # go test runs Test*, Fuzz* and Example* functions
+        return node.kind == "function" and "." not in (node.qualname or "") \
+            and node.name.startswith(("Test", "Fuzz", "Example"))
     if node.language != "python":
         return node.kind == "module"
     return node.kind == "function" and "<locals>" not in (node.qualname or "") \
@@ -90,6 +93,9 @@ def is_test_case(node) -> bool:
 
 
 def _runnable(node) -> str:
+    if node.language == "go":                    # ./internal/store:TestFind
+        folder = str(Path(node.file_path).parent)
+        return f"./{folder}:{node.name}" if folder != "." else f".:{node.name}"
     if node.kind == "module":
         return node.file_path
     if node.language == "python" and node.qualname:
@@ -214,10 +220,15 @@ def python_for(root: Path) -> str:
 
 
 def run_command(root: Path, tests: list[SelectedTest]) -> Optional[list[str]]:
-    """The command that runs *tests* with the repository's runner, or None if they are
-    not Python tests (other runners come with their languages)."""
+    """The command that runs *tests* with the repository's runner (pytest, runtests.py, or
+    go test), or None when there is no one runner for them (JavaScript runners vary)."""
     if not tests:
         return None
+    go = [t for t in tests if t.file.endswith("_test.go")]
+    if go and len(go) == len(tests):              # one go test run: every package, one -run pattern
+        packages = list(dict.fromkeys(t.runnable.rsplit(":", 1)[0] for t in go))
+        names = sorted({t.runnable.rsplit(":", 1)[1] for t in go})
+        return ["go", "test", "-run", "^(" + "|".join(names) + ")$", *packages]
     if any(not t.runnable.split("::")[0].endswith(".py") for t in tests):
         return None
     runtests = next((p for p in ("tests/runtests.py", "runtests.py") if (root / p).is_file()), None)

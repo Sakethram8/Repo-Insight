@@ -26,11 +26,11 @@ FIXTURE = Path(__file__).parent / "fixtures" / "ts_app"
 
 def test_every_language_is_an_adapter():
     names = [a.name for a in registry.adapters]
-    assert names == ["python", "javascript", "typescript"]
+    assert names == ["python", "javascript", "typescript", "go"]
     assert all(isinstance(a, LanguageAdapter) for a in registry.adapters)
     assert registry.for_path("a/b.tsx").name == "typescript" and language_of("x.mjs") == "javascript"
     assert registry.for_path("README.md") is None
-    assert [r.name for r in registry.recorders()] == ["python", "node"]    # TS shares Node's
+    assert [r.name for r in registry.recorders()] == ["python", "node"]    # TS shares Node's; Go runs per test
 
 
 def test_a_language_is_added_by_registering_one_adapter():

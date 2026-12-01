@@ -46,7 +46,10 @@ class ObserveReport:
 def observe(store: GraphStore, command: list[str], cwd: str | Path | None = None) -> ObserveReport:
     """Run *command* with every recorder switched on (languages/); store the calls it made."""
     from .languages import registry
+    from .languages.go import is_go_test_command
     repo_root = Path(store.repo_root)
+    if is_go_test_command(command):
+        return _observe_go(store, command, cwd)
     recorders = registry.recorders()
     with tempfile.TemporaryDirectory(prefix="ri-observe-") as tmp:
         hook_dir, out_dir = Path(tmp) / "hook", Path(tmp) / "out"
@@ -68,6 +71,34 @@ def observe(store: GraphStore, command: list[str], cwd: str | Path | None = None
             return report
     report.pairs_seen = len(pairs)
     calls, report.unmapped = _to_nodes(store, pairs)
+    static = {(r["src"], r["dst"]) for r in store.conn.execute(
+        "SELECT src, dst FROM edges WHERE kind = 'CALLS' AND external = 0")}
+    report.new_links = sum(1 for key in calls if key not in static)
+    report.calls_stored = store.replace_observed_calls(calls, " ".join(command))
+    return report
+
+
+def _observe_go(store: GraphStore, command: list[str], cwd) -> ObserveReport:
+    """`go test …`: each test run alone with -coverprofile; every function its covered
+    blocks fall in is stored as reached by that test (a coverage link, labelled
+    observed like a recorded call)."""
+    from .languages.go import covered_functions, go_modules, run_go_tests, test_node
+    repo_root = Path(store.repo_root)
+    returncode, tests, _ = run_go_tests(command, repo_root, cwd=cwd)
+    report = ObserveReport(returncode=returncode, processes=len(tests))
+    if not tests:
+        report.notes.append("no Go test ran: does the command reach any package with tests?")
+        return report
+    modules = go_modules(repo_root)
+    calls: dict[tuple[str, str], int] = {}
+    for test in tests:
+        src = test_node(store, test, modules)
+        if src is None:
+            report.unmapped += 1
+            continue
+        for dst in covered_functions(store, test.covered):
+            calls[(src, dst)] = 1
+    report.pairs_seen = len(calls)
     static = {(r["src"], r["dst"]) for r in store.conn.execute(
         "SELECT src, dst FROM edges WHERE kind = 'CALLS' AND external = 0")}
     report.new_links = sum(1 for key in calls if key not in static)

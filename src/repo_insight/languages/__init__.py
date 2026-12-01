@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from .base import InProcessRecorder, Key, LanguageAdapter, Pairs
+from .go import GoAdapter
 from .javascript import JavaScriptAdapter, NodeRecorder, TypeScriptAdapter
 from .python import PythonAdapter, PythonRecorder
 
@@ -81,7 +82,18 @@ class LanguageRegistry:
             adapter.resolve_imports(mine, module_map, repo_root)
 
 
-registry = LanguageRegistry([PythonAdapter(), JavaScriptAdapter(), TypeScriptAdapter()])
+    def also_reread(self, store, parsed, touched: set[str], current, module_map: dict[str, str]) -> set[str]:
+        """Unchanged files an adapter needs read again because of what changed (optional
+        adapter method `also_reread`; languages resolved across files, like Go)."""
+        extra: set[str] = set()
+        for adapter in self._adapters:
+            hook = getattr(adapter, "also_reread", None)
+            if hook is not None:
+                extra |= hook(store, parsed, touched, current, module_map)
+        return extra
+
+
+registry = LanguageRegistry([PythonAdapter(), JavaScriptAdapter(), TypeScriptAdapter(), GoAdapter()])
 
 __all__ = ["LanguageAdapter", "LanguageRegistry", "InProcessRecorder", "registry", "Key", "Pairs",
-           "PythonAdapter", "JavaScriptAdapter", "TypeScriptAdapter", "PythonRecorder", "NodeRecorder"]
+           "PythonAdapter", "JavaScriptAdapter", "TypeScriptAdapter", "GoAdapter", "PythonRecorder", "NodeRecorder"]

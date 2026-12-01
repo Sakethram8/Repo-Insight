@@ -186,8 +186,11 @@ def index_repository(
     # edges to it in files that did not change. Read those callers again so their
     # calls resolve afresh: after 231 Django commits, 40 edges pointed at nothing.
     if previous and not rebuild:
+        from .languages import registry as _languages
         callers = (_callers_of_vanished(store, parsed, changed | removed, path_modules)
-                   | _callers_of_changed_facts(store, parsed, changed | removed)) - to_parse - removed
+                   | _callers_of_changed_facts(store, parsed, changed | removed)
+                   | _languages.also_reread(store, parsed, changed | removed, current, path_modules)
+                   ) - to_parse - removed
         callers &= set(current)
         if callers:
             say(f"re-reading {len(callers)} files that called something that moved")
@@ -354,7 +357,9 @@ def index_repository(
             if src_id is None:
                 continue
             for base in cls.bases:
-                target = resolve_base_class(base, table)
+                # A base an adapter already resolved to an id (Go: an embedded type, an
+                # interface the type satisfies) is taken as it is.
+                target = base if base in known_fqns else resolve_base_class(base, table)
                 if not target:
                     continue
                 target = canonicalize_fqn(target, reexport_map)
@@ -368,6 +373,8 @@ def index_repository(
             if src_id is None:
                 continue
             target = resolve_callee(call.callee_expr, call.caller_qualname, table, known_fqns)
+            if target is None and call.callee_expr in known_fqns:
+                target = call.callee_expr           # an adapter resolved it already (Go packages)
             if target is None:
                 # `store.upsert(...)` where store is an annotated parameter.
                 caller = functions_by_id.get(src_id)
@@ -1290,7 +1297,7 @@ def _is_test_path(rel_path: str) -> bool:
         any(part in _TEST_DIRS for part in parts[:-1])
         or Path(lowered).name.startswith("test_")
         or Path(lowered).name == "conftest.py"
-        or lowered.endswith("_test.py")
+        or lowered.endswith(("_test.py", "_test.go"))
         # .spec.tsx, .test.jsx, .test.mjs …: React projects keep tests beside the code
         or bool(_JS_TEST_FILE.search(lowered))
     )

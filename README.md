@@ -35,11 +35,14 @@ Not on PyPI yet, so install from the repository:
 ```bash
 pip install git+https://github.com/Sakethram8/Repo-Insight          # core: index, graph, search, MCP, browser map
 pip install 'repo-insight[js] @ git+https://github.com/Sakethram8/Repo-Insight'   # + JavaScript / TypeScript
+pip install 'repo-insight[go] @ git+https://github.com/Sakethram8/Repo-Insight'   # + Go
 ```
 
 Other extras, added the same way: `embed` (semantic search: ONNX, ~150 MB, no
 torch), `llm` (summaries from a hosted model), `local` (summaries from llama.cpp
-on this machine), `all`. From a checkout: `pip install -e '.[js,dev]'`.
+on this machine), `all`. From a checkout: `pip install -e '.[js,go,dev]'`. Recording
+calls needs the language's own toolchain on PATH (`node` for JavaScript and
+TypeScript, `go` for Go); the map itself does not.
 
 Python 3.10+. Works with any coding agent that speaks MCP.
 
@@ -195,7 +198,8 @@ evidence: runtime-trace = ran in a failing test; static-call = the issue names i
 (The failing test's output is shown when a test fails or none could run: the last
 15 lines, here shortened.)
 
-`failing_test_cmd` runs a command on your machine, like the agent's own shell
+`failing_test_cmd` can be any pytest, unittest or `go test` command (Go is traced with
+per-test coverage). It runs a command on your machine, like the agent's own shell
 tool: approve the tool in your agent as you would its shell. It runs without a
 shell, gets no input, and is stopped after 10 minutes.
 
@@ -444,6 +448,19 @@ caller is linked to its callee. It survives re-indexing and is replaced by the n
 repo-insight observe -- npx vitest run             # Node: sampled every 50 us
 ```
 
+Go is recorded with Go's own coverage instead of a profiler:
+
+```bash
+repo-insight observe -- go test ./...              # Go: each test alone, with -coverprofile
+```
+
+Each test is run on its own with `-coverprofile`, and every function its covered blocks
+fall in is stored as reached by that test. That is what `test --diff`, `who_calls`'s
+test ranking and `trace` need, though it records test → function, not each call inside.
+Running every test separately costs one `go test` per test: about half a second each
+on the fixture with Go's build cache warm, so on a large module record a package at a
+time (`observe -- go test ./internal/store`).
+
 TypeScript is recorded on its `.ts` lines however it runs: compiled by `tsc`, loaded
 by `tsx` or `ts-node`, or with Node's own type stripping. The recorder turns on
 `--enable-source-maps` and asks Node for each sampled function's source map; a
@@ -519,8 +536,10 @@ first (`--no-refresh` skips that).
 
 It is a selection, not a proof. A test that reaches the change only through
 dynamic dispatch or string lookups is missed unless `observe` saw the call, and
-deeper than `--depth` hops is not followed. `--run` runs Python tests only, with the
-repository's own virtualenv when it has one.
+deeper than `--depth` hops is not followed. `--run` runs Python tests (pytest, or
+`tests/runtests.py`, with the repository's own virtualenv when it has one) and Go tests
+(one `go test -run '^(…)$'` over their packages); a Go test is printed as
+`./internal/store:TestFind`, and a JavaScript or TypeScript test as its file.
 
 ## Measured with a coding agent
 
@@ -659,13 +678,20 @@ model = "qwen2.5-coder"
 
 ## Limits worth knowing
 
-- **Languages**: Python, JavaScript, TypeScript, each an adapter in
+- **Languages**: Python, JavaScript, TypeScript and Go, each an adapter in
   `src/repo_insight/languages/` (grammar, parser, import resolution, call recorder).
   Python resolution is the most complete (star imports, re-exports, aliases); JS/TS
   resolves relative specifiers, `require`, `tsconfig.json` paths and workspace
   packages. TypeScript interfaces, enums, type aliases and abstract classes are kept
   as classes that say what they are, and `implements` links an interface's methods
   to the classes implementing them.
+- **Go**: packages are found through `go.mod` (nested modules too); a call is resolved
+  when it goes through a package name, the method's receiver, or a parameter or field
+  with a declared type, including methods promoted from embedded structs. A struct
+  implements the module's interfaces whose methods it has, so calls through them
+  dispatch to it. The types of local variables (`r := store.New()`) are not inferred:
+  `observe -- go test ./...` records what those calls reach. Imports from outside the
+  module stay external.
 - **Dynamic dispatch**: reading the code alone, calls through operators,
   registries or `getattr` are not resolved; run `observe` to record them. Overrides
   and constructors are linked (`DISPATCHES`, `INITS`); a call through an attribute

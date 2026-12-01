@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "repo-insight"
-version = "0.5.0"
+version = "0.7.0"
 description = "Graph-RAG code map: a summarized knowledge graph of a codebase, served to coding agents over MCP"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -38,6 +38,9 @@ js = [
     "tree-sitter-javascript>=0.23.1",
     "tree-sitter-typescript>=0.23.2",
 ]
+go = [
+    "tree-sitter-go>=0.23",
+]
 # ONNX embeddings — ~150 MB, no torch
 embed = [
     "fastembed>=0.4.0",
@@ -57,7 +60,7 @@ dev = [
     "pytest>=8.2.0",
     "pytest-mock>=3.14.0",
 ]
-all = ["repo-insight[js,embed,llm,local]"]
+all = ["repo-insight[js,go,embed,llm,local]"]
 
 [project.scripts]
 repo-insight = "repo_insight.cli:main"

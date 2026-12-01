@@ -182,6 +182,9 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
     *capture* keeps the command's output in the report instead of passing it through."""
     from .observe import node_mapper
     repo_root = Path(store.repo_root).resolve()
+    go_ran = _go_spectrum(store, command, repo_root, cwd, timeout)
+    if go_ran is not None:
+        return _rank(store, repo_root, go_ran, issue, text, shown, command)
     with tempfile.TemporaryDirectory(prefix="ri-trace-") as tmp:
         hook, out = Path(tmp) / "hook", Path(tmp) / "out"
         hook.mkdir()
@@ -206,14 +209,6 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
                     records.append(json.loads(line))
                 except ValueError:
                     continue
-    report = TraceReport(returncode=returncode, tests=len(records), output=output)
-    if timed_out:
-        report.notes.append(f"stopped after {timeout:.0f} s; only tests finished by then count")
-    if not records:
-        report.notes.append("no test was seen: run tests through pytest or unittest (Django's runner works); "
-                            "a test that imports what the fix adds cannot load yet")
-        if not issue and not text:
-            return report
     root = str(repo_root) + os.sep
     node = node_mapper(store)
     ran: dict[str, set[str]] = {}
@@ -227,6 +222,33 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
                     fns.add(found)
         ran[rec["test"]] = fns
         failed[rec["test"]] = rec["failed"]
+    notes = [f"stopped after {timeout:.0f} s; only tests finished by then count"] if timed_out else []
+    return _rank(store, repo_root, (returncode, output, ran, failed, notes), issue, text, shown, command)
+
+
+def _go_spectrum(store, command, repo_root, cwd, timeout):
+    """For `go test …`: each test's outcome, then the functions its own coverage ran."""
+    from .languages.go import covered_functions, go_modules, is_go_test_command, run_go_tests
+    if not is_go_test_command(command):
+        return None
+    try:
+        returncode, tests, output = run_go_tests(command, repo_root, cwd=cwd, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "", {}, {}, [f"could not run {command[0]}: {exc}"]
+    ran = {f"{t.package}.{t.name}": covered_functions(store, t.covered) for t in tests}
+    failed = {f"{t.package}.{t.name}": t.failed for t in tests}
+    return returncode, output[-OUTPUT_KEPT:], ran, failed, []
+
+
+def _rank(store, repo_root, spectrum, issue, text, shown, command) -> TraceReport:
+    returncode, output, ran, failed, notes = spectrum
+    report = TraceReport(returncode=returncode, tests=len(ran), output=output, notes=list(notes))
+    if not ran:
+        report.notes.append("no test was seen: run tests through pytest, unittest or go test; "
+                            "a test that imports what the fix adds cannot load yet")
+        if not issue and not text:
+            return report
+    records = ran
     failing = [t for t, f in failed.items() if f]
     report.failing = failing
     if records and not failing:

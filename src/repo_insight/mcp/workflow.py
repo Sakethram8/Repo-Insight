@@ -40,9 +40,10 @@ def _where(node) -> str:
 
 
 def _test_id(node) -> str:
-    """A runnable id: `tests/test_auth.py::TestAuth::test_x`."""
-    if node.language == "python" and node.qualname:
-        return f"{node.file_path}::{node.qualname.replace('.', '::')}"
+    """A runnable id: `tests/test_auth.py::TestAuth::test_x`, `./internal/store:TestFind`."""
+    if node.language in ("python", "go") and node.qualname:
+        from ..affected import _runnable
+        return _runnable(node)
     return f"{node.id} ({_where(node)})"
 
 

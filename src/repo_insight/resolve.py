@@ -106,7 +106,7 @@ def find_package_dirs(file_paths: Iterable[str]) -> set[str]:
 # their own: Python packages and JS/TS barrel files.
 _INDEX_STEMS = frozenset({"__init__", "index"})
 
-_SOURCE_SUFFIXES = (".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
+_SOURCE_SUFFIXES = (".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go")
 
 
 def _file_path_to_module_fqn(file_path: str,
@@ -128,7 +128,7 @@ def _file_path_to_module_fqn(file_path: str,
     path = PurePosixPath(file_path.replace("\\", "/"))
     stem = path.stem if path.suffix in _SOURCE_SUFFIXES else path.name
     dirs = list(path.parent.parts)
-    tail: list[str] = [] if stem in _INDEX_STEMS else [stem]
+    tail: list[str] = [] if stem in _INDEX_STEMS and path.suffix != ".go" else [stem]
 
     # Only trim when the file actually sits in a package. A test or script in a
     # plain directory keeps its full path as its identity, so two same-named

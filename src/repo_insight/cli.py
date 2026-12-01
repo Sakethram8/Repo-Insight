@@ -769,7 +769,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     if not args.run or not selection.tests:
         return 0
     if command is None:
-        print(yellow("! --run runs Python tests only for now; run these with your test runner"),
+        print(yellow("! --run runs Python and Go tests; run these with your test runner"),
               file=sys.stderr)
         return 2
     print(dim("$ " + shlex.join(command)), file=sys.stderr)
