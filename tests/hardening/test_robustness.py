@@ -79,7 +79,8 @@ class TestFilesThatAreNotReallyCode:
         assert len(report.skipped) == 2
         assert any("MB" in line for line in report.skipped) and any("minified" in line for line in report.skipped)
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root can read anything")
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                        reason="root can read anything; Windows has no chmod 000")
     def test_an_unreadable_file_is_reported_not_fatal(self, tmp_path):
         (tmp_path / "locked.py").write_text("def f(): pass\n")
         os.chmod(tmp_path / "locked.py", 0)
