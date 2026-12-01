@@ -37,10 +37,8 @@ from .resolve import (
     enrich_star_imports,
     find_package_dirs,
     reexport_map_from,
-    remap_python_imports,
     resolve_base_class,
     resolve_callee,
-    resolve_js_imports,
 )
 from .boundaries import BOUNDARIES_VERSION, build_boundaries
 from .reading_tree import TREE_VERSION, build_reading_tree
@@ -210,10 +208,8 @@ def index_repository(
     module_fqn_map.update(build_module_fqn_map(parsed, package_dirs))
     known_modules = set(module_fqn_map.values())
 
-    if any(pf.language != "python" for pf in parsed):
-        from .parse.js_aliases import js_aliases
-        resolve_js_imports(parsed, module_fqn_map, js_aliases(repo_root))
-    remap_python_imports(parsed, module_fqn_map)
+    from .languages import registry
+    registry.resolve_imports(parsed, module_fqn_map, repo_root)
     def public_names_of(module: str) -> list[str]:
         """A star-imported module that was not re-read: its public names, stored. Test
         modules count too, as they do when parsed (tests/serializers/models/ re-exports
@@ -276,7 +272,7 @@ def index_repository(
                     module=module_fqn, parent=parent,
                     file_path=pf.file_path, language=pf.language,
                     start_line=cls.start_line, end_line=cls.end_line,
-                    docstring=cls.docstring, bases=cls.bases,
+                    docstring=cls.docstring, bases=cls.bases, decorators=list(cls.decorators),
                     is_exported=_is_exported(cls.name, pf),
                     is_test=_is_test_path(pf.file_path),
                     body_hash=_slice_hash(source_lines, cls.start_line, cls.end_line),
@@ -820,7 +816,7 @@ def _note_raw(edge: Edge, raw: str) -> None:
 REEXPORTS_VERSION = "2"       # 2: JavaScript default exports and `export … from`
 # Bump when the parsers record something new: stored maps are re-read in full once
 # (summaries are kept, as for any unchanged body).
-PARSE_VERSION = "5"           # 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
+PARSE_VERSION = "6"           # 6: TypeScript interfaces, enums, type aliases, abstract classes, implements; 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
                               # 4: one node per definition (~2 for repeats), function-local imports;
                               # 5: calls linked through an attribute or base class keep the call as written
 

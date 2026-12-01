@@ -52,6 +52,9 @@ class ClassDef:
     docstring: Optional[str]
     qualname: str = ""                     # "Outer.Inner" for nested classes
     bases: list[str] = field(default_factory=list)
+    # TypeScript declarations that are not plain classes say what they are here:
+    # "interface", "enum", "type" (an alias) or "abstract".
+    decorators: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -225,10 +228,16 @@ class Node:
     child_count: int = 0                   # CONTAINS children
 
     def signature(self) -> str:
+        if self.kind == "class" and self.language == "typescript" and self.decorators \
+                and self.decorators[0] in TS_DECLARATIONS:
+            return f"{self.decorators[0]} {self.name}"
         if self.kind != "function":
             return self.name
         ret = f" -> {self.return_type}" if self.return_type else ""
         return f"{self.name}({', '.join(self.params)}){ret}"
+
+
+TS_DECLARATIONS = ("interface", "enum", "type", "abstract")
 
 
 @dataclass(slots=True)

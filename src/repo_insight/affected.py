@@ -78,14 +78,20 @@ def changed_lines(root: Path, base: str = "HEAD") -> dict[str, list[tuple[int, i
 
 
 def is_test_case(node) -> bool:
-    """A test a runner collects: in a test file, a function, not nested in another, and in
-    Python named test* (helpers and fixtures in test files are not tests)."""
-    if not node.is_test or node.kind != "function" or "<locals>" in (node.qualname or ""):
+    """What a runner collects: in Python a test* function in a test file, not nested
+    (helpers and fixtures are not tests); in JavaScript and TypeScript the test file
+    itself, since `test("…", () => …)` callbacks have no names."""
+    if not node.is_test:
         return False
-    return node.language != "python" or node.name.startswith("test")
+    if node.language != "python":
+        return node.kind == "module"
+    return node.kind == "function" and "<locals>" not in (node.qualname or "") \
+        and node.name.startswith("test")
 
 
 def _runnable(node) -> str:
+    if node.kind == "module":
+        return node.file_path
     if node.language == "python" and node.qualname:
         return f"{node.file_path}::{node.qualname.replace('.', '::')}"
     return node.id
@@ -123,7 +129,12 @@ def select_tests(service, base: str = "HEAD", depth: int = 2, per_function: int 
         if node is not None and is_test_case(node) and node.id not in chosen:
             chosen[node.id] = SelectedTest(node.id, node.file_path, _runnable(node), reason)
 
-    # 1. Tests the change edits itself.
+    # 1. Tests the change edits itself (a JavaScript test file is one test: its cases
+    #    are unnamed callbacks).
+    for module in modules + [r["id"] for rel in ranges for r in store.conn.execute(
+            "SELECT id FROM nodes WHERE file_path = ? AND kind = 'module' AND is_test = 1 "
+            "AND language != 'python'", (rel,))]:
+        take(graph.node(module), "edited")
     for node_id in changed:
         node = graph.node(node_id)
         if node is not None and node.is_test:

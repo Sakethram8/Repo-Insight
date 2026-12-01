@@ -10,12 +10,10 @@ import subprocess
 from pathlib import Path
 from typing import Iterator, Optional
 
-from tree_sitter import Language, Parser
+from tree_sitter import Parser
 
 from ..model import ParsedFile
 from ..paths import inside
-from .javascript import parse_javascript
-from .python import PY_LANGUAGE, parse_python
 
 logger = logging.getLogger(__name__)
 
@@ -43,57 +41,31 @@ def _left_out(parts: tuple[str, ...], tracked: bool) -> bool:
         return True
     return "migrations" in folders and bool(_GENERATED_MIGRATION.match(parts[-1]))
 
-_JS_LANGUAGE: Optional[Language] = None
-_TS_LANGUAGE: Optional[Language] = None
-_TSX_LANGUAGE: Optional[Language] = None
-
-try:
-    import tree_sitter_javascript as tsjavascript
-
-    _JS_LANGUAGE = Language(tsjavascript.language())
-except ImportError:  # pragma: no cover - depends on optional install
-    logger.info("tree-sitter-javascript not installed; .js/.jsx files will be skipped")
-
-try:
-    import tree_sitter_typescript as tstypescript
-
-    _TS_LANGUAGE = Language(tstypescript.language_typescript())
-    _TSX_LANGUAGE = Language(tstypescript.language_tsx())
-except ImportError:  # pragma: no cover - depends on optional install
-    logger.info("tree-sitter-typescript not installed; .ts/.tsx files will be skipped")
+def _registry():
+    from ..languages import registry
+    return registry
 
 
-# extension → (language label, tree-sitter Language or None)
-_EXTENSIONS: dict[str, tuple[str, Optional[Language]]] = {
-    ".py":  ("python", PY_LANGUAGE),
-    ".pyi": ("python", PY_LANGUAGE),
-    ".js":  ("javascript", _JS_LANGUAGE),
-    ".jsx": ("javascript", _JS_LANGUAGE),
-    ".mjs": ("javascript", _JS_LANGUAGE),
-    ".cjs": ("javascript", _JS_LANGUAGE),
-    ".ts":  ("typescript", _TS_LANGUAGE),
-    ".tsx": ("typescript", _TSX_LANGUAGE),
-}
-
-SUPPORTED_EXTENSIONS = frozenset(ext for ext, (_, lang) in _EXTENSIONS.items() if lang is not None)
+# What the installed grammars can parse (languages/: one adapter per language).
+SUPPORTED_EXTENSIONS = _registry().extensions()
 
 _parsers: dict[str, Parser] = {}
 
 
 def _parser_for(ext: str) -> tuple[str, Parser]:
-    label, language = _EXTENSIONS.get(ext, (None, None))
-    if language is None:
+    adapter = _registry().for_path("x" + ext)
+    if adapter is None:
         raise ValueError(f"unsupported extension: {ext!r}")
-    key = f"{label}:{ext}"
+    key = f"{adapter.name}:{ext}"
     if key not in _parsers:
-        _parsers[key] = Parser(language)
-    return label, _parsers[key]
+        _parsers[key] = Parser(_registry().grammar(ext))
+    return adapter.name, _parsers[key]
 
 
 def language_of(path: str | Path) -> Optional[str]:
     """Return the language label for a path, or None if it isn't parseable."""
-    label, language = _EXTENSIONS.get(Path(path).suffix, (None, None))
-    return label if language is not None else None
+    adapter = _registry().for_path(path)
+    return adapter.name if adapter is not None else None
 
 
 def parse_file(file_path: Path, repo_root: Path) -> ParsedFile:
@@ -114,10 +86,8 @@ def parse_file(file_path: Path, repo_root: Path) -> ParsedFile:
 
 def parse_source(source_bytes: bytes, rel_path: str) -> ParsedFile:
     """Parse source that is not (or not only) on disk, e.g. a file at a git revision."""
-    label, parser = _parser_for(Path(rel_path).suffix)
-    if label == "python":
-        return parse_python(source_bytes, rel_path, parser)
-    return parse_javascript(source_bytes, rel_path, parser, label)
+    _, parser = _parser_for(Path(rel_path).suffix)
+    return _registry().for_path(rel_path).parse_file(rel_path, source_bytes, parser)
 
 
 # Files past this size are bundles, generated tables or data, not code someone

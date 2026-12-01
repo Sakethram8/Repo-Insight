@@ -591,8 +591,8 @@ def resolve_callee(
     if nested is not None:
         return f"{nested}.{tail}" if tail else nested
 
-    # --- Case 1: self / cls / super().method ---
-    if head in ("self", "cls") or head.startswith("super("):
+    # --- Case 1: self / cls / super().method, and JavaScript's this ---
+    if head in ("self", "cls", "this") or head.startswith("super("):
         if not tail:
             return None  # bare `self` or `cls` is not a call target
         class_name = _extract_class_from_qualname(caller_qualname)

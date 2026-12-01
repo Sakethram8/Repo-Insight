@@ -5,7 +5,8 @@ Static analysis cannot see every call in Python: on Django's own suite, the map 
 through operators (`__eq__`, `__getitem__`), dispatch, `getattr`, decorators and
 registries. Running the tests once and recording caller -> callee settles them.
 
-How: the command runs with a `sitecustomize` placed first on PYTHONPATH. Every Python
+How (the recorders live with their languages, in languages/): the command runs
+with a `sitecustomize` placed first on PYTHONPATH. Every Python
 process it starts (forked workers too) runs cProfile, which records each caller ->
 callee pair in C, and writes its table on exit. The tables are then mapped onto the
 map's nodes by file and line and stored in `observed_calls`, apart from the edges, so
@@ -22,10 +23,7 @@ the interval can be missed, and worker threads are not sampled.
 from __future__ import annotations
 
 import bisect
-import glob
-import json
 import os
-import pstats
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -33,111 +31,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .store import GraphStore
-
-_HOOK = '''\
-# Written by repo-insight observe: profile this process, write the call table on exit.
-import atexit, cProfile, os, signal, sys
-from multiprocessing import util
-
-_out = os.environ.get("REPO_INSIGHT_OBSERVE_DIR")
-if _out:
-    _prof = cProfile.Profile()
-
-    def _dump(_prof=_prof, _out=_out):
-        try:
-            _prof.disable()
-            _prof.dump_stats(os.path.join(_out, "prof.%d" % os.getpid()))
-        except Exception:
-            pass
-
-    def _on_term(signum, frame, _dump=_dump):
-        # Pool.terminate() and test-runner timeouts end workers with SIGTERM, which
-        # skips exit handlers: write the table, then end as SIGTERM would have.
-        _dump()
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    def _in_worker(_p):
-        # A multiprocessing worker clears the exit handlers it inherited: give it its own.
-        util.Finalize(None, _dump, exitpriority=100)
-        if signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, None):
-            signal.signal(signal.SIGTERM, _on_term)
-
-    atexit.register(_dump)
-    util.Finalize(None, _dump, exitpriority=100)
-    util.register_after_fork(_prof, _in_worker)
-
-    if sys.version_info < (3, 12):
-        # Before 3.12 a profiler sees only the thread that enabled it (3.12's is built
-        # on sys.monitoring and sees them all): give every new thread its own.
-        import itertools, marshal, threading
-        _live = {}
-        _serial = itertools.count()         # thread idents are reused once a thread ends
-
-        def _write_thread(prof, key, _out=_out):
-            try:
-                prof.snapshot_stats()
-                with open(os.path.join(_out, "prof.%d.t%d" % (os.getpid(), key)), "wb") as handle:
-                    marshal.dump(prof.stats, handle)
-            except Exception:
-                pass
-
-        def _run(self, _original=threading.Thread.run):
-            prof = cProfile.Profile()
-            key = next(_serial)
-            _live[key] = prof
-            prof.enable()
-            try:
-                _original(self)
-            finally:
-                prof.disable()
-                _live.pop(key, None)
-                _write_thread(prof, key)
-
-        def _dump_live():
-            for key, prof in list(_live.items()):      # threads still running at exit
-                _write_thread(prof, key)
-
-        threading.Thread.run = _run
-        atexit.register(_dump_live)
-    _prof.enable()
-
-# Chain to any sitecustomize this one shadows.
-_here = os.path.dirname(os.path.abspath(__file__))
-import importlib.machinery, importlib.util
-_spec = importlib.machinery.PathFinder.find_spec(
-    "sitecustomize", [p for p in sys.path if os.path.abspath(p or ".") != _here])
-if _spec is not None and _spec.loader is not None:
-    _mod = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_mod)
-'''
-
-_NODE_HOOK = r"""// Written by repo-insight observe: sample this process's calls, write them on exit.
-const dir = process.env.REPO_INSIGHT_OBSERVE_NODE_DIR;
-if (dir) {
-  try {
-    const inspector = require("node:inspector");
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const session = new inspector.Session();
-    session.connect();
-    session.post("Profiler.enable");
-    session.post("Profiler.setSamplingInterval", { interval: 50 });
-    session.post("Profiler.start");
-    process.on("exit", () => {
-      // An in-process session answers synchronously, so this runs before exit.
-      session.post("Profiler.stop", (error, result) => {
-        if (!error && result && result.profile) {
-          fs.writeFileSync(path.join(dir, `${process.pid}.cpuprofile`), JSON.stringify(result.profile));
-        }
-      });
-    });
-  } catch (error) {
-    // Profiling must never stop the program.
-  }
-}
-"""
-
 
 @dataclass
 class ObserveReport:
@@ -151,35 +44,28 @@ class ObserveReport:
 
 
 def observe(store: GraphStore, command: list[str], cwd: str | Path | None = None) -> ObserveReport:
-    """Run *command* with every Python process profiled; store the calls it made."""
+    """Run *command* with every recorder switched on (languages/); store the calls it made."""
+    from .languages import registry
     repo_root = Path(store.repo_root)
+    recorders = registry.recorders()
     with tempfile.TemporaryDirectory(prefix="ri-observe-") as tmp:
         hook_dir, out_dir = Path(tmp) / "hook", Path(tmp) / "out"
         hook_dir.mkdir()
         out_dir.mkdir()
-        (hook_dir / "sitecustomize.py").write_text(_HOOK)
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join([str(hook_dir)] + [p for p in [env.get("PYTHONPATH")] if p])
-        env["REPO_INSIGHT_OBSERVE_DIR"] = str(out_dir)
-        # Node: every process it starts preloads a script that samples its calls
-        # (--cpu-prof itself is not allowed in NODE_OPTIONS).
-        node_dir = out_dir / "node"
-        node_dir.mkdir()
-        (hook_dir / "ri-observe.cjs").write_text(_NODE_HOOK)
-        env["REPO_INSIGHT_OBSERVE_NODE_DIR"] = str(node_dir)
-        env["NODE_OPTIONS"] = " ".join(filter(None, [
-            env.get("NODE_OPTIONS"), "--require", json.dumps(str(hook_dir / "ri-observe.cjs"))]))
+        for recorder in recorders:
+            recorder.prepare(hook_dir, out_dir, env)
         returncode = subprocess.call(command, cwd=cwd, env=env)
-        profiles = sorted(glob.glob(str(out_dir / "prof.*")))
-        node_profiles = sorted(glob.glob(str(node_dir / "*.cpuprofile")))
-        report = ObserveReport(returncode=returncode,
-                               processes=len({Path(p).name.split(".")[1] for p in profiles}) + len(node_profiles))
-        if not profiles and not node_profiles:
+        report = ObserveReport(returncode=returncode)
+        pairs: dict = defaultdict(int)
+        for recorder in recorders:
+            found, processes = recorder.pairs(out_dir, repo_root)
+            report.processes += processes
+            for key, n in found.items():
+                pairs[key] += n
+        if not report.processes:
             report.notes.append("no Python or Node process was profiled: does the command run either?")
             return report
-        pairs = _pairs(profiles, repo_root)
-        for (caller, callee), n in _node_pairs(node_profiles, repo_root).items():
-            pairs[(caller, callee)] += n
     report.pairs_seen = len(pairs)
     calls, report.unmapped = _to_nodes(store, pairs)
     static = {(r["src"], r["dst"]) for r in store.conn.execute(
@@ -190,58 +76,6 @@ def observe(store: GraphStore, command: list[str], cwd: str | Path | None = None
 
 
 Key = tuple[str, int, str]                      # (file relative to the repo, first line, name)
-
-
-def _pairs(profiles: list[str], repo_root: Path) -> dict[tuple[Key, Key], int]:
-    root = str(repo_root.resolve()) + os.sep
-    pairs: dict[tuple[Key, Key], int] = defaultdict(int)
-    for path in profiles:
-        try:
-            stats = pstats.Stats(path).stats
-        except Exception:
-            continue
-        for callee, (_, _, _, _, callers) in stats.items():
-            if not callee[0].startswith(root):
-                continue
-            for caller, (_, ncalls, _, _) in callers.items():
-                if caller[0].startswith(root):
-                    pairs[((caller[0][len(root):], caller[1], caller[2]),
-                           (callee[0][len(root):], callee[1], callee[2]))] += ncalls
-    return pairs
-
-
-def _node_pairs(profiles: list[str], repo_root: Path) -> dict[tuple[Key, Key], int]:
-    """Caller -> callee from Node CPU profiles: each node of the sampled call tree is a
-    function (file URL, 0-based first line, name) under its caller. Sampling misses
-    calls shorter than the interval, so what is seen ran, and not everything that ran
-    is seen."""
-    from urllib.parse import unquote, urlparse
-    root = str(repo_root.resolve()) + os.sep
-    pairs: dict[tuple[Key, Key], int] = defaultdict(int)
-
-    def key(frame: dict) -> Key | None:
-        url = frame.get("url") or ""
-        path = unquote(urlparse(url).path) if url.startswith("file:") else url
-        if not path.startswith(root) or "/node_modules/" in path:
-            return None
-        return (path[len(root):], int(frame.get("lineNumber", -1)) + 1, frame.get("functionName") or "<anonymous>")
-
-    for path in profiles:
-        try:
-            nodes = json.loads(Path(path).read_text()).get("nodes", [])
-        except (OSError, ValueError):
-            continue
-        by_id = {node["id"]: node for node in nodes}
-        for node in nodes:
-            caller = key(node.get("callFrame", {}))
-            if caller is None:
-                continue
-            for child_id in node.get("children", []):
-                child = by_id.get(child_id)
-                callee = key(child.get("callFrame", {})) if child else None
-                if callee is not None and callee != caller:
-                    pairs[(caller, callee)] += 1
-    return pairs
 
 
 def node_mapper(store: GraphStore):

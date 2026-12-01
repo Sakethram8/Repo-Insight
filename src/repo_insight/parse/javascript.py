@@ -32,7 +32,21 @@ _FUNCTION_NODES = (
     "method_definition",
 )
 
-_CLASS_NODES = ("class_declaration", "class")
+_CLASS_NODES = ("class_declaration", "class", "abstract_class_declaration")
+# TypeScript declarations kept as classes, with what they are in ClassDef.decorators.
+_TS_TYPE_NODES = {"interface_declaration": "interface", "enum_declaration": "enum",
+                  "type_alias_declaration": "type"}
+_SIGNATURE_NODES = ("method_signature", "abstract_method_signature")
+
+
+def _type_name(node) -> Optional[str]:
+    """`Repo`, `ns.Other` or `Base` from `Base<T>`: the name a heritage clause refers to."""
+    if node.type in ("identifier", "type_identifier", "member_expression", "nested_type_identifier"):
+        return _text(node)
+    if node.type == "generic_type":
+        name = node.child_by_field_name("name") or (node.named_children[0] if node.named_children else None)
+        return _type_name(name) if name is not None else None
+    return None
 
 # Identifiers that are never interesting as value reads.
 _JS_NOISE = frozenset({
@@ -419,10 +433,12 @@ def _visit(
                     for sub in child.named_children:
                         if sub.type in ("identifier", "member_expression"):
                             bases.append(_text(sub))
-                        elif sub.type == "extends_clause":
+                        elif sub.type in ("extends_clause", "implements_clause"):
+                            # `implements Repo` makes Repo's methods dispatch here, as a base would
                             for ext in sub.named_children:
-                                if ext.type in ("identifier", "member_expression"):
-                                    bases.append(_text(ext))
+                                name = _type_name(ext)
+                                if name:
+                                    bases.append(name)
 
             result.classes.append(ClassDef(
                 name=class_name,
@@ -432,6 +448,7 @@ def _visit(
                 docstring=_jsdoc(node),
                 qualname=".".join(class_stack + [class_name]),
                 bases=bases,
+                decorators=["abstract"] if node.type == "abstract_class_declaration" else [],
             ))
             if exported:
                 result.exports.append(class_name)
@@ -440,6 +457,41 @@ def _visit(
             if body is not None:
                 inner = class_stack + [class_name]
                 return [(child, inner, func_stack, False) for child in body.named_children]
+        return []
+
+    if node.type in _TS_TYPE_NODES and not func_stack:
+        name_node = node.child_by_field_name("name")
+        if name_node is None:
+            return []
+        name = _text(name_node)
+        bases = [b for clause in node.named_children if clause.type == "extends_type_clause"
+                 for b in (_type_name(t) for t in clause.named_children) if b]
+        qualname = ".".join(class_stack + [name])
+        result.classes.append(ClassDef(
+            name=name, file_path=rel_path, start_line=node.start_point[0] + 1,
+            end_line=node.end_point[0] + 1, docstring=_jsdoc(node), qualname=qualname,
+            bases=bases, decorators=[_TS_TYPE_NODES[node.type]]))
+        if exported:
+            result.exports.append(name)
+        body = node.child_by_field_name("body")
+        if node.type == "interface_declaration" and body is not None:
+            inner = class_stack + [name]
+            return [(child, inner, func_stack, False) for child in body.named_children
+                    if child.type in _SIGNATURE_NODES]
+        return []
+
+    if node.type in _SIGNATURE_NODES and class_stack and not func_stack:
+        # An interface's or abstract class's method: no body, but calls through the type
+        # land here, and an implementation's override is linked to it.
+        name_node = node.child_by_field_name("name")
+        if name_node is not None:
+            params, param_types = _extract_params(node)
+            result.functions.append(FunctionDef(
+                name=_text(name_node), file_path=rel_path,
+                start_line=node.start_point[0] + 1, end_line=node.end_point[0] + 1,
+                docstring=_jsdoc(node), is_method=True, class_name=class_stack[-1],
+                qualname=".".join(class_stack + [_text(name_node)]),
+                params=params, param_types=param_types, return_annotation=_return_type(node)))
         return []
 
     if node.type in _FUNCTION_NODES:

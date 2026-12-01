@@ -1,0 +1,8 @@
+{
+  // path aliases, as most TypeScript apps have them
+  "compilerOptions": {
+    "target": "ES2022", "module": "commonjs", "strict": true,
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/*"], "@store": ["src/store/index.ts"] }
+  }
+}
