@@ -192,7 +192,7 @@ def cmd_index(args: argparse.Namespace) -> int:
         elif searcher.backend is not None:
             print(dim(f"  embeddings up to date ({searcher.backend.name})"))
         else:
-            print(dim("  semantic search unavailable — install 'repo-insight[embed]' "
+            print(dim("  semantic search unavailable — install 'repo-insight-mcp[embed]' "
                       "or set REPO_INSIGHT_EMBED_URL; keyword search still works"))
     else:
         print(dim("  no embeddings (search uses names, words and the call graph); "

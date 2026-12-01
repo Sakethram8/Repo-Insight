@@ -111,7 +111,7 @@ def _versions() -> dict:
             return ""
     from importlib.metadata import PackageNotFoundError, version
     try:
-        installed = version("repo-insight")
+        installed = version("repo-insight-mcp")
     except PackageNotFoundError:
         installed = ""
     here = str(Path(__file__).resolve().parents[2])

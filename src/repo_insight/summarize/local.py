@@ -9,7 +9,7 @@ Three ways, in the order they are tried:
              pulled if it is missing, kept loaded for the run, then unloaded;
              a server we started is stopped again
   llamacpp   llama-cpp-python in this process, with a GGUF downloaded from
-             Hugging Face (pip install 'repo-insight[local]')
+             Hugging Face (pip install 'repo-insight-mcp[local]')
 
 Which model is a memory fit comes from compute.py. How long a run will actually
 take is measured from the model once it is loaded, not guessed.
@@ -230,7 +230,7 @@ def download_gguf(tier: ModelTier, progress: Optional[Callable[[str], None]] = N
     try:
         from huggingface_hub import HfApi, hf_hub_download
     except ImportError as exc:
-        raise BackendError("llama.cpp needs huggingface-hub: pip install 'repo-insight[local]'",
+        raise BackendError("llama.cpp needs huggingface-hub: pip install 'repo-insight-mcp[local]'",
                            fatal=True) from exc
     if not tier.gguf_repo:
         raise BackendError(f"{tier.label} has no downloadable GGUF; set summaries.local.model_path",
@@ -310,7 +310,7 @@ def plan_local(settings, *, hardware: Optional[Hardware] = None,
                          hardware=hardware, cpu_only=cpu_only), None
 
     return None, ("no local runtime found: install Ollama (https://ollama.com/download), "
-                  "pip install 'repo-insight[local]' for llama.cpp, or set summaries.local.url")
+                  "pip install 'repo-insight-mcp[local]' for llama.cpp, or set summaries.local.url")
 
 
 @contextmanager

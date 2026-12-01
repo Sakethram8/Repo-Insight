@@ -132,7 +132,7 @@ def build_backend(settings: SummarySettings):
         try:
             return AnthropicBackend(settings.effective_model), None
         except ImportError:
-            return None, "the Anthropic SDK is not installed: pip install 'repo-insight[llm]'"
+            return None, "the Anthropic SDK is not installed: pip install 'repo-insight-mcp[llm]'"
         except BackendError as exc:
             return None, str(exc)
     if not settings.model:

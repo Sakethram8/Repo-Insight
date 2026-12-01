@@ -31,10 +31,13 @@ summaries are optional upgrades.
 ## Install
 
 ```bash
-pip install repo-insight                # core: index, graph, search, MCP, browser map
-pip install 'repo-insight[js]'          # + JavaScript / TypeScript
-pip install 'repo-insight[go]'          # + Go
+pip install repo-insight-mcp            # core: index, graph, search, MCP, browser map
+pip install "repo-insight-mcp[js]"      # + JavaScript / TypeScript
+pip install "repo-insight-mcp[go]"      # + Go
 ```
+
+The package is `repo-insight-mcp` on PyPI (`repoinsight` is another project); the
+command it installs is `repo-insight`, and it imports as `repo_insight`.
 
 Other extras, added the same way: `embed` (semantic search: ONNX, ~150 MB, no
 torch), `llm` (summaries from a hosted model), `local` (summaries from llama.cpp
@@ -354,7 +357,7 @@ It uses, in order: a server you already run (`summaries.local.url`); **Ollama**,
 started if installed but not running, with the model pulled if missing, held in
 memory for the run, then unloaded (a server it started is stopped again); or
 **llama.cpp** in-process with a GGUF from Hugging Face
-(`pip install 'repo-insight[local]'`; for GPU builds see the comment in
+(`pip install 'repo-insight-mcp[local]'`; for GPU builds see the comment in
 `pyproject.toml`). llama.cpp's grammar enforces the JSON schema, which local
 models otherwise tend to ignore.
 
@@ -415,7 +418,7 @@ from about 2); later runs re-embed only what changed.
 Without an embedding backend, search degrades to BM25 and says so. With one:
 
 ```bash
-pip install 'repo-insight[embed]'                     # ONNX bge-small, no torch
+pip install 'repo-insight-mcp[embed]'                     # ONNX bge-small, no torch
 # or reuse a local server you already run:
 export REPO_INSIGHT_EMBED_URL=http://localhost:11434/v1
 ```

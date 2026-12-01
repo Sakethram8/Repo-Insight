@@ -402,10 +402,12 @@ def serve(default_repo: Optional[str | Path] = None, legacy_tools: bool = False)
 def _package_version() -> str:
     from importlib.metadata import PackageNotFoundError, version
 
-    try:
-        return version("repo-insight")
-    except PackageNotFoundError:
-        return "0.0.0"
+    for name in ("repo-insight-mcp", "repo-insight"):     # the PyPI name; an older checkout's
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            continue
+    return "0.0.0"
 
 
 def main() -> None:

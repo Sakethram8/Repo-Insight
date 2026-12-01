@@ -216,7 +216,7 @@ class TestPlanning:
         monkeypatch.setattr("repo_insight.summarize.local._llama_cpp_available", lambda: False)
         plan, reason = plan_local(self.settings(tmp_path), hardware=Hardware(ram_mb=32_000),
                                   ollama=FakeOllama(running=False, installed=False))
-        assert plan is None and "ollama.com" in reason and "repo-insight[local]" in reason
+        assert plan is None and "ollama.com" in reason and "repo-insight-mcp[local]" in reason
 
     def test_llamacpp_is_used_when_ollama_is_absent(self, tmp_path, monkeypatch):
         monkeypatch.setattr("repo_insight.summarize.local._llama_cpp_available", lambda: True)

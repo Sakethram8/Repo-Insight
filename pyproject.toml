@@ -3,7 +3,7 @@ requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "repo-insight"
+name = "repo-insight-mcp"
 version = "0.7.0"
 description = "Graph-RAG code map: a summarized knowledge graph of a codebase, served to coding agents over MCP"
 readme = "README.md"
@@ -51,7 +51,7 @@ llm = [
 ]
 # Run the summary model in this process, with no server (Ollama needs neither).
 # GPU builds: CMAKE_ARGS="-DGGML_CUDA=on" pip install --no-binary llama-cpp-python \
-#     'repo-insight[local]'   (Metal is on by default on macOS)
+#     'repo-insight-mcp[local]'   (Metal is on by default on macOS)
 local = [
     "llama-cpp-python>=0.3",
     "huggingface-hub>=0.24",
@@ -60,7 +60,7 @@ dev = [
     "pytest>=8.2.0",
     "pytest-mock>=3.14.0",
 ]
-all = ["repo-insight[js,go,embed,llm,local]"]
+all = ["repo-insight-mcp[js,go,embed,llm,local]"]
 
 [project.scripts]
 repo-insight = "repo_insight.cli:main"

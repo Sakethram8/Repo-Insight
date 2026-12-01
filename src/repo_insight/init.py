@@ -75,7 +75,7 @@ def run_init(root: Path, *, yes: bool = False, agents: Optional[str] = None,
             if searcher.backend is not None:
                 out(f"  ✓ semantic search on ({searcher.backend.name}, {embedded} embedded)")
             else:
-                out("  · keyword search only — pip install 'repo-insight[embed]' adds semantic search")
+                out("  · keyword search only — pip install 'repo-insight-mcp[embed]' adds semantic search")
         else:
             out("  · no embeddings: search uses names, words and the call graph "
                 "(repo-insight init --embed adds search by meaning)")
@@ -254,7 +254,7 @@ def _check_search(root: Path) -> Check:
         searcher = Searcher(store)
         if searcher.backend is None and not searcher.ids:
             return Check(True, "search", "keyword only",
-                         "pip install 'repo-insight[embed]' for semantic search")
+                         "pip install 'repo-insight-mcp[embed]' for semantic search")
         return Check(True, "search", f"semantic search on · {len(searcher.ids)} vectors")
 
 

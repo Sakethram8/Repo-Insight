@@ -126,7 +126,7 @@ def get_backend(prefer: Optional[str] = None) -> Optional[EmbeddingBackend]:
         try:
             return FastEmbedBackend(model or DEFAULT_FASTEMBED_MODEL)
         except ImportError:
-            logger.info("fastembed not installed — install with: pip install 'repo-insight[embed]'")
+            logger.info("fastembed not installed — install with: pip install 'repo-insight-mcp[embed]'")
         except Exception as exc:
             logger.warning("fastembed unavailable: %s", exc)
 
