@@ -282,7 +282,7 @@ class TestClaudeUserScope:
         write(home / ".claude.json", json.dumps({"mcpServers": {"repo-insight": {
             "type": "stdio", "command": PYTHON, "args": ["-m", "repo_insight.mcp"], "env": {}}}}))
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
-        ClaudeCode(host).install(spec, USER, repo)            # adds the after-edit hook
+        ClaudeCode(host).install(spec, USER, repo)            # no hooks: nothing else to write
         assert ClaudeCode(host).install(spec, USER, repo).action == "unchanged"
         assert host.commands == []
 
@@ -290,8 +290,8 @@ class TestClaudeUserScope:
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
         write(home / ".claude/settings.json", json.dumps({"model": "opus", "hooks": {"PostToolUse": [
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]}]}}))
-        ClaudeCode(host).install(spec, USER, repo)
-        ClaudeCode(host).install(spec, USER, repo)
+        ClaudeCode(host).install(spec, USER, repo, hooks=True)
+        ClaudeCode(host).install(spec, USER, repo, hooks=True)
         settings = json.loads((home / ".claude/settings.json").read_text())
         groups = settings["hooks"]["PostToolUse"]
         assert settings["model"] == "opus" and groups[0]["hooks"][0]["command"] == "mine"
@@ -301,9 +301,19 @@ class TestClaudeUserScope:
         settings = json.loads((home / ".claude/settings.json").read_text())
         assert settings["hooks"]["PostToolUse"] == groups[:1]
 
-    def test_project_scope_puts_the_hook_in_local_settings(self, home, repo, spec):
+    def test_hooks_are_opt_in(self, home, repo, spec):
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
         ClaudeCode(host).install(spec, PROJECT, repo)
+        assert not (repo / ".claude/settings.local.json").exists()
+        ClaudeCode(host).install(spec, PROJECT, repo, hooks=True)
+        assert (repo / ".claude/settings.local.json").exists()
+        outcome = ClaudeCode(host).install(spec, PROJECT, repo)     # connecting again without
+        assert not (repo / ".claude/settings.local.json").exists()
+        assert any("hook removed" in note for note in outcome.notes)
+
+    def test_project_scope_puts_the_hook_in_local_settings(self, home, repo, spec):
+        host = FakeHost(home, binaries={"claude": "/bin/claude"})
+        ClaudeCode(host).install(spec, PROJECT, repo, hooks=True)
         local = json.loads((repo / ".claude/settings.local.json").read_text())
         assert "repo_insight.hooks checked" in local["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         assert not (repo / ".claude/settings.json").exists()
@@ -434,9 +444,18 @@ class TestOpenCode:
         assert config == {"instructions": ["a.md"], "mcp": {}}
         assert not oc.guide_path.exists() and not oc.plugin_path.exists()
 
-    def test_writes_the_after_edit_plugin(self, home, repo, spec):
+    def test_the_plugin_is_opt_in(self, home, repo, spec):
         oc = self.connector(home)
         oc.install(spec, USER, repo)
+        assert not oc.plugin_path.exists() and oc.guide_path.exists()
+        oc.install(spec, USER, repo, hooks=True)
+        assert oc.plugin_path.exists()
+        oc.install(spec, USER, repo)
+        assert not oc.plugin_path.exists()
+
+    def test_writes_the_after_edit_plugin(self, home, repo, spec):
+        oc = self.connector(home)
+        oc.install(spec, USER, repo, hooks=True)
         plugin = (home / ".config/opencode/plugin/repo-insight.js").read_text()
         assert '"tool.execute.after"' in plugin and json.dumps(PYTHON) in plugin
         assert "repo_insight.hooks" in plugin and "checked" in plugin

@@ -84,6 +84,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     return run_init(_repo(args).resolve(), yes=args.yes, agents=args.agents,
                     summaries=args.summaries, model=args.model, rebuild=args.rebuild,
+                    embed=args.embed, hooks=True if args.with_hooks else None,
                     progress=_progress)
 
 
@@ -182,7 +183,8 @@ def cmd_index(args: argparse.Namespace) -> int:
         print(yellow(f"  {len(report.lost_definitions)} definitions share an id with another and "
                      f"are missing from the map, e.g. {report.lost_definitions[0]}"))
 
-    if not args.no_embed:
+    from .search import embeddings_wanted
+    if args.embed or (not args.no_embed and embeddings_wanted(store, root)):
         searcher = Searcher(store)
         count = searcher.embed_missing(progress=_progress)
         if count:
@@ -192,6 +194,9 @@ def cmd_index(args: argparse.Namespace) -> int:
         else:
             print(dim("  semantic search unavailable — install 'repo-insight[embed]' "
                       "or set REPO_INSIGHT_EMBED_URL; keyword search still works"))
+    else:
+        print(dim("  no embeddings (search uses names, words and the call graph); "
+                  "add them with --embed"))
 
     if args.summarize:
         _run_summarize(store, root, args)
@@ -803,7 +808,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .mcp import serve
 
     # The server builds the index itself on first use.
-    serve(_repo(args))
+    serve(_repo(args), legacy_tools=args.legacy_tools)
     return 0
 
 
@@ -836,6 +841,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
             _print_generic(root)
             return 1
 
+    from .init import _hooks_setting
+    hooks = True if args.with_hooks else _hooks_setting(root)
     spec = ServerSpec.local()
     failures = 0
     for connector in chosen:
@@ -844,7 +851,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
             if args.remove:
                 outcome = connector.remove(scope, root, dry_run=args.dry_run)
             else:
-                outcome = connector.install(spec, scope, root, dry_run=args.dry_run)
+                outcome = connector.install(spec, scope, root, dry_run=args.dry_run, hooks=hooks)
         except OSError as exc:
             print(yellow(f"✗ {connector.display_name}: {exc}"))
             failures += 1
@@ -955,12 +962,20 @@ def build_parser() -> argparse.ArgumentParser:
     init_parser.add_argument("--summaries", choices=MODES, help="who writes summaries")
     init_parser.add_argument("--model", help="summary model, for --summaries api")
     init_parser.add_argument("--rebuild", action="store_true", help="discard any existing index")
+    init_parser.add_argument("--embed", action="store_true",
+                             help="also embed for search by meaning (minutes on a large repo)")
+    init_parser.add_argument("--with-hooks", action="store_true",
+                             help="add the agents' read and edit hooks (off by default)")
 
     add("doctor", "what is working, what isn't, and how to fix it", cmd_doctor)
 
     index_parser = add("index", "build or refresh the map", cmd_index)
     index_parser.add_argument("--rebuild", action="store_true", help="discard and rebuild")
-    index_parser.add_argument("--no-embed", action="store_true", help="skip embeddings")
+    index_parser.add_argument("--embed", action="store_true",
+                              help="also embed for search by meaning (slow on large repos; "
+                                   "kept current from then on)")
+    index_parser.add_argument("--no-embed", action="store_true",
+                              help="skip embeddings even if this map has them")
     index_parser.add_argument("--summarize", action="store_true",
                               help="then summarize, as `summarize` would")
 
@@ -1072,7 +1087,10 @@ def build_parser() -> argparse.ArgumentParser:
     ui_parser.add_argument("--max-nodes", type=int, default=2500)
     ui_parser.add_argument("--no-open", action="store_true")
 
-    add("serve", "run the MCP server over stdio", cmd_serve)
+    serve_parser = add("serve", "run the MCP server over stdio", cmd_serve)
+    serve_parser.add_argument("--legacy-tools", action="store_true",
+                              help="offer the five tools of 0.5 instead of debug_context and "
+                                   "inspect_symbol")
     connect_parser = add("connect", "register the MCP server with your coding agents",
                          cmd_connect)
     connect_parser.add_argument("--agent", action="append", metavar="NAME",
@@ -1082,6 +1100,9 @@ def build_parser() -> argparse.ArgumentParser:
                                 help="project config in this repo, or user config for every "
                                      "repo (default: agents.scope, else each agent's own)")
     connect_parser.add_argument("--remove", action="store_true", help="unregister instead")
+    connect_parser.add_argument("--with-hooks", action="store_true",
+                                help="also add the read and edit hooks (Claude Code, OpenCode); "
+                                     "off by default, or set agents.hooks = true")
     connect_parser.add_argument("--dry-run", action="store_true",
                                 help="show the changes without writing them")
     connect_parser.add_argument("--list", action="store_true",

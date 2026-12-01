@@ -192,7 +192,7 @@ class TestAnAgentCannotAimTheServerAnywhere:
     @pytest.fixture
     def workspace(self, git_repo, tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-        return Workspace(cwd=git_repo, embed=False)
+        return Workspace(cwd=git_repo, embed=False, legacy_tools=True)
 
     def test_a_directory_the_user_never_set_up_is_refused_and_left_untouched(self, workspace, private):
         result = call(workspace, "search_code", {"query": "login", "repo": str(private)})
@@ -216,7 +216,7 @@ class TestAnAgentCannotAimTheServerAnywhere:
 
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
         set_value(user_config_path(), "server.allowed_roots", [str(tmp_path)])
-        workspace = Workspace(cwd=git_repo, embed=False)
+        workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True)
         result = call(workspace, "get_source", {"fqn": "app.auth.login", "repo": str(private)})
         assert result["fqn"] == "app.auth.login"
 

@@ -91,7 +91,11 @@ async def with_map(server: dict, issue: str, log: Transcript, budget: int) -> tu
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
-    params = StdioServerParameters(command=server["command"], args=server.get("args", []),
+    # It measures search_code, one of 0.5's tools, which the server offers on request.
+    args = list(server.get("args", []))
+    if "--legacy-tools" not in args:
+        args.append("--legacy-tools")
+    params = StdioServerParameters(command=server["command"], args=args,
                                    env={**os.environ, **server.get("env", {})})
     per_query, functions = [], []
     async with stdio_client(params) as (reader, writer):

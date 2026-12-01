@@ -99,7 +99,7 @@ class OpenCode(FileConnector):
         return entry
 
     def install(self, spec: ServerSpec, scope: str, repo_root: Path,
-                dry_run: bool = False) -> Outcome:
+                dry_run: bool = False, hooks: bool = False) -> Outcome:
         self._check_scope(scope)
         spec, notes = self.spec_for(spec, scope, repo_root)
         entry = self.render(spec, scope)
@@ -129,7 +129,15 @@ class OpenCode(FileConnector):
                 outcome.action = "updated"
             outcome.notes.append(f"guide for the model: {guide}")
         plugin = self.plugin_text(spec)
-        if outcome.ok and (not self.plugin_path.exists() or self.plugin_path.read_text() != plugin):
+        if outcome.ok and not hooks:
+            # Hooks are opt-in: a plugin this wrote before goes.
+            if self.plugin_path.exists() and self.plugin_path.read_text().startswith(_PLUGIN[:40]):
+                if not dry_run:
+                    self.plugin_path.unlink()
+                if outcome.action == "unchanged":
+                    outcome.action = "updated"
+                outcome.notes.append(f"read and edit hooks removed: {self.plugin_path}")
+        elif outcome.ok and (not self.plugin_path.exists() or self.plugin_path.read_text() != plugin):
             if not dry_run:
                 original = self.plugin_path.read_text() if self.plugin_path.exists() else ""
                 _write(self.plugin_path, original, plugin)

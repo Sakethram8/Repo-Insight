@@ -64,7 +64,7 @@ class TestRepeatedIndexing:
 class TestALongRunningServer:
     @pytest.mark.skipif(not FD_DIR.exists(), reason="needs /proc")
     def test_refreshes_leave_no_threads_or_handles_behind(self, git_repo):
-        workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=0)
+        workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0)
         call = lambda name, arguments=None: anyio.run(workspace.call, name, arguments or {})
         call("start_here")
         state = workspace.state(git_repo.resolve())

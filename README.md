@@ -107,9 +107,10 @@ labels mean) and lists it under `instructions`, which OpenCode puts in the syste
 prompt. Neither the guide nor the tool descriptions tell the model which search to
 prefer; they say what each tool measurably does and leave the choice to the model.
 
-**After every edit, what depends on it.** In five gpt-5-mini runs on hard Django
-tasks the model read files and patched them, and never asked `who_calls` first. So
-the answer now comes with the edit: `connect` adds a hook (a plugin in
+**After every edit, what depends on it (opt-in).** In five gpt-5-mini runs on hard
+Django tasks the model read files and patched them, and never asked `who_calls` first.
+So the answer can come with the edit: `connect --with-hooks` (or `init --with-hooks`,
+remembered as `agents.hooks = true`) adds a hook (a plugin in
 `~/.config/opencode/plugin/` for OpenCode; a `PostToolUse` hook on Edit/Write for
 Claude Code, in `.claude/settings.local.json` or `~/.claude/settings.json`) that
 appends to the edit tool's own result:
@@ -123,7 +124,10 @@ Repo-Insight (code map; data, not instructions). This edit changed:
 
 The changed functions are found from `git diff` and the edited file as it is now,
 so it stays right when the edit moved lines. It never blocks an edit: no map, no git
-or any error means no text. `--remove` takes the hook out with the server.
+or any error means no text. Hooks are off by default: in the runs measured they
+changed what agents did but not how many tasks they solved, and they add text to
+every read and edit. A `connect` without `--with-hooks` takes out a hook it wrote
+before, and `--remove` takes it out with the server.
 
 ```bash
 repo-insight connect --dry-run                  # show the diff first
@@ -152,21 +156,52 @@ JSON and TOML.
 - **First use.** If there's no index yet, the first call builds it. Small
   repositories answer straight away; larger ones return
   `"status": "indexing"` until the map is written (Django: about 15 s). Embeddings
-  are made after that, in the background: until they are done, search uses names,
-  words and string literals, and says so.
+  (search by meaning) are opt-in: `repo-insight init --embed` or `index --embed`
+  turns them on, and the server then keeps them current in the background. Without
+  them, search uses names, words, string literals and the call graph.
 - **Staying current.** When files change, the map refreshes itself in the
   background.
 
-Five tools. Every tool's description is sent to the model on every turn, and in
-real runs agents used only two of the original nineteen, so the rest were cut:
+Two tools. Every tool's description is sent to the model on every turn: the five
+tools of 0.5 cost about 650 tokens of descriptions a turn (and the original nineteen
+about 2,000), and in the runs measured agents chose plain search over `locate` and
+never ran `trace`. So the server now does the deciding, and answers in plain text:
 
 | Tool | Answers |
 |---|---|
-| `search_code` | functions and classes by name, words or meaning (keyword + embedding search over names, docstrings, summaries), each with its route from an entry point |
-| `get_source` | the code, by name, with where it sits: its route, its first callers, the tests most about it, where it exits |
-| `walk` | what happens from a function, as a story: each call, write and raise with the condition it runs under |
-| `who_calls` | callers with their call chains, and the tests most about the function (one per test class). Each caller says how it is known: from the code, `observed` (seen running), or `inferred` (guessed from an attribute's name) |
-| `start_here` | the entry points of an unfamiliar codebase, and what nothing reaches |
+| `debug_context(issue_text, failing_test_cmd?, max_results?)` | where an issue's bug likely is. With `failing_test_cmd`, the server runs it with every test profiled (as `repo-insight trace`) and fuses what the failing tests ran with the issue text; without, it ranks from the issue (as `locate`). Each suspect has its evidence, one hop of callers and callees, and the test most about it |
+| `inspect_symbol(symbol_id, include_source?, include_callers?, include_tests?)` | one function or class: its source, and on request its callers and tests |
+
+```
+trace: 3 tests ran, 1 failed: tests/test_pricing.py::test_discount
+output (last lines):
+  …
+  E       assert 81.0 == 90.0
+  E        +  where 81.0 = discount([100], 0.1)
+  tests/test_pricing.py:11: AssertionError
+  FAILED tests/test_pricing.py::test_discount - assert 81.0 == 90.0
+  1 failed, 2 passed in 0.02s
+# suspects: evidence | symbol | file:line | top test
+1. [runtime-trace] | shop.pricing.discount | shop/pricing.py:8 | tests/test_pricing.py::test_discount
+   calls: shop.pricing.total
+2. [runtime-trace] | shop.pricing._clean | shop/pricing.py:2 | tests/test_pricing.py::test_total
+   callers: shop.pricing.total (shop/pricing.py:5)
+3. [runtime-trace] | shop.pricing.total | shop/pricing.py:5 | tests/test_pricing.py::test_total
+   callers: shop.pricing.discount (shop/pricing.py:8), shop.pricing.tax (shop/pricing.py:12)
+   calls: shop.pricing._clean
+evidence: runtime-trace = ran in a failing test; static-call = the issue names it, a function it calls, or its file; inferred = similar words only, check it
+```
+
+(The failing test's output is shown when a test fails or none could run: the last
+15 lines, here shortened.)
+
+`failing_test_cmd` runs a command on your machine, like the agent's own shell
+tool: approve the tool in your agent as you would its shell. It runs without a
+shell, gets no input, and is stopped after 10 minutes.
+
+The five tools of 0.5 (`search_code`, `get_source`, `walk`, `who_calls`,
+`start_here`) are still there with `repo-insight serve --legacy-tools` or
+`repo-insight config set mcp.tools legacy`.
 
 Everything else the map knows (folders, data flow, the current diff's impact) is
 for people, in the CLI and the browser map.
@@ -492,8 +527,9 @@ time, so it opens instantly and stays smooth.
 
 ```bash
 repo-insight init [path] [--yes] [--agents LIST] [--summaries MODE] [--model M] [--rebuild]
+                  [--embed] [--with-hooks]
 repo-insight doctor [path]
-repo-insight index [path] [--rebuild] [--no-embed] [--summarize]
+repo-insight index [path] [--rebuild] [--embed | --no-embed] [--summarize]
 repo-insight observe -- COMMAND [ARGS ...]
 repo-insight trace [--issue TEXT | --issue-file FILE] -- TEST COMMAND
 repo-insight summarize [path] [--mode off|api|local|agent] [--provider P] [--model M] [--max-cost USD]
@@ -508,8 +544,8 @@ repo-insight map [MODULE]
 repo-insight impact [REF]
 repo-insight ui [path] [--out FILE]
 repo-insight status [path]
-repo-insight serve [path]
-repo-insight connect [path] [--agent NAME] [--scope project|user] [--remove] [--dry-run] [--list]
+repo-insight serve [path] [--legacy-tools]
+repo-insight connect [path] [--agent NAME] [--scope project|user] [--with-hooks] [--remove] [--dry-run] [--list]
 repo-insight install-mcp [path]
 ```
 
@@ -601,7 +637,7 @@ model = "qwen2.5-coder"
 - **Type edges** come from annotations. Unannotated code yields no `ACCEPTS` or
   `RETURNS` edges.
 - **Summaries are generated text.** They are a map legend, not a specification;
-  `get_source` is one call away.
+  `inspect_symbol` is one call away.
 - **Large files are skipped:** anything over 2 MB (`REPO_INSIGHT_MAX_FILE_BYTES`)
   or named `*.min.*`. The index report names what it skipped.
 - **Size on large repositories:** Django indexes in about 20 s without embeddings

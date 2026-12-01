@@ -53,7 +53,7 @@ def gate(monkeypatch) -> threading.Event:
 
 @pytest.fixture
 def workspace(git_repo: Path) -> Workspace:
-    return Workspace(cwd=git_repo, embed=False, stale_check_interval=0)
+    return Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0)
 
 
 class TestFindingTheRepository:
@@ -76,7 +76,7 @@ class TestFindingTheRepository:
     def test_the_repo_argument_wins(self, git_repo, tmp_path):
         store_path(git_repo).parent.mkdir()
         store_path(git_repo).touch()                 # a repository the user has set up
-        workspace = Workspace(default_repo=tmp_path, cwd=tmp_path, embed=False)
+        workspace = Workspace(default_repo=tmp_path, cwd=tmp_path, embed=False, legacy_tools=True)
         assert workspace.resolve(str(git_repo / "app")) == git_repo.resolve()
 
     def test_a_relative_default_repo_is_taken_from_the_start_directory(self, git_repo):
@@ -86,7 +86,7 @@ class TestFindingTheRepository:
         loose = tmp_path / "loose"
         loose.mkdir()
         monkeypatch.setattr("repo_insight.mcp.workspace.find_repo_root", lambda start: None)
-        workspace = Workspace(cwd=loose, embed=False)
+        workspace = Workspace(cwd=loose, embed=False, legacy_tools=True)
         with pytest.raises(RepoNotFound):
             workspace.resolve()
         result = call(workspace, "search_code", {"query": "login"})
@@ -100,7 +100,7 @@ class TestFindingTheRepository:
     def test_home_and_filesystem_root_are_never_indexed(self, tmp_path, monkeypatch):
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
         assert unsafe_to_index(tmp_path) and unsafe_to_index(Path("/"))
-        result = call(Workspace(tmp_path, cwd=tmp_path, embed=False), "search_code", {"query": "x"})
+        result = call(Workspace(tmp_path, cwd=tmp_path, embed=False, legacy_tools=True), "search_code", {"query": "x"})
         assert "refusing" in result["error"]
         assert not store_path(tmp_path).exists()
 
@@ -113,7 +113,7 @@ class TestFirstUse:
         assert store_path(git_repo).exists()
 
     def test_a_slow_first_index_reports_progress_then_answers(self, git_repo, gate):
-        workspace = Workspace(cwd=git_repo, embed=False, first_index_wait=0)
+        workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, first_index_wait=0)
         result = call(workspace, "get_source", {"fqn": "app.auth.login"})
         assert result["status"] == "indexing" and "error" not in result
         assert result["repo"] == str(git_repo.resolve())
@@ -129,7 +129,7 @@ class TestFirstUse:
     def test_calls_while_a_first_index_runs_answer_quickly(self, git_repo, gate):
         # On a large repository every call used to wait the full first-index time.
         import time
-        workspace = Workspace(cwd=git_repo, embed=False, first_index_wait=1.0, follow_up_wait=0.1)
+        workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, first_index_wait=1.0, follow_up_wait=0.1)
         started = time.monotonic()
         assert call(workspace, "search_code", {"query": "x"})["status"] == "indexing"
         assert time.monotonic() - started >= 0.9            # the starter waits its turn
@@ -179,7 +179,7 @@ class TestStaleness:
         assert call(workspace, "get_source", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
 
     def test_a_slow_refresh_answers_from_the_old_index_with_a_note(self, git_repo, monkeypatch):
-        workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=0, refresh_wait=0)
+        workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0, refresh_wait=0)
         call(workspace, "start_here")
         release = hold_index_runs(monkeypatch)
         touch_later(git_repo / "app" / "db.py", (git_repo / "app" / "db.py").read_text() + "\n")
@@ -198,7 +198,7 @@ class TestStaleness:
         assert workspace.state(git_repo.resolve()).job is first_job
 
     def test_checks_are_throttled(self, git_repo, monkeypatch):
-        workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=60)
+        workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=60)
         call(workspace, "start_here")
         state = workspace.state(git_repo.resolve())
         state.last_check = time.monotonic()
@@ -239,11 +239,11 @@ class TestStaleness:
 
     def test_an_existing_index_from_an_earlier_session_is_checked_against_the_store(
             self, git_repo):
-        first = Workspace(cwd=git_repo, embed=False)
+        first = Workspace(cwd=git_repo, embed=False, legacy_tools=True)
         call(first, "start_here")
         settle(first, git_repo)
         (git_repo / "app" / "cache.py").write_text("def warm_cache():\n    pass\n")
-        later = Workspace(cwd=git_repo, embed=False, stale_check_interval=0)
+        later = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0)
         assert call(later, "get_source", {"fqn": "warm_cache"})["fqn"] == "app.cache.warm_cache"
 
 
@@ -261,7 +261,7 @@ class TestEmbeddingsDoNotBlock:
             return 0
 
         monkeypatch.setattr(search_module.Searcher, "embed_missing", slow_embed)
-        workspace = Workspace(cwd=git_repo, embed=True, first_index_wait=30, stale_check_interval=0)
+        workspace = Workspace(cwd=git_repo, embed=True, legacy_tools=True, first_index_wait=30, stale_check_interval=0)
         first = call(workspace, "start_here")
         assert started.wait(30)
         assert first.get("status") != "indexing" and "error" not in first

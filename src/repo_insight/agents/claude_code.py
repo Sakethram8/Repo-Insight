@@ -86,11 +86,13 @@ class ClaudeCode(FileConnector):
                 else f"after each edit, callers and tests of what changed: {path}")
 
     def install(self, spec: ServerSpec, scope: str, repo_root: Path,
-                dry_run: bool = False) -> Outcome:
+                dry_run: bool = False, hooks: bool = False) -> Outcome:
+        """The server, and with *hooks* the after-edit hook (without, a hook this wrote
+        before is taken out: hooks are opt-in)."""
         outcome = self._install_server(spec, scope, repo_root, dry_run)
         if outcome.ok and outcome.action != "manual":
             note = self._set_hook(self.spec_for(spec, scope, repo_root)[0] if scope == USER else spec,
-                                  scope, repo_root, dry_run)
+                                  scope, repo_root, dry_run, remove=not hooks)
             if note:
                 outcome.notes.append(note)
                 if outcome.action == "unchanged":

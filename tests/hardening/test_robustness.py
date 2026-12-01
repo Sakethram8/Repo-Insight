@@ -152,7 +152,7 @@ def call(workspace: Workspace, name: str, arguments: dict | None = None) -> dict
 
 class TestQueriesWhileIndexing:
     def test_answers_keep_coming_while_files_change(self, git_repo):
-        workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=0, refresh_wait=0)
+        workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0, refresh_wait=0)
         call(workspace, "start_here")
         errors = []
         for round_ in range(25):
@@ -184,7 +184,7 @@ class TestQueriesWhileIndexing:
 
         def hammer(tag):
             # Each server owns its connection on its own thread, as a real one does.
-            workspace = Workspace(cwd=git_repo, embed=False, stale_check_interval=0)
+            workspace = Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0)
             for i in range(15):
                 (git_repo / "app" / f"{tag}_{i}.py").write_text(f"def {tag}_{i}():\n    pass\n")
                 results.append(call(workspace, "search_code", {"query": "login"}))   # refreshes as it goes
@@ -195,7 +195,7 @@ class TestQueriesWhileIndexing:
         for thread in threads:
             thread.join(120)
         assert [r["error"] for r in results if "error" in r] == []
-        final = call(Workspace(cwd=git_repo, embed=False, stale_check_interval=0, refresh_wait=120),
+        final = call(Workspace(cwd=git_repo, embed=False, legacy_tools=True, stale_check_interval=0, refresh_wait=120),
                      "search_code", {"query": "alpha"})
         assert "error" not in final and "index_note" not in final
         with GraphStore.open_existing(git_repo) as store:

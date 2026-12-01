@@ -27,8 +27,8 @@ class Codex(FileConnector):
         return (Path(codex_home) if codex_home else self.host.home / ".codex") / "config.toml"
 
     def install(self, spec: ServerSpec, scope: str, repo_root: Path,
-                dry_run: bool = False) -> Outcome:
-        outcome = super().install(spec, scope, repo_root, dry_run)
+                dry_run: bool = False, hooks: bool = False) -> Outcome:
+        outcome = super().install(spec, scope, repo_root, dry_run, hooks)
         if scope == PROJECT and outcome.ok:
             outcome.notes.append("Codex reads .codex/config.toml only in trusted projects")
         return outcome

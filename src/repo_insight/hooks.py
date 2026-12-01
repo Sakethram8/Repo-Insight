@@ -70,7 +70,7 @@ def brief(payload: dict) -> Optional[str]:
             lines.append(f"   route: {place['you_are_here']}")
         if place.get("summary"):
             lines.append(f"   {place['summary'][:140]}")
-    lines.append("search_code, get_source, walk and who_calls go deeper.")
+    lines.append("debug_context (with a failing test command, traced) and inspect_symbol go deeper.")
     return "\n".join(lines)
 
 

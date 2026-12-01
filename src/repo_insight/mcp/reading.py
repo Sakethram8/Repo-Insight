@@ -205,6 +205,65 @@ def _alternate(first: list[str], second: list[str]) -> list[str]:
     return list(out)
 
 
+# Where each of locate's rankings comes from. The first three find code by its
+# words; the rest by the code's own structure: its name, a call it makes, its file.
+TEXT_SOURCES = ("search", "title", "meaning")
+STRUCTURE_SOURCES = ("named", "calls_named", "file")
+
+
+def rank_issue(service: "RepoInsightService", issue: str, limit: int = 3
+               ) -> tuple[list[str], dict[str, set[str]], list[str]]:
+    """locate's ranking: (node ids best first, which rankings found each, code words)."""
+    conn = service.store.conn
+    rankings: list[tuple[str, list[str]]] = []
+
+    issue, title = _issue_text(issue)
+    hits = [hit.node.id for hit in service.searcher.search(issue, k=limit * 8, include_tests=False)
+            if hit.node.kind in ("function", "class")]
+    rankings.append(("search", hits))
+    # The title says what the issue is about in a few words; the body adds detail
+    # and noise. Searched on its own, it is one more vote.
+    if len(title.split()) >= 2:
+        rankings.append(("title", [hit.node.id for hit in
+                                   service.searcher.search(title, k=limit * 8, include_tests=False)
+                                   if hit.node.kind in ("function", "class")]))
+
+    words = _code_words(issue)
+    named, callers = [], []
+    for word in words:
+        last = word.rsplit(".", 1)[-1]
+        named += [row["id"] for row in conn.execute(
+            "SELECT id FROM nodes WHERE name = ? AND kind IN ('function', 'class') AND is_test = 0 "
+            "ORDER BY fan_in DESC LIMIT 5", (last,))]
+        callers += [row["src"] for row in conn.execute(
+            "SELECT e.src FROM edges e JOIN nodes n ON n.id = e.src "
+            "WHERE e.kind = 'CALLS' AND n.is_test = 0 AND n.kind IN ('function', 'class') "
+            "AND (e.dst = ? OR e.dst LIKE ?) ORDER BY e.count DESC LIMIT 8",
+            (word, f"%.{last}"))]
+    rankings += [("named", named), ("calls_named", callers)]
+
+    files = [path.lstrip("./") for path in _PATH.findall(issue)]
+    if files:
+        candidates = set().union(*(r for _, r in rankings))
+        in_files = [node_id for node_id in candidates
+                    if (node := _node(service, node_id)) is not None
+                    and any(node.file_path.endswith(path) or path.endswith(node.file_path)
+                            for path in files)]
+        rankings.append(("file", sorted(in_files, key=lambda n: min(
+            (r.index(n) for _, r in rankings if n in r), default=99))))
+
+    score: dict[str, float] = {}
+    sources: dict[str, set[str]] = {}
+    for name, ranking in rankings:
+        for position, node_id in enumerate(dict.fromkeys(ranking)):
+            score[node_id] = score.get(node_id, 0.0) + 1.0 / (RRF_K + position)
+            sources.setdefault(node_id, set()).add(name)
+    meaning = _by_meaning(service, issue, limit * 8)
+    for node_id in meaning:
+        sources.setdefault(node_id, set()).add("meaning")
+    return _alternate(sorted(score, key=lambda n: -score[n]), meaning), sources, words
+
+
 def locate(service: "RepoInsightService", issue: str, limit: int = 3) -> dict:
     """The likeliest places to start on *issue*, each with its route.
 
@@ -225,48 +284,7 @@ def locate(service: "RepoInsightService", issue: str, limit: int = 3) -> dict:
     if not _has_tree(service):
         return _no_tree()
     limit = max(1, min(limit, 10))
-    conn = service.store.conn
-    rankings: list[list[str]] = []
-
-    issue, title = _issue_text(issue)
-    hits = [hit.node.id for hit in service.searcher.search(issue, k=limit * 8, include_tests=False)
-            if hit.node.kind in ("function", "class")]
-    rankings.append(hits)
-    # The title says what the issue is about in a few words; the body adds detail
-    # and noise. Searched on its own, it is one more vote.
-    if len(title.split()) >= 2:
-        rankings.append([hit.node.id for hit in service.searcher.search(title, k=limit * 8, include_tests=False)
-                         if hit.node.kind in ("function", "class")])
-
-    words = _code_words(issue)
-    named, callers = [], []
-    for word in words:
-        last = word.rsplit(".", 1)[-1]
-        named += [row["id"] for row in conn.execute(
-            "SELECT id FROM nodes WHERE name = ? AND kind IN ('function', 'class') AND is_test = 0 "
-            "ORDER BY fan_in DESC LIMIT 5", (last,))]
-        callers += [row["src"] for row in conn.execute(
-            "SELECT e.src FROM edges e JOIN nodes n ON n.id = e.src "
-            "WHERE e.kind = 'CALLS' AND n.is_test = 0 AND n.kind IN ('function', 'class') "
-            "AND (e.dst = ? OR e.dst LIKE ?) ORDER BY e.count DESC LIMIT 8",
-            (word, f"%.{last}"))]
-    rankings += [named, callers]
-
-    files = [path.lstrip("./") for path in _PATH.findall(issue)]
-    if files:
-        candidates = set().union(*rankings)
-        in_files = [node_id for node_id in candidates
-                    if (node := _node(service, node_id)) is not None
-                    and any(node.file_path.endswith(path) or path.endswith(node.file_path)
-                            for path in files)]
-        rankings.append(sorted(in_files, key=lambda n: min(
-            (r.index(n) for r in rankings if n in r), default=99)))
-
-    score: dict[str, float] = {}
-    for ranking in rankings:
-        for position, node_id in enumerate(dict.fromkeys(ranking)):
-            score[node_id] = score.get(node_id, 0.0) + 1.0 / (RRF_K + position)
-    ordered = _alternate(sorted(score, key=lambda n: -score[n]), _by_meaning(service, issue, limit * 8))
+    ordered, _, words = rank_issue(service, issue, limit)
 
     places = []
     for node_id in ordered[:limit]:

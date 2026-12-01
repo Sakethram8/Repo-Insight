@@ -271,4 +271,23 @@ class _SourceReader:
         return "\n".join(lines[node.start_line - 1:end])[:CODE_CHARS]
 
 
-__all__ = ["Searcher", "SearchHit", "get_backend", "embedding_text"]
+_TRUE = {"1", "true", "yes", "on"}
+
+
+def truthy(value) -> bool:
+    return value is True or str(value).strip().lower() in _TRUE
+
+
+def embeddings_wanted(store: GraphStore, root=None) -> bool:
+    """Embeddings are opt-in (`--embed`, or embeddings.enabled = true). A map that has
+    them already keeps them current, so search by meaning never goes stale."""
+    if store.conn.execute("SELECT 1 FROM embeddings LIMIT 1").fetchone() is not None:
+        return True
+    from ..config import ConfigError, load_config
+    try:
+        return truthy(load_config(root or store.repo_root).get("embeddings.enabled", False))
+    except ConfigError:
+        return False
+
+
+__all__ = ["Searcher", "SearchHit", "get_backend", "embedding_text", "embeddings_wanted", "truthy"]

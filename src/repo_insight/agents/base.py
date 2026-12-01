@@ -346,7 +346,7 @@ class Connector:
         return spec, []
 
     def install(self, spec: ServerSpec, scope: str, repo_root: Path,
-                dry_run: bool = False) -> Outcome:
+                dry_run: bool = False, hooks: bool = False) -> Outcome:
         raise NotImplementedError
 
     def remove(self, scope: str, repo_root: Path, dry_run: bool = False,
@@ -376,7 +376,7 @@ class FileConnector(Connector):
         return spec.entry()
 
     def install(self, spec: ServerSpec, scope: str, repo_root: Path,
-                dry_run: bool = False) -> Outcome:
+                dry_run: bool = False, hooks: bool = False) -> Outcome:
         self._check_scope(scope)
         spec, notes = self.spec_for(spec, scope, repo_root)
         entry = self.render(spec, scope)

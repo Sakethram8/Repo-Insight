@@ -21,10 +21,19 @@ from .agents import Connector, ServerSpec, connectors
 from .config import project_config_path, set_value
 from .indexer import index_repository
 from .parse import iter_source_files
-from .search import Searcher
+from .search import Searcher, embeddings_wanted, truthy
 from .store import GraphStore, StoreError, store_path
 from .summarize import LEVELS, estimate_plan
 from .summarize.modes import MODES, build_backend, load_settings
+
+
+def _hooks_setting(root: Path) -> bool:
+    """agents.hooks: whether connectors add the read and edit hooks (default off)."""
+    from .config import ConfigError, load_config
+    try:
+        return truthy(load_config(root).get("agents.hooks", False))
+    except ConfigError:
+        return False
 
 
 @dataclass
@@ -37,10 +46,15 @@ class Check:
 
 def run_init(root: Path, *, yes: bool = False, agents: Optional[str] = None,
              summaries: Optional[str] = None, model: Optional[str] = None,
-             rebuild: bool = False, ask: Optional[Callable[[str, str], str]] = None,
+             rebuild: bool = False, embed: bool = False, hooks: Optional[bool] = None,
+             ask: Optional[Callable[[str, str], str]] = None,
              say: Optional[Callable[[str], None]] = None,
              progress: Optional[Callable[[str], None]] = None) -> int:
-    """Index, register with agents, and choose a summary mode."""
+    """Index, register with agents, and choose a summary mode.
+
+    Embeddings (search by meaning) only with *embed*: on a large repository they take
+    minutes and the map answers without them. The agents' read and edit hooks only with
+    *hooks* (or agents.hooks = true)."""
     out = say or (lambda message: print(message, flush=True))   # interleaves with progress
     ask = ask or _ask
     interactive = sys.stdin.isatty() and not yes
@@ -53,18 +67,29 @@ def run_init(root: Path, *, yes: bool = False, agents: Optional[str] = None,
         report = index_repository(root, store, rebuild=rebuild, progress=progress)
         out(f"  ✓ indexed {report.files_parsed + report.files_unchanged} files · "
             f"{report.nodes} symbols · {report.edges} relationships ({report.elapsed_seconds:.1f}s)")
-        searcher = Searcher(store)
-        embedded = searcher.embed_missing(progress=progress)
-        if searcher.backend is not None:
-            out(f"  ✓ semantic search on ({searcher.backend.name}, {embedded} embedded)")
+        if embed:
+            set_value(project_config_path(root), "embeddings.enabled", True)
+        if embeddings_wanted(store, root):
+            searcher = Searcher(store)
+            embedded = searcher.embed_missing(progress=progress)
+            if searcher.backend is not None:
+                out(f"  ✓ semantic search on ({searcher.backend.name}, {embedded} embedded)")
+            else:
+                out("  · keyword search only — pip install 'repo-insight[embed]' adds semantic search")
         else:
-            out("  · keyword search only — pip install 'repo-insight[embed]' adds semantic search")
+            out("  · no embeddings: search uses names, words and the call graph "
+                "(repo-insight init --embed adds search by meaning)")
 
         # -- 2. the agents ---------------------------------------------------
+        if hooks is None:
+            hooks = _hooks_setting(root)
+        elif hooks:
+            set_value(project_config_path(root), "agents.hooks", True)
+
         chosen = _choose_agents(root, agents, interactive, ask, out)
         for connector in chosen:
             scope = connector.default_scope
-            outcome = connector.install(ServerSpec.local(), scope, root)
+            outcome = connector.install(ServerSpec.local(), scope, root, hooks=hooks)
             mark = "✓" if outcome.ok else "!"
             out(f"  {mark} {connector.display_name}: {outcome.action} {outcome.target} ({scope})")
             for note in outcome.notes:

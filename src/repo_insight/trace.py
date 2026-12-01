@@ -23,6 +23,7 @@ import json
 import math
 import os
 import subprocess
+import signal
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -142,11 +143,43 @@ class TraceReport:
     failing: list[str] = field(default_factory=list)
     suspects: list[Suspect] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    output: str = ""                 # the command's output, when captured
+
+
+OUTPUT_KEPT = 20_000
+
+
+def _run(command: list[str], cwd, env: dict, capture: bool, timeout: Optional[float]
+         ) -> tuple[int, str, bool]:
+    """(exit code, output, timed out). Captured, the command reads nothing (an MCP server's
+    stdin and stdout carry its protocol) and its whole process group goes on timeout."""
+    if not capture and timeout is None:
+        return subprocess.call(command, cwd=cwd, env=env), "", False
+    kwargs = dict(cwd=cwd, env=env, start_new_session=True)
+    if capture:
+        kwargs.update(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    process = subprocess.Popen(command, **kwargs)
+    try:
+        out, _ = process.communicate(timeout=timeout)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            process.kill()
+        out, _ = process.communicate()
+        timed_out = True
+    text = (out or b"").decode("utf-8", "replace") if capture else ""
+    return (process.returncode if not timed_out else -9), text[-OUTPUT_KEPT:], timed_out
 
 
 def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
-          cwd: str | Path | None = None, shown: int = SHOWN) -> TraceReport:
-    """Run *command* with every test profiled; rank where the failure most likely lives."""
+          cwd: str | Path | None = None, shown: int = SHOWN, *, text: Optional[list[str]] = None,
+          capture: bool = False, timeout: Optional[float] = None) -> TraceReport:
+    """Run *command* with every test profiled; rank where the failure most likely lives.
+
+    *text* is a ranking from the issue already made (else locate makes one from *issue*);
+    *capture* keeps the command's output in the report instead of passing it through."""
     from .observe import node_mapper
     repo_root = Path(store.repo_root).resolve()
     with tempfile.TemporaryDirectory(prefix="ri-trace-") as tmp:
@@ -160,7 +193,12 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
         env["PYTHONPATH"] = os.pathsep.join([str(hook)] + [p for p in [env.get("PYTHONPATH")] if p])
         env["PYTEST_PLUGINS"] = ",".join([p for p in [env.get("PYTEST_PLUGINS")] if p] + ["ri_trace_pytest"])
         env["REPO_INSIGHT_TRACE_DIR"] = str(out)
-        returncode = subprocess.call(command, cwd=cwd, env=env)
+        try:
+            returncode, output, timed_out = _run(command, cwd, env, capture, timeout)
+        except OSError as exc:
+            report = TraceReport(returncode=127)
+            report.notes.append(f"could not run {command[0]}: {exc.strerror or exc}")
+            return report
         records = []
         for path in sorted(glob.glob(str(out / "tests.*.jsonl"))):
             for line in Path(path).read_text().splitlines():
@@ -168,11 +206,13 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
                     records.append(json.loads(line))
                 except ValueError:
                     continue
-    report = TraceReport(returncode=returncode, tests=len(records))
+    report = TraceReport(returncode=returncode, tests=len(records), output=output)
+    if timed_out:
+        report.notes.append(f"stopped after {timeout:.0f} s; only tests finished by then count")
     if not records:
         report.notes.append("no test was seen: run tests through pytest or unittest (Django's runner works); "
                             "a test that imports what the fix adds cannot load yet")
-        if not issue:
+        if not issue and not text:
             return report
     root = str(repo_root) + os.sep
     node = node_mapper(store)
@@ -200,8 +240,8 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
     ochiai = {fn: ef[fn] / math.sqrt(len(failing) * (ef[fn] + ep[fn]))
               for fn in ef if fn not in is_test and failing}
     spectrum = sorted(ochiai, key=lambda f: (-ochiai[f], f))
-    text: list[str] = []
-    if issue:
+    text = list(text or [])
+    if issue and not text:
         from .mcp.reading import locate
         from .mcp.service import RepoInsightService
         service = RepoInsightService(repo_root, store=store)

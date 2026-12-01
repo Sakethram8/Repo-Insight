@@ -44,7 +44,7 @@ import anyio
 
 from ..indexer import IndexReport, index_repository
 from ..parse import iter_source_files
-from ..search import Searcher
+from ..search import Searcher, embeddings_wanted
 from ..store import GraphStore, store_path
 from .service import RepoInsightService
 
@@ -123,7 +123,7 @@ class IndexJob:
 
 
 class RepoState:
-    def __init__(self, root: Path, embed: bool = True):
+    def __init__(self, root: Path, embed: Optional[bool] = None):
         self.root = root
         self.embed = embed
         self.service = RepoInsightService(root)
@@ -166,7 +166,7 @@ class RepoState:
                                               progress=job.say)
                 self._generation += 1                 # the new map is readable now
                 job.mapped.set()
-                if self.embed:
+                if self.embed or (self.embed is None and embeddings_wanted(store, self.root)):
                     job.say("embedding")
                     Searcher(store, load_vectors=False).embed_missing(progress=job.say)
             finally:
@@ -236,14 +236,16 @@ def _stat_all(files: dict[str, Path]) -> dict[str, tuple[int, int]]:
 
 class Workspace:
     def __init__(self, default_repo: Optional[str | Path] = None, *,
-                 cwd: Optional[Path] = None, embed: bool = True,
+                 cwd: Optional[Path] = None, embed: Optional[bool] = None,
+                 legacy_tools: Optional[bool] = None,
                  first_index_wait: float = FIRST_INDEX_WAIT,
                  follow_up_wait: float = FOLLOW_UP_WAIT,
                  refresh_wait: float = REFRESH_WAIT,
                  stale_check_interval: float = STALE_CHECK_INTERVAL):
         self.cwd = (cwd or Path.cwd()).resolve()
         self.default_repo = self._absolute(default_repo) if default_repo else None
-        self.embed = embed
+        self.embed = embed                 # None: as the repository's settings say
+        self._legacy_tools = legacy_tools  # None: as the repository's settings say
         self.first_index_wait = first_index_wait
         self.follow_up_wait = follow_up_wait
         self.refresh_wait = refresh_wait
@@ -302,12 +304,26 @@ class Workspace:
             root = None
         return load_settings(root).mode == "agent"
 
-    async def call(self, name: str, arguments: Optional[dict[str, Any]] = None,
-                   client: Optional[str] = None) -> dict[str, Any]:
-        """Run one tool call against the right repository, indexing it if needed."""
-        from . import agent_tool_names, dispatch
+    def legacy_tools(self) -> bool:
+        """Whether to offer the five tools of 0.5 (`--legacy-tools`, mcp.tools = "legacy")."""
+        if self._legacy_tools is not None:
+            return self._legacy_tools
+        from ..config import ConfigError, load_config
+        try:
+            root = self.resolve()
+        except (RepoNotFound, RepoNotAllowed):
+            root = None
+        try:
+            return str(load_config(root).get("mcp.tools", "")).lower() == "legacy"
+        except ConfigError:
+            return False
 
-        allowed = agent_tool_names(self.agent_mode())
+    async def call(self, name: str, arguments: Optional[dict[str, Any]] = None,
+                   client: Optional[str] = None) -> Any:
+        """Run one tool call against the right repository, indexing it if needed."""
+        from . import SLOW_TOOLS, agent_tool_names, dispatch
+
+        allowed = agent_tool_names(self.agent_mode(), self.legacy_tools())
         if name not in allowed:
             return {"error": f"unknown tool: {name}", "available": sorted(allowed)}
         arguments = dict(arguments or {})
@@ -344,9 +360,26 @@ class Workspace:
         else:
             note = await self._refresh_if_stale(state)
 
-        result = dispatch(name, arguments, state.ready_service())
+        if name in SLOW_TOOLS:
+            ready = state.ready_service()
+
+            def run() -> Any:
+                # Its own connection: SQLite connections stay in their thread.
+                service = RepoInsightService(root)
+                service.client_name = ready.client_name
+                try:
+                    return dispatch(name, arguments, service)
+                finally:
+                    if service._store is not None:
+                        service._store.close()
+
+            result = await anyio.to_thread.run_sync(run)
+        else:
+            result = dispatch(name, arguments, state.ready_service())
         if note and isinstance(result, dict):
             result["index_note"] = note
+        elif note and isinstance(result, str):
+            result += f"\nnote: {note}"
         return result
 
     async def _refresh_if_stale(self, state: RepoState) -> Optional[str]:

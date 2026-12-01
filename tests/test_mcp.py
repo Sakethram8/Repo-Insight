@@ -154,20 +154,45 @@ class TestStdioServer:
             env=dict(os.environ),            # the SDK passes on only a few variables by default
         )
 
-        async def exchange() -> tuple[set[str], dict]:
+        async def exchange() -> tuple[set[str], str, dict]:
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    call = await session.call_tool("inspect_symbol", {"symbol_id": "app.auth.login"})
+                    hidden = await session.call_tool("get_source", {"fqn": "app.auth.login"})
+                    return ({t.name for t in tools.tools}, call.content[0].text,
+                            json.loads(hidden.content[0].text))
+
+        names, source, hidden = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
+        assert names == {"debug_context", "inspect_symbol"}
+        assert source.startswith("app.auth.login | function | app/auth.py:")   # plain text
+        assert "def login" in source
+        assert "unknown tool" in hidden["error"]       # 0.5's tools are not reachable by default
+
+    def test_legacy_tools_on_request(self, indexed, sample_repo):
+        import asyncio
+        import sys
+
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "repo_insight.mcp", "--repo", str(sample_repo), "--legacy-tools"],
+            env=dict(os.environ))
+
+        async def exchange():
             async with stdio_client(params) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = await session.list_tools()
                     call = await session.call_tool("get_source", {"fqn": "app.auth.login"})
-                    hidden = await session.call_tool("get_node", {"fqn": "app.auth.login"})
-                    return ({t.name for t in tools.tools}, json.loads(call.content[0].text),
-                            json.loads(hidden.content[0].text))
+                    return {t.name for t in tools.tools}, json.loads(call.content[0].text)
 
-        names, source, hidden = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
+        names, source = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
         assert names == {"search_code", "get_source", "walk", "who_calls", "start_here"}
         assert source["fqn"] == "app.auth.login"
-        assert "unknown tool" in hidden["error"]       # internal features are not reachable
 
     def test_a_fresh_repository_works_with_no_repo_setting_and_no_index(self, git_repo):
         """What a user-scope registration looks like: the agent starts the server in
@@ -191,14 +216,14 @@ class TestStdioServer:
                 async with ClientSession(read, write) as session:
                     init = await session.initialize()
                     tools = await session.list_tools()
-                    call = await session.call_tool("search_code", {"query": "authenticate"})
-                    missing = await session.call_tool("get_source", {"fqn": "no_such_thing"})
+                    call = await session.call_tool("debug_context", {"issue_text": "authenticate login"})
+                    missing = await session.call_tool("inspect_symbol", {"symbol_id": "no_such_thing"})
                     return init, tools, call, missing
 
         init, tools, call, missing = asyncio.run(asyncio.wait_for(exchange(), timeout=60))
-        assert missing.is_error and "not in the index" in missing.content[0].text
-        assert "search_code" in init.instructions
+        assert "not in the map" in missing.content[0].text
+        assert "debug_context" in init.instructions
         assert all("repo" in tool.input_schema["properties"] for tool in tools.tools)
         assert not call.is_error
-        assert json.loads(call.content[0].text)["results"][0]["fqn"] == "app.auth.login"
+        assert "app.auth.login" in call.content[0].text
         assert store_path(git_repo).exists()
