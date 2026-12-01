@@ -30,7 +30,7 @@ def inside(root: str | Path, relative: str | Path) -> Optional[Path]:
     return None
 
 
-__all__ = ["inside"]
+__all__ = ["inside", "launchable", "child_env", "is_secret_name"]
 
 
 def launchable(command: list[str], env: Optional[Mapping[str, str]] = None) -> list[str]:
@@ -41,3 +41,24 @@ def launchable(command: list[str], env: Optional[Mapping[str, str]] = None) -> l
         return command
     found = shutil.which(command[0], path=(env or os.environ).get("PATH"))
     return [found, *command[1:]] if found else command
+
+
+# Credentials a test command never needs to see. The command may be one an agent wrote
+# (trace_failing_test), and the server's environment holds the user's keys.
+_SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+_SECRET_PREFIXES = ("AWS_", "ANTHROPIC_", "OPENAI_", "GITHUB_", "GH_")
+_SECRET_NAMES = {"GOOGLE_API_KEY", "GEMINI_API_KEY",
+                 "REPO_INSIGHT_SUMMARY_KEY", "REPO_INSIGHT_EMBED_KEY"}
+
+
+def is_secret_name(name: str) -> bool:
+    upper = name.upper()
+    return (upper in _SECRET_NAMES or upper.endswith(_SECRET_SUFFIXES)
+            or upper.startswith(_SECRET_PREFIXES))
+
+
+def child_env(base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
+    """The environment for a user's test command: *base* (default os.environ) without
+    API keys, tokens, secrets, passwords or cloud credentials."""
+    return {k: v for k, v in (os.environ if base is None else base).items()
+            if not is_secret_name(k)}

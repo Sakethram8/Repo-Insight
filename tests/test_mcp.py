@@ -165,7 +165,7 @@ class TestStdioServer:
                             json.loads(hidden.content[0].text))
 
         names, source, hidden = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
-        assert names == {"debug_context", "inspect_symbol"}
+        assert names == {"debug_context", "trace_failing_test", "inspect_symbol"}
         assert source.startswith("app.auth.login | function | app/auth.py:")   # plain text
         assert "def login" in source
         assert "unknown tool" in hidden["error"]       # 0.5's tools are not reachable by default
@@ -221,9 +221,14 @@ class TestStdioServer:
                     return init, tools, call, missing
 
         init, tools, call, missing = asyncio.run(asyncio.wait_for(exchange(), timeout=60))
-        assert "not in the map" in missing.content[0].text
+        assert missing.content[0].text.startswith("error: 'no_such_thing' is not in the map")
+        assert missing.is_error
         assert "debug_context" in init.instructions
         assert all("repo" in tool.input_schema["properties"] for tool in tools.tools)
+        hints = {tool.name: tool.annotations for tool in tools.tools}
+        assert hints["trace_failing_test"].destructive_hint and not hints["trace_failing_test"].read_only_hint
+        assert hints["debug_context"].read_only_hint and not hints["debug_context"].destructive_hint
+        assert all(h is not None and h.open_world_hint is False for h in hints.values())
         assert not call.is_error
         assert "app.auth.login" in call.content[0].text
         assert store_path(git_repo).exists()

@@ -26,7 +26,7 @@ def service(tmp_path, monkeypatch):
 
 def test_the_tools_are_offered():
     names = {tool["name"] for tool in client_tool_definitions()}
-    assert names == {"debug_context", "inspect_symbol"}
+    assert names == {"debug_context", "trace_failing_test", "inspect_symbol"}
     legacy = {tool["name"] for tool in client_tool_definitions(legacy=True)}
     assert legacy == {"start_here", "search_code", "get_source", "walk", "who_calls"}
 

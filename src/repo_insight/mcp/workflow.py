@@ -1,14 +1,17 @@
 # mcp/workflow.py
-"""The two tools agents are offered: one call per question, plain text back.
+"""The three tools agents are offered: one call per question, plain text back.
 
-    debug_context   an issue (and, when there is one, the command that runs a failing test)
-                    → the likeliest functions, each with its evidence, one hop of callers
-                    and callees, and the test most about it
-    inspect_symbol  one function or class: its source, and on request its callers and tests
+    debug_context       an issue → the likeliest functions, each with its evidence, one
+                        hop of callers and callees, and the test most about it. Read-only.
+    trace_failing_test  the same, after running a failing test command with every test
+                        profiled. It runs a command, so it is a tool of its own: a host
+                        that approves tools by name never lets "always allow" on the
+                        read-only search approve running commands too.
+    inspect_symbol      one function or class: its source, and on request its callers and tests
 
-Why two: with five tools the descriptions cost ~2,000 tokens on every turn, agents chose
-plain search over locate, and never ran trace (bench runs, Nov 2026). Here the server
-decides: given a failing test it always traces; otherwise it locates.
+Why so few: with five tools the descriptions cost ~650 tokens on every turn (the
+original nineteen, ~2,000), agents chose plain search over locate, and never ran trace
+(bench runs, Nov 2026).
 
 Every suspect says how the map knows it:
     [runtime-trace]  it ran in a failing test
@@ -18,7 +21,7 @@ Every suspect says how the map knows it:
 from __future__ import annotations
 
 import shlex
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 from ..summarize.skeleton import extract_source
 from .reading import STRUCTURE_SOURCES, _node, _resolve, rank_issue
@@ -26,7 +29,7 @@ from .reading import STRUCTURE_SOURCES, _node, _resolve, rank_issue
 if TYPE_CHECKING:
     from .service import RepoInsightService
 
-TRACE_TIMEOUT = 600          # seconds a failing-test command may run
+TRACE_TIMEOUT = 120          # seconds a failing-test command may run
 NEIGHBOURS = 3               # callers and callees shown per suspect
 SOURCE_LINES = 400           # longer bodies are cut: inspect a method instead
 OUTPUT_LINES = 15            # lines of a failing command's output shown
@@ -84,37 +87,53 @@ def _evidence(node_id: str, sources: dict[str, set[str]], ran_failing: dict[str,
     return "inferred"
 
 
-def debug_context(service: "RepoInsightService", issue_text: str,
-                  failing_test_cmd: Optional[str] = None, max_results: int = 5) -> str:
-    max_results = max(1, min(int(max_results), 10))
+def _max_results(value) -> int:
+    return max(1, min(int(value), 10))
+
+
+def debug_context(service: "RepoInsightService", issue_text: str, max_results: int = 5) -> str:
+    """Where an issue's bug likely is, from the issue alone. Runs nothing."""
+    max_results = _max_results(max_results)
     ordered, sources, _ = rank_issue(service, issue_text, limit=max(max_results, 10))
-    lines: list[str] = []
-    ran_failing: dict[str, int] = {}
-    ranked = ordered
-    if failing_test_cmd:
-        from ..trace import trace
-        try:
-            command = shlex.split(failing_test_cmd)
-        except ValueError as exc:
-            return f"error: could not read failing_test_cmd: {exc}"
-        if not command:
-            return "error: failing_test_cmd is empty"
-        report = trace(service.store, command, cwd=service.repo_root, shown=max_results,
-                       text=ordered[:50], capture=True, timeout=TRACE_TIMEOUT)
-        service.invalidate()                     # trace stored what it ran
-        failing = report.failing
-        lines.append(f"trace: {report.tests} tests ran, {len(failing)} failed"
-                     + (": " + ", ".join(failing[:3]) + (" …" if len(failing) > 3 else "") if failing else ""))
-        lines += [f"note: {note}" for note in report.notes]
-        if report.output and (failing or not report.tests):
-            tail = [line for line in report.output.splitlines() if line.strip()][-OUTPUT_LINES:]
-            lines += ["output (last lines):"] + ["  " + line[:200] for line in tail]
-        if report.suspects:
-            ranked = [s.id for s in report.suspects]
-            ran_failing = {s.id: s.failing_ran for s in report.suspects}
+    return _suspects(service, [], ordered, sources, {}, max_results)
+
+
+def trace_failing_test(service: "RepoInsightService", issue_text: str, failing_test_cmd: str,
+                       max_results: int = 5) -> str:
+    """Run *failing_test_cmd* with every test profiled, then rank what the failing tests
+    ran together with the issue's words."""
+    from ..trace import trace
+    max_results = _max_results(max_results)
+    try:
+        command = shlex.split(failing_test_cmd or "")
+    except ValueError as exc:
+        return f"error: could not read failing_test_cmd: {exc}"
+    if not command:
+        return "error: failing_test_cmd is empty"
+    ordered, sources, _ = rank_issue(service, issue_text, limit=max(max_results, 10))
+    report = trace(service.store, command, cwd=service.repo_root, shown=max_results,
+                   text=ordered[:50], capture=True, timeout=TRACE_TIMEOUT)
+    service.invalidate()                         # trace stored what it ran
+    failing = report.failing
+    lines = [f"trace: {report.tests} tests ran, {len(failing)} failed"
+             + (": " + ", ".join(failing[:3]) + (" …" if len(failing) > 3 else "") if failing else "")]
+    lines += [f"note: {note}" for note in report.notes]
+    if report.output and (failing or not report.tests):
+        tail = [line for line in report.output.splitlines() if line.strip()][-OUTPUT_LINES:]
+        lines += ["output (last lines):"] + ["  " + line[:200] for line in tail]
+    ranked, ran_failing = ordered, {}
+    if report.suspects:
+        ranked = [s.id for s in report.suspects]
+        ran_failing = {s.id: s.failing_ran for s in report.suspects}
+    return _suspects(service, lines, ranked, sources, ran_failing, max_results)
+
+
+def _suspects(service: "RepoInsightService", lines: list[str], ranked: list[str],
+              sources: dict[str, set[str]], ran_failing: dict[str, int], max_results: int) -> str:
     ranked = [n for n in ranked if _node(service, n) is not None][:max_results]
     if not ranked:
-        lines.append("no suspects: try the words the code would use, or a failing test command")
+        lines.append("no suspects: try the words the code would use, or trace_failing_test "
+                     "with a failing test command")
         return "\n".join(lines)
 
     lines.append("# suspects: evidence | symbol | file:line | top test")
@@ -139,29 +158,37 @@ def inspect_symbol(service: "RepoInsightService", symbol_id: str, include_source
     node_id, error = _resolve(service, symbol_id)
     if error or node_id is None:
         did = (error or {}).get("did_you_mean")
-        return f"'{symbol_id}' is not in the map" + (f"; did you mean: {', '.join(did)}" if did else "")
+        return (f"error: '{symbol_id}' is not in the map; "
+                + (f"did you mean: {', '.join(did)}" if did else
+                   "call debug_context with words from the issue to find it"))
     node = _node(service, node_id)
     head = f"{node_id} | {node.kind} | " + (f"{node.file_path}:{node.start_line}-{node.end_line}"
                                            if node.file_path else "?")
     lines = [head]
     if node.summary:
         lines.append(node.summary[:200])
-    if include_callers and node.kind in ("function", "class"):
-        callers = _callers(service, node_id, 10)
-        lines.append("callers: " + (", ".join(callers) if callers else "none in the map"))
-    if include_tests and node.kind in ("function", "class"):
+    tracked = node.kind in ("function", "class")
+    untracked = f"only tracked for functions and classes (this is a {node.kind})"
+    if include_callers:
+        callers = _callers(service, node_id, 10) if tracked else None
+        lines.append("callers: " + (untracked if not tracked else
+                                    ", ".join(callers) if callers else "none in the map"))
+    if include_tests:
         tests = [_test_id(hit.node) for hit in service.graph.tests_reaching(node_id, limit=5)
-                 if hit.node is not None]
-        lines.append("tests: " + (", ".join(tests) if tests else "none reach it in the map"))
+                 if hit.node is not None] if tracked else None
+        lines.append("tests: " + (untracked if not tracked else
+                                  ", ".join(tests) if tests else "none reach it in the map"))
     if include_source:
-        source = extract_source(node, service.repo_root) if node.file_path else None
+        source = extract_source(node, service.repo_root, max_lines=SOURCE_LINES) \
+            if node.file_path else None
         if source is None:
             lines.append(f"(could not read {node.file_path})")
         else:
-            body = source.splitlines()
-            if len(body) > SOURCE_LINES:
-                lines += body[:SOURCE_LINES] + [f"… {len(body) - SOURCE_LINES} more lines; "
-                                                "inspect one of its methods"]
-            else:
-                lines += body
+            # Each line with its number in the file, so an edit can be anchored without
+            # reading the file again.
+            first = max(node.start_line or 1, 1)
+            lines += [f"{first + i}: {line}" for i, line in enumerate(source.splitlines())]
+            total = (node.end_line or first) - first + 1
+            if total > SOURCE_LINES:
+                lines.append(f"… {total - SOURCE_LINES} more lines; inspect one of its methods")
     return "\n".join(lines)

@@ -221,8 +221,8 @@ class TestServer:
     def test_default_mode_offers_neither(self, git_repo, tmp_path):
         tools, prompts, _, _ = self.exchange(git_repo, {"XDG_CONFIG_HOME": str(tmp_path / "cfg")})
         assert "summary_work" not in tools and "summarize_repo" not in prompts
-        assert "onboard" in prompts
-        assert tools == {"debug_context", "inspect_symbol"}
+        assert prompts == {}                 # no prompt names a tool the agent cannot call
+        assert tools == {"debug_context", "trace_failing_test", "inspect_symbol"}
 
     def test_agent_mode_offers_both_and_records_the_client(self, git_repo, tmp_path):
         set_value(project_config_path(git_repo), "summaries.mode", "agent")

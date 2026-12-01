@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -312,11 +313,16 @@ def _packages(command: list[str]) -> tuple[list[str], list[str]]:
 def run_go_tests(command: list[str], repo_root: Path, cwd: Optional[Path] = None,
                  timeout: Optional[float] = None) -> tuple[int, list[GoTest], str]:
     """Run *command* (`go test …`) for each test's outcome, then each test alone with
-    -coverprofile. Returns (exit code of the first run, tests, its output)."""
+    -coverprofile. Returns (exit code of the first run, tests, its output).
+
+    *timeout* bounds the whole run, not each `go test`: tests not reached by then are
+    left out."""
+    from ..paths import child_env
     go = shutil.which(command[0]) or command[0]
     cwd = Path(cwd or repo_root)
     patterns, flags = _packages(command)
-    env = {**os.environ, "GOFLAGS": os.environ.get("GOFLAGS", "")}
+    env = {**child_env(), "GOFLAGS": os.environ.get("GOFLAGS", "")}
+    deadline = None if timeout is None else time.monotonic() + timeout
     # No stdin: inside the MCP server it carries the protocol.
     first = subprocess.run([go, "test", "-json", "-count=1", *flags, *patterns], cwd=cwd, env=env,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
@@ -336,11 +342,17 @@ def run_go_tests(command: list[str], repo_root: Path, cwd: Optional[Path] = None
     tests = []
     with tempfile.TemporaryDirectory(prefix="ri-go-") as tmp:
         for i, ((package, name), failed) in enumerate(sorted(outcome.items())):
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                break
             profile = Path(tmp) / f"cover.{i}.out"
-            subprocess.run([go, "test", "-count=1", *flags, f"-run=^{re.escape(name)}$",
-                            f"-coverprofile={profile}", "-coverpkg=./...", package],
-                           cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           timeout=timeout, encoding="utf-8", errors="replace")
+            try:
+                subprocess.run([go, "test", "-count=1", *flags, f"-run=^{re.escape(name)}$",
+                                f"-coverprofile={profile}", "-coverpkg=./...", package],
+                               cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=left, encoding="utf-8", errors="replace")
+            except subprocess.TimeoutExpired:
+                break
             tests.append(GoTest(package, name, failed, _covered(profile, modules)))
     return first.returncode, tests, "".join(output) + first.stderr
 

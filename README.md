@@ -30,6 +30,16 @@ summaries are optional upgrades.
 
 ## Install
 
+Recommended: install it once as a global tool, so an MCP entry at user scope keeps
+working when a project's virtualenv changes or is deleted:
+
+```bash
+uv tool install repo-insight-mcp                    # or: pipx install repo-insight-mcp
+uv tool install "repo-insight-mcp[js,go]"           # + JavaScript / TypeScript and Go
+```
+
+Or into an environment of your own:
+
 ```bash
 pip install repo-insight-mcp            # core: index, graph, search, MCP, browser map
 pip install "repo-insight-mcp[js]"      # + JavaScript / TypeScript
@@ -57,7 +67,9 @@ repo-insight init
 One command: it builds the map, finds the coding agents on your machine (Claude
 Code, Codex, Cursor, VS Code, Gemini CLI, Windsurf) and offers to register with
 them, then asks who should write summaries — where the free answer, *nobody*, is
-the default. That's it; your agent can query the map.
+the default. That's it; your agent can query the map. (The api estimate is for this repository with
+the default model; a run estimated above `summaries.max_cost_usd`, $5 by default, is
+refused before anything is sent.)
 
 ```
 Repo-Insight · my-project
@@ -70,7 +82,7 @@ Repo-Insight · my-project
   Summaries (optional). 2871 things have no written summary; the map already
   has docstrings and generated outlines.
     off     keep those, write nothing                       free
-    api     a hosted model (claude-opus-5)                  about $6.10
+    api     a hosted model (claude-sonnet-5-5)              about $2.44
     local   a model on this machine                         free, slower
     agent   your coding agent writes them                   its tokens
   choose [off/api/local/agent [off]]
@@ -112,7 +124,8 @@ prompt. Neither the guide nor the tool descriptions tell the model which search 
 prefer; they say what each tool measurably does and leave the choice to the model.
 
 **After every edit, what depends on it (opt-in).** In five gpt-5-mini runs on hard
-Django tasks the model read files and patched them, and never asked `who_calls` first.
+Django tasks (0.5's tools) the model read files and patched them, and never asked the
+map what called a function before editing it.
 So the answer can come with the edit: `connect --with-hooks` (or `init --with-hooks`,
 remembered as `agents.hooks = true`) adds a hook (a plugin in
 `~/.config/opencode/plugin/` for OpenCode; a `PostToolUse` hook on Edit/Write for
@@ -159,22 +172,29 @@ JSON and TOML.
   server won't index or read a directory just because an agent asked.
 - **First use.** If there's no index yet, the first call builds it. Small
   repositories answer straight away; larger ones return
-  `"status": "indexing"` until the map is written (Django: about 15 s). Embeddings
+  `"status": "indexing"` until the map is written (Django: about 20 s). Embeddings
   (search by meaning) are opt-in: `repo-insight init --embed` or `index --embed`
   turns them on, and the server then keeps them current in the background. Without
   them, search uses names, words, string literals and the call graph.
 - **Staying current.** When files change, the map refreshes itself in the
   background.
 
-Two tools. Every tool's description is sent to the model on every turn: the five
+Three tools. Every tool's description is sent to the model on every turn: the five
 tools of 0.5 cost about 650 tokens of descriptions a turn (and the original nineteen
-about 2,000), and in the runs measured agents chose plain search over `locate` and
-never ran `trace`. So the server now does the deciding, and answers in plain text:
+about 2,000; these three, about 475), and in the runs measured agents chose plain
+search over `locate` and never ran `trace`. So the server now does the deciding, and
+answers in plain text:
 
-| Tool | Answers |
-|---|---|
-| `debug_context(issue_text, failing_test_cmd?, max_results?)` | where an issue's bug likely is. With `failing_test_cmd`, the server runs it with every test profiled (as `repo-insight trace`) and fuses what the failing tests ran with the issue text; without, it ranks from the issue (as `locate`). Each suspect has its evidence, one hop of callers and callees, and the test most about it |
-| `inspect_symbol(symbol_id, include_source?, include_callers?, include_tests?)` | one function or class: its source, and on request its callers and tests |
+| Tool | Answers | Runs anything? |
+|---|---|---|
+| `debug_context(issue_text, max_results?)` | where an issue's bug likely is, ranked from the issue (as `locate`). Each suspect has its evidence, one hop of callers and callees, and the test most about it | no: read-only |
+| `trace_failing_test(issue_text, failing_test_cmd, max_results?)` | the same, after running `failing_test_cmd` with every test profiled (as `repo-insight trace`) and fusing what the failing tests ran with the issue text | yes: your test command |
+| `inspect_symbol(symbol_id, include_source?, include_callers?, include_tests?)` | one function or class: its source with file line numbers, and on request its callers and tests | no: read-only |
+
+Running a command is a tool of its own because agents' hosts approve tools by name:
+"always allow" on the read-only search never approves running commands. Every tool
+carries MCP annotations (`readOnlyHint`, `destructiveHint`), and only
+`trace_failing_test` is marked as one that can change things.
 
 ```
 trace: 3 tests ran, 1 failed: tests/test_pricing.py::test_discount
@@ -199,10 +219,15 @@ evidence: runtime-trace = ran in a failing test; static-call = the issue names i
 (The failing test's output is shown when a test fails or none could run: the last
 15 lines, here shortened.)
 
-`failing_test_cmd` can be any pytest, unittest or `go test` command (Go is traced with
-per-test coverage). It runs a command on your machine, like the agent's own shell
-tool: approve the tool in your agent as you would its shell. It runs without a
-shell, gets no input, and is stopped after 10 minutes.
+`failing_test_cmd` can be a pytest, unittest or `go test` command (Go is traced with
+per-test coverage; JavaScript and TypeScript tests are not traced). Give it a test
+file or class that also holds passing tests (`pytest tests/test_pricing.py`), not a
+single `::test_y` node: the ranking works by contrasting what failing and passing
+tests ran. It runs a command on your machine, like the agent's own shell tool:
+approve `trace_failing_test` in your agent as you would its shell. The command is
+split with `shlex` and run without a shell (no `&&`, pipes, redirects, globs or
+`VAR=1` prefixes), gets no input, does not see API keys, tokens or other
+credentials from the server's environment, and is stopped after 120 seconds.
 
 The five tools of 0.5 (`search_code`, `get_source`, `walk`, `who_calls`,
 `start_here`) are still there with `repo-insight serve --legacy-tools` or
@@ -211,9 +236,8 @@ The five tools of 0.5 (`search_code`, `get_source`, `walk`, `who_calls`,
 Everything else the map knows (folders, data flow, the current diff's impact) is
 for people, in the CLI and the browser map.
 
-The server also offers an `onboard` prompt (a guided tour of the codebase from the
-map), and in `agent` summary mode two more tools and a `summarize_repo` prompt
-(see [Summaries](#summaries)).
+In `agent` summary mode the server also offers two more tools and a
+`summarize_repo` prompt (see [Summaries](#summaries)).
 
 ## What's in the graph
 
@@ -262,7 +286,7 @@ cannot tell you.
 `INITS` and `DISPATCHES` are derived from the whole map after every index, so a
 change to a base class in another file updates them. Looking for what depends on a
 function follows them, and references to it (`REFERS`: a callback, a registered
-view, shown as `inferred`); `walk` does not. On Django they give 75% of the
+view, shown as `inferred`); following what a function calls does not. On Django they give 75% of the
 functions the test suite runs a caller in the map without running anything (42%
 from calls alone). Seen running, judged where both ends ran: calls 84%, `INITS`
 78%, `DISPATCHES` 67%, references 23%, which is why the last two are labelled.
@@ -304,7 +328,7 @@ do, whatever API keys happen to be set.
 | Mode | Who writes them | Cost |
 |---|---|---|
 | `off` | nobody: docstrings and generated outlines only | free |
-| `api` | a hosted model: Anthropic (default `claude-opus-5`), OpenAI, or any OpenAI-compatible service | estimated before it runs, capped |
+| `api` | a hosted model: Anthropic (default `claude-sonnet-5-5`), OpenAI, or any OpenAI-compatible service | estimated before it runs, capped |
 | `local` | a model server on this machine: Ollama, LM Studio, llama.cpp, vLLM | nothing leaves the machine |
 | `agent` | your coding agent, through the MCP server | the agent's tokens |
 
@@ -312,7 +336,7 @@ do, whatever API keys happen to be set.
 repo-insight summarize .                                   # shows what each level would cost; sends nothing
 repo-insight summarize . --mode api --dry-run              # the estimate for the default model
 repo-insight summarize . --mode api                        # run it (refused if over the cost cap)
-repo-insight summarize . --mode api --model claude-haiku-4-5 --levels symbols
+repo-insight summarize . --mode api --model claude-haiku-5-5 --levels symbols
 repo-insight config set summaries.mode api                 # remember the choice for this repo
 ```
 
@@ -334,8 +358,8 @@ The estimate is printed before any request. `summaries.max_cost_usd` (default 5,
 or `--max-cost`) refuses a run estimated above it and stops one whose measured
 spend passes it. Estimates don't include thinking tokens.
 
-With Anthropic, `claude-opus-5` runs at low effort with server-side refusal
-fallbacks; bad credentials or an unknown model stop the run at the first
+With Anthropic, `claude-sonnet-5-5` runs at low effort with server-side refusal
+fallbacks (pass `--model claude-opus-5-5` for the stronger model, at twice the price); bad credentials or an unknown model stop the run at the first
 request. OpenAI needs `--provider openai --model <id>` and `OPENAI_API_KEY`.
 
 **A model on your own machine.** `--mode local` looks at what the machine has
@@ -391,9 +415,6 @@ to use the `summary_work` and `submit_summaries` tools. Work goes bottom-up
 never write the same summary, and a summary of code that changed in the meantime
 is refused. A session stops after `summaries.max_agent_nodes_per_session` (300).
 The summary tools only appear in agent mode, so they cost other users nothing.
-
-Agents can also write back what they learnt at any time with the `store_summary`
-tool, and every later session gets it for free.
 
 ## Search
 
@@ -456,18 +477,20 @@ repo-insight observe -- go test ./...              # Go: each test alone, with -
 ```
 
 Each test is run on its own with `-coverprofile`, and every function its covered blocks
-fall in is stored as reached by that test. That is what `test --diff`, `who_calls`'s
-test ranking and `trace` need, though it records test → function, not each call inside.
+fall in is stored as reached by that test. That is what `test --diff`, the test ranking
+and `trace` need, though it records test → function, not each call inside.
 Running every test separately costs one `go test` per test: about half a second each
-on the fixture with Go's build cache warm, so on a large module record a package at a
-time (`observe -- go test ./internal/store`).
+on the fixture with Go's build cache warm. Each `observe` run replaces everything the
+previous one recorded, so name every package you want recorded in one invocation
+(`observe -- go test ./internal/store ./internal/service`); recording one package per
+run keeps only the last.
 
 TypeScript is recorded on its `.ts` lines however it runs: compiled by `tsc`, loaded
 by `tsx` or `ts-node`, or with Node's own type stripping. The recorder turns on
 `--enable-source-maps` and asks Node for each sampled function's source map; a
 compiled file whose map Node did not load is mapped from its `.map` file or inline
 map. An unnamed callback in a test file (`test("…", () => …)`) counts as that test
-file, so `test --diff` and `who_calls` see which test files reach a function.
+file, so `test --diff` and the test ranking see which test files reach a function.
 
 Node's profile is sampled, so a call shorter than the interval can be missed; what is
 recorded did run. Tests that finish in microseconds may record little. Node support is
@@ -478,7 +501,7 @@ Every link an agent sees says how the map knows it: from the code, `observed`, o
 `inferred` (a guess from an attribute's name, right about 84% of the time on Django).
 
 On Django, after one `observe` of the test suite, functions that ran but had no
-known caller fell from 57% to 5%. `who_calls` ranks tests by walking upward from the
+known caller fell from 57% to 5%. The test ranking (`inspect_symbol`'s tests, `test --diff`) walks upward from the
 function and splitting weight evenly among each node's callers, so a test that
 exercises the function directly outranks one that reaches it through a hundred
 others. Test classes are ranked by what all their tests collect, and one whose
@@ -529,7 +552,7 @@ python -m pytest $(repo-insight test --diff)
 It reads the diff's hunks (untracked files count whole), finds the definitions
 that hold the changed lines, and walks up to `--depth` callers (default 2), using
 calls seen running when `observe` has recorded them. The tests most about each
-changed function come first (the ranking `who_calls` uses), then every other test
+changed function come first (the test ranking above), then every other test
 that reaches it, nearest first. A change outside any function, such as an import or
 a constant, selects the test modules importing that module; an edited test selects
 itself; a file that is not code selects nothing. The map is brought up to date
@@ -544,22 +567,43 @@ deeper than `--depth` hops is not followed. `--run` runs Python tests (pytest, o
 
 ## Measured with a coding agent
 
-Five hard Django tasks from SWE-bench Verified, solved by gpt-5-mini in OpenCode,
-with and without Repo-Insight. The harness keeps the comparison fair: OpenCode's
-system prompt is replaced by a neutral one, and the sentences in its tool
-descriptions that steer the model toward grep are removed, so nothing tells the
-model which search to use. Each patch was checked with the task's hidden tests.
+**The current tools have not been measured with an agent yet.** Both runs below used
+tool sets from before 0.7; `debug_context`, `trace_failing_test` and `inspect_symbol`
+have not yet been benchmarked end to end with a coding agent. What measures the current
+engine is deterministic and needs no model: the 202 Django tasks of
+[trace + locate](#where-is-the-bug-tests-that-ran-and-the-issues-words), the 204 tasks of
+test ranking under [What runs](#what-runs-not-only-what-is-written), and the index size
+and tool latency on six real repositories in
+[`benchmarks/results/2026-09-18-linux-py314.md`](benchmarks/results/2026-09-18-linux-py314.md).
 
-| | without | with Repo-Insight |
+**gpt-5-mini in OpenCode, 0.5's five tools.** Five hard Django tasks from SWE-bench
+Verified, with and without Repo-Insight, using the five tools of 0.5 (`search_code`,
+`get_source`, `walk`, `who_calls`, `start_here`; about 650 tokens of descriptions on
+every turn). The harness keeps the comparison fair: OpenCode's system prompt is
+replaced by a neutral one, and the sentences in its tool descriptions that steer the
+model toward grep are removed, so nothing tells the model which search to use. Each
+patch was checked with the task's hidden tests.
+
+| | without | with Repo-Insight (0.5 tools) |
 |---|---|---|
 | Tasks solved | 4/5 | 4/5 |
 | Tokens | 1.76M | 1.40M |
 | Wall time | 1,452 s | 812 s |
 
-The same task failed in both arms. On one task the map arm used 73k tokens and 78 s
-against 692k and 423 s. What it did not show: an accuracy gain. Five tasks are too
-few to claim one either way. The model chose Repo-Insight on its own (16 calls), but
-mostly to look things up by name, and it never asked `who_calls` before editing.
+One task accounts for all of the token saving: there the map arm used 73k tokens and
+78 s against 692k and 423 s. Across the other four tasks together, the map arm used
+**259k more** tokens. The same task failed in both arms. No accuracy gain either, and
+five tasks are too few to claim one either way. The model chose Repo-Insight on its own
+(16 calls), but mostly to look things up by name.
+
+**Claude Code, an earlier tool set.** Ten Django localisation tasks, Claude Code with
+`claude-opus-5`, one run per task in each arm, $3.41 in all
+([`benchmarks/results/2026-10-11-shakedown-1.md`](benchmarks/results/2026-10-11-shakedown-1.md)).
+The agent called the map in only 6 of 10 runs (`search_code`, `get_source`, `get_node`,
+`browse`). With the map it named a file the fix changed on 10 of 10 tasks against 9 of
+10 (+10 points, 95% interval 0 to +30), and per run read 14.7k more tokens, cost $0.037
+more and took 7.6 s longer; none of these differences is significant at ten tasks. It
+needed more tool calls before a changed file was shown (+0.5, interval +0.2 to +0.8).
 
 ## The browser map
 
@@ -671,7 +715,7 @@ mode = "api"               # off | api | local | agent
 max_cost_usd = 5.0
 [summaries.api]
 provider = "anthropic"     # anthropic | openai | openai-compatible
-model = "claude-opus-5"
+model = "claude-sonnet-5-5"
 [summaries.local]
 url = "http://localhost:11434/v1"
 model = "qwen2.5-coder"
@@ -715,7 +759,7 @@ model = "qwen2.5-coder"
 ## Development
 
 ```bash
-pytest                      # 924 tests, ~50s, no network, never spends money
+pytest                      # about 1,000 tests, ~50s, no network, never spends money
 pytest -m scale             # timing and memory budgets on generated repositories
 pytest -m slow              # a real local model run (needs Ollama or llama.cpp)
 pytest -m llm               # a real hosted-API run (needs credentials, costs cents)

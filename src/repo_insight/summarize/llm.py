@@ -2,7 +2,7 @@
 """LLM backends for writing node, edge and roll-up summaries.
 
   anthropic          the Anthropic SDK with structured JSON output; default
-                     claude-opus-5 at low effort
+                     claude-sonnet-5-5 at low effort
   openai             OpenAI's hosted API with JSON-schema structured output;
                      the model must be named, there is no default
   openai-compatible  any /v1/chat/completions endpoint: Ollama, LM Studio,
@@ -26,21 +26,25 @@ from typing import Any, Optional, Protocol
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ANTHROPIC_MODEL = "claude-opus-5"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
 OPENAI_URL = "https://api.openai.com/v1"
 
 # USD per million tokens (input, output), for the estimate printed before a run
 # and the running tally checked against the cost cap. Unknown models report no
 # price. Thinking tokens are billed as output and are not in the estimate.
 PRICING: dict[str, tuple[float, float]] = {
+    "claude-fable-5-2": (8.0, 40.0),
     "claude-fable-5-1": (10.0, 50.0),
     "claude-fable-5": (10.0, 50.0),
+    "claude-opus-5-5": (4.0, 20.0),
     "claude-opus-5": (5.0, 25.0),
     "claude-opus-4-8": (5.0, 25.0),
     "claude-opus-4-7": (5.0, 25.0),
     "claude-opus-4-6": (5.0, 25.0),
+    "claude-sonnet-5-5": (2.0, 10.0),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-sonnet-4-6": (3.0, 15.0),
+    "claude-haiku-5-5": (0.10, 0.50),
     "claude-haiku-4-5": (1.0, 5.0),
 }
 
@@ -48,7 +52,8 @@ PRICING: dict[str, tuple[float, float]] = {
 _NO_EFFORT = ("claude-haiku-4-5", "claude-sonnet-4-5")
 # Models whose safety classifiers can decline a request; `fallbacks: "default"`
 # re-runs a declined batch on Anthropic's recommended fallback model server-side.
-_FALLBACK_MODELS = ("claude-opus-5", "claude-fable-5", "claude-fable-5-1")
+_FALLBACK_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5",
+                    "claude-fable-5-1", "claude-fable-5-2")
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
@@ -106,7 +111,7 @@ class AnthropicBackend:
 
     Effort is low where the model accepts it: a one-line description of a code
     skeleton is simple, high-volume work. Thinking stays at the model's default
-    (adaptive on Opus 5); max_tokens leaves room for it, since thinking counts
+    (adaptive on current models); max_tokens leaves room for it, since thinking counts
     against the cap and a cut-off response is unparseable JSON.
     """
 

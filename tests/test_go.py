@@ -1,11 +1,14 @@
 """Phase 4 of 0.7: Go. The static map (packages through go.mod, receiver methods across
 files, interfaces satisfied by method set) and calls seen running through per-test
-coverage, used by observe, trace / debug_context and test --diff."""
+coverage, used by observe, trace / trace_failing_test and test --diff."""
 from __future__ import annotations
 
+import json
+import os
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -211,11 +214,11 @@ def test_init_observe_debug_context_and_test_diff_on_a_go_module(go_app, monkeyp
     assert set(selected) == {"./internal/store:TestSaveThenFind", "./internal/service:TestPromote"}, selected
     assert main(["-C", str(go_app), "test", "--diff", "--run"]) == 1        # the bug fails them
 
-    # debug_context traces the failing command: what only the failing tests ran comes first
+    # trace_failing_test traces the failing command: what only the failing tests ran comes first
     service = RepoInsightService(go_app)
     try:
-        text = dispatch("debug_context", {"issue_text": "a saved user cannot be found again",
-                                          "failing_test_cmd": "go test ./internal/..."}, service)
+        text = dispatch("trace_failing_test", {"issue_text": "a saved user cannot be found again",
+                                               "failing_test_cmd": "go test ./internal/..."}, service)
     finally:
         service.store.close()
     assert text.startswith("trace: 4 tests ran, 2 failed"), text
@@ -245,3 +248,28 @@ def test_an_incremental_index_matches_a_fresh_one_when_an_interface_grows(tmp_pa
                 "SELECT src, kind, dst FROM edges")})
     assert snapshots[0] == snapshots[1]
     assert ("internal.store.memory.MemRepo", "INHERITS", "internal.store.repo.Repo") not in snapshots[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a shell-script stand-in for go")
+def test_go_runs_share_one_deadline_and_get_no_secrets(tmp_path, monkeypatch):
+    """Each test's coverage run used to get the whole timeout; and no key reaches go."""
+    import time
+
+    from repo_insight.languages.go import run_go_tests
+    seen = tmp_path / "env.txt"
+    fake = tmp_path / "bin" / "go"
+    fake.parent.mkdir()
+    events = "\n".join(json.dumps({"Action": "pass", "Package": "m/p", "Test": f"Test{i}"})
+                       for i in range(5))
+    fake.write_text("#!/bin/sh\n"
+                    f"env > {seen}\n"
+                    'case "$*" in *-json*) cat <<"EOF2"\n' + events + "\nEOF2\n;;\n"
+                    "*) sleep 1;; esac\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GITHUB_TOKEN", "leak")
+    began = time.monotonic()
+    _, tests, _ = run_go_tests(["go", "test", "./..."], tmp_path, timeout=1.5)
+    assert time.monotonic() - began < 4                   # not 5 tests x 1.5 s
+    assert 1 <= len(tests) < 5
+    assert "GITHUB_TOKEN" not in seen.read_text(encoding="utf-8")

@@ -47,7 +47,7 @@ class TestModes:
         set_value(project_config_path(tmp_path), "summaries.mode", "api")
         settings = load_settings(tmp_path, environ={"XDG_CONFIG_HOME": str(tmp_path / "cfg")})
         backend, _ = build_backend(settings)
-        assert isinstance(backend, AnthropicBackend) and backend.model == "claude-opus-5"
+        assert isinstance(backend, AnthropicBackend) and backend.model == "claude-sonnet-5-5"
         assert backend.effort == "low" and backend.fallbacks
 
     def test_flags_beat_config(self, tmp_path):
@@ -543,7 +543,7 @@ class TestCli:
     def test_dry_run_lists_each_level_with_a_price(self, repo, capsys):
         assert main(["summarize", str(repo), "--mode", "api", "--dry-run"]) == 0
         out = capsys.readouterr().out
-        assert "claude-opus-5" in out and "about $" in out and "dry run" in out
+        assert "claude-sonnet-5-5" in out and "about $" in out and "dry run" in out
 
     def test_an_estimate_over_the_cap_is_refused(self, repo, capsys, scripted):
         assert main(["summarize", str(repo), "--mode", "api", "--max-cost", "0.000001"]) == 1

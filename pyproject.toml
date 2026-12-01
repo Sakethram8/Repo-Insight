@@ -66,13 +66,15 @@ all = ["repo-insight-mcp[js,go,embed,llm,local]"]
 repo-insight = "repo_insight.cli:main"
 
 [project.urls]
+Homepage = "https://github.com/Sakethram8/Repo-Insight"
 Repository = "https://github.com/Sakethram8/Repo-Insight"
+Issues = "https://github.com/Sakethram8/Repo-Insight/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-repo_insight = ["store/*.sql", "viewer/*.html", "viewer/*.js", "viewer/*.css"]
+repo_insight = ["store/*.sql", "viewer/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -24,6 +24,7 @@ from .parse import iter_source_files
 from .search import Searcher, embeddings_wanted, truthy
 from .store import GraphStore, StoreError, store_path
 from .summarize import LEVELS, estimate_plan
+from .summarize.llm import DEFAULT_ANTHROPIC_MODEL
 from .summarize.modes import MODES, build_backend, load_settings
 
 
@@ -131,7 +132,7 @@ def _choose_summaries(root: Path, store: GraphStore, wanted: Optional[str],
     settings = load_settings(root)
     if wanted is None and settings.mode is not None and not interactive:
         return
-    plan = estimate_plan(store, root, model or "claude-opus-5", levels=LEVELS)
+    plan = estimate_plan(store, root, model or DEFAULT_ANTHROPIC_MODEL, levels=LEVELS)
     pending = plan["items"]
     if not pending:
         return
@@ -147,7 +148,8 @@ def _choose_summaries(root: Path, store: GraphStore, wanted: Optional[str],
         out(f"\n  Summaries (optional). {pending} things have no written summary; the map "
             "already has docstrings and generated outlines.")
         out(f"    off     keep those, write nothing                       free")
-        out(f"    api     a hosted model (claude-opus-5)                  about ${cost:.2f}")
+        out(f"    api     a hosted model ({model or DEFAULT_ANTHROPIC_MODEL})".ljust(60)
+            + f"about ${cost:.2f}")
         out(f"    local   a model on this machine                         free, slower")
         out(f"    agent   your coding agent writes them"
             + ("                  its tokens" if registered else " (register one first)"))

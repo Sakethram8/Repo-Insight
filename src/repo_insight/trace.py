@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Optional
 
 from .languages.base import repo_relative
-from .paths import launchable
+from .paths import child_env, launchable
 from .store import GraphStore
 
 RRF_K = 60
@@ -195,7 +195,7 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
         (hook / "ri_trace_state.py").write_text(_STATE, encoding="utf-8")
         (hook / "sitecustomize.py").write_text(_SITECUSTOMIZE, encoding="utf-8")
         (hook / "ri_trace_pytest.py").write_text(_PYTEST_PLUGIN, encoding="utf-8")
-        env = dict(os.environ)
+        env = child_env()
         env["PYTHONPATH"] = os.pathsep.join([str(hook)] + [p for p in [env.get("PYTHONPATH")] if p])
         env["PYTEST_PLUGINS"] = ",".join([p for p in [env.get("PYTEST_PLUGINS")] if p] + ["ri_trace_pytest"])
         env["REPO_INSIGHT_TRACE_DIR"] = str(out)
