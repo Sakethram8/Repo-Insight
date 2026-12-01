@@ -26,5 +26,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - run: pip install -e '.[js,dev]'
+      - run: pip install -e '.[js,go,llm,dev]'
+      # The TypeScript fixture's pinned dev dependencies (typescript, tsx), for the test
+      # that records Node running TypeScript. Runners come with node and go.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: tests/fixtures/ts_app
       - run: pytest -q

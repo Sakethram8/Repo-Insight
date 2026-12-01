@@ -146,6 +146,7 @@ class TestDoctor:
         assert not check.ok and "/gone/python is missing" in check.detail
 
     def test_api_mode_without_credentials_is_flagged(self, sample_repo, home):
+        pytest.importorskip("anthropic", reason="the credentials check runs once the SDK is installed")
         run_init(sample_repo, yes=True, agents="", summaries="api", say=lambda message: None)
         check = self.titles(sample_repo)["summaries"]
         assert not check.ok and "credentials" in check.detail

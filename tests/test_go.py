@@ -17,6 +17,12 @@ from repo_insight.parse import parse_source
 from repo_insight.store import GraphStore
 
 FIXTURE = Path(__file__).parent / "fixtures" / "go_app"
+try:
+    import tree_sitter_go  # noqa: F401  (the optional `go` extra)
+    HAS_GRAMMAR = True
+except ImportError:
+    HAS_GRAMMAR = False
+pytestmark = pytest.mark.skipif(not HAS_GRAMMAR, reason="needs tree-sitter-go: pip install '.[go]'")
 needs_go = pytest.mark.skipif(shutil.which("go") is None, reason="needs the go toolchain on PATH")
 
 # -- reading Go -----------------------------------------------------------------------

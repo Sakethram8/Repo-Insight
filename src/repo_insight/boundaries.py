@@ -150,16 +150,33 @@ def _entry_from_decorator(text: str, imports: set[str] = frozenset()) -> Optiona
     return None
 
 
+def _read_toml(path: Path) -> dict:
+    """A TOML file as plain data: tomllib on Python 3.11+, tomlkit (a dependency) before.
+    On 3.10 this silently read nothing, and every console script went unseen."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        import tomllib
+        return tomllib.loads(text)
+    except ImportError:
+        pass
+    except ValueError:
+        return {}
+    try:
+        import tomlkit
+        return tomlkit.parse(text).unwrap()
+    except Exception:              # tomlkit's parse errors share no base class worth naming
+        return {}
+
+
 def _script_specs(repo_root: Path) -> list[tuple[str, str, str]]:
     """(script name, "module:attr", source file) from packaging metadata."""
     specs: list[tuple[str, str, str]] = []
     pyproject = repo_root / "pyproject.toml"
     if pyproject.is_file():
-        try:
-            import tomllib
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        except (ImportError, ValueError, OSError):
-            data = {}
+        data = _read_toml(pyproject)
         project = data.get("project", {})
         for table in ("scripts", "gui-scripts"):
             for name, spec in (project.get(table) or {}).items():

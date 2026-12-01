@@ -18,6 +18,13 @@ from repo_insight.indexer import index_repository
 from repo_insight.store import GraphStore
 from repo_insight.summarize import LOWCONF, estimate_plan, summarize_repository
 from repo_insight.summarize.llm import AnthropicBackend, BackendError, OpenAICompatibleBackend, Usage
+
+try:
+    import anthropic  # noqa: F401  (the optional `llm` extra)
+    HAS_ANTHROPIC = True
+except ImportError:
+    HAS_ANTHROPIC = False
+needs_anthropic = pytest.mark.skipif(not HAS_ANTHROPIC, reason="needs the anthropic SDK: pip install '.[llm]'")
 from repo_insight.summarize.modes import build_backend, load_settings
 from repo_insight.summarize.quality import check_flow, check_summary
 
@@ -34,6 +41,7 @@ class TestModes:
         backend, reason = build_backend(settings)
         assert settings.mode is None and backend is None and reason == "no summary mode chosen"
 
+    @needs_anthropic
     def test_config_chooses_api_with_the_default_anthropic_model(self, tmp_path, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
         set_value(project_config_path(tmp_path), "summaries.mode", "api")
@@ -79,6 +87,7 @@ class TestModes:
         backend, reason = build_backend(settings)
         assert backend is None and needs in reason
 
+    @needs_anthropic
     def test_missing_anthropic_credentials_are_caught_before_any_request(self, tmp_path, monkeypatch):
         for variable in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
             monkeypatch.delenv(variable, raising=False)
@@ -144,6 +153,7 @@ def api_error(cls, status):
     return cls("nope", response=response, body=None)
 
 
+@needs_anthropic
 class TestAnthropicBackend:
     def test_opus_5_gets_low_effort_structured_output_and_fallbacks(self, monkeypatch):
         backend, messages = anthropic_backend("claude-opus-5", monkeypatch)
