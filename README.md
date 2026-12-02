@@ -67,9 +67,9 @@ repo-insight init
 One command: it builds the map, finds the coding agents on your machine (Claude
 Code, Codex, Cursor, VS Code, Gemini CLI, Windsurf) and offers to register with
 them, then asks who should write summaries — where the free answer, *nobody*, is
-the default. That's it; your agent can query the map. (The api estimate is for this repository with
-the default model; a run estimated above `summaries.max_cost_usd`, $5 by default, is
-refused before anything is sent.)
+the default. That's it; your agent can query the map. (The api estimate is for this
+repository with the default model; a run estimated above `summaries.max_cost_usd`, $5
+by default, is refused before anything is sent.)
 
 ```
 Repo-Insight · my-project
@@ -601,9 +601,11 @@ five tasks are too few to claim one either way. The model chose Repo-Insight on 
 ([`benchmarks/results/2026-10-11-shakedown-1.md`](benchmarks/results/2026-10-11-shakedown-1.md)).
 The agent called the map in only 6 of 10 runs (`search_code`, `get_source`, `get_node`,
 `browse`). With the map it named a file the fix changed on 10 of 10 tasks against 9 of
-10 (+10 points, 95% interval 0 to +30), and per run read 14.7k more tokens, cost $0.037
-more and took 7.6 s longer; none of these differences is significant at ten tasks. It
-needed more tool calls before a changed file was shown (+0.5, interval +0.2 to +0.8).
+10: +10 points, but the 95% interval (0 to +30) includes zero, so this is **not a
+significant** accuracy gain. Per run it read 14.7k more tokens, cost $0.037 more and took
+7.6 s longer; those differences are not significant either. The one significant result
+is against the map: it needed more tool calls before a changed file was shown (+0.5,
+interval +0.2 to +0.8).
 
 ## The browser map
 

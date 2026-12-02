@@ -33,6 +33,7 @@ STORE_DIRNAME = ".repo-insight"      # the repository's own settings folder (con
 DB_FILENAME = "graph.db"
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+BUSY_TIMEOUT_MS = 30_000     # how long a connection waits for another's write lock
 
 _NODE_JSON_FIELDS = ("params", "decorators", "raises", "bases")
 
@@ -100,7 +101,11 @@ class GraphStore:
             raise StoreError("a map belongs to a repository: open it with GraphStore.open(repo_root)")
         self.repo_root = Path(repo_root).resolve()
         _private_file(self.db_path, self.repo_root)
-        self.conn = sqlite3.connect(str(self.db_path))
+        # Several connections write one map (the server's, an index run's, a traced
+        # test's): wait up to BUSY_TIMEOUT_MS for a lock instead of failing at once.
+        # WAL, so readers never wait on a writer, is set by the schema script on every open.
+        self.conn = sqlite3.connect(str(self.db_path), timeout=BUSY_TIMEOUT_MS / 1000)
+        self.conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("ri_words", 1, identifier_words, deterministic=True)
         self._search_pending: Optional[set[str]] = None   # see defer_search_rows
@@ -116,6 +121,9 @@ class GraphStore:
             self._check_version()
             self.conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
         self._note_location()
+        # A new map's version is written in an open transaction; left open, it would
+        # hold the write lock against every other connection until this one commits.
+        self.conn.commit()
 
     # -- lifecycle ----------------------------------------------------------
 

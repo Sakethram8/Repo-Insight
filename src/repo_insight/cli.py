@@ -247,7 +247,7 @@ def _run_summarize(store: GraphStore, root: Path, args: argparse.Namespace) -> i
         if settings.mode is None:
             print(yellow("  no summary mode chosen, so nothing was sent."))
             print(dim("    --mode api     a hosted model (default provider anthropic, model "
-                      f"{DEFAULT_ANTHROPIC_MODEL}; e.g. --model claude-haiku-4-5)"))
+                      f"{DEFAULT_ANTHROPIC_MODEL}; e.g. --model claude-haiku-5-5)"))
             print(dim("    --mode local   a model server on this machine (summaries.local.url)"))
             print(dim("    --mode off     docstrings and generated outlines only"))
             print(dim("    save a choice: repo-insight config set summaries.mode api"))

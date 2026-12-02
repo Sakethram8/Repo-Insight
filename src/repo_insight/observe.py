@@ -30,7 +30,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .paths import child_env, launchable
+from .paths import launchable
 from .store import GraphStore
 
 @dataclass
@@ -56,7 +56,7 @@ def observe(store: GraphStore, command: list[str], cwd: str | Path | None = None
         hook_dir, out_dir = Path(tmp) / "hook", Path(tmp) / "out"
         hook_dir.mkdir()
         out_dir.mkdir()
-        env = child_env()
+        env = dict(os.environ)
         for recorder in recorders:
             recorder.prepare(hook_dir, out_dir, env)
         returncode = subprocess.call(launchable(command, env), cwd=cwd, env=env)

@@ -243,15 +243,18 @@ def test_a_traced_command_cannot_read_the_servers_keys(shop, monkeypatch, tmp_pa
     assert env["REPO_INSIGHT_HARMLESS"] == "kept"
 
 
-def test_observe_strips_secrets_too(shop, monkeypatch, tmp_path):
+def test_commands_the_user_runs_keep_their_environment(shop, monkeypatch, tmp_path):
+    """CLI observe and trace: the user's own suites may need their credentials."""
     from repo_insight.observe import observe
+    from repo_insight.trace import trace
     root, service = shop
-    monkeypatch.setenv("OPENAI_API_KEY", "leak")
-    seen = tmp_path / "observed.json"
-    script = f"import json, os; json.dump(sorted(os.environ), open({str(seen)!r}, 'w'))"
-    observe(service.store, [sys.executable, "-c", script], cwd=root)
-    names = json.loads(seen.read_text(encoding="utf-8"))
-    assert "OPENAI_API_KEY" not in names and "PATH" in names
+    monkeypatch.setenv("AWS_PROFILE", "sandbox")
+    for name, run in (("observe", lambda cmd: observe(service.store, cmd, cwd=root)),
+                      ("trace", lambda cmd: trace(service.store, cmd, cwd=root))):
+        seen = tmp_path / f"{name}.json"
+        script = f"import json, os; json.dump(sorted(os.environ), open({str(seen)!r}, 'w'))"
+        run([sys.executable, "-c", script])
+        assert "AWS_PROFILE" in json.loads(seen.read_text(encoding="utf-8")), name
 
 
 # -- embeddings and hooks are opt-in ------------------------------------------------

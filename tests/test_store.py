@@ -211,3 +211,40 @@ def test_a_v12_map_moves_its_edges_into_key_order(tmp_path):
     assert after == before and before
     assert "WITHOUT ROWID" in sql
     assert not {"idx_edges_src", "idx_edges_file"} & indexes
+
+
+def test_every_connection_uses_wal_and_waits_for_locks(tmp_path):
+    """Two writers on one map (the server and a traced test) wait rather than fail."""
+    import sqlite3
+    import threading
+    first = GraphStore.open(tmp_path)
+    second = GraphStore.open_existing(tmp_path)
+    try:
+        for store in (first, second):
+            assert store.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert store.conn.execute("PRAGMA busy_timeout").fetchone()[0] >= 15000
+            assert not store.conn.in_transaction             # opening holds no write lock
+        held, release = threading.Event(), threading.Event()
+
+        def hold_the_write_lock():                           # its own connection, own thread
+            conn = sqlite3.connect(str(first.db_path))
+            conn.execute("BEGIN IMMEDIATE")
+            held.set()
+            release.wait(5)
+            conn.commit()
+            conn.close()
+
+        holder = threading.Thread(target=hold_the_write_lock)
+        holder.start()
+        assert held.wait(5)
+        threading.Timer(0.3, release.set).start()
+        try:
+            second.set_meta("waited", "1")                   # blocks until the holder commits
+            second.commit()
+        except sqlite3.OperationalError as exc:              # "database is locked"
+            pytest.fail(f"a second writer failed instead of waiting: {exc}")
+        holder.join(5)
+        assert first.get_meta("waited") == "1"
+    finally:
+        first.close()
+        second.close()

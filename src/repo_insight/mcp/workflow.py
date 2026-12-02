@@ -102,6 +102,7 @@ def trace_failing_test(service: "RepoInsightService", issue_text: str, failing_t
                        max_results: int = 5) -> str:
     """Run *failing_test_cmd* with every test profiled, then rank what the failing tests
     ran together with the issue's words."""
+    from ..paths import child_env
     from ..trace import trace
     max_results = _max_results(max_results)
     try:
@@ -111,8 +112,13 @@ def trace_failing_test(service: "RepoInsightService", issue_text: str, failing_t
     if not command:
         return "error: failing_test_cmd is empty"
     ordered, sources, _ = rank_issue(service, issue_text, limit=max(max_results, 10))
+    # The command came from an agent: it starts without the server's keys and tokens.
     report = trace(service.store, command, cwd=service.repo_root, shown=max_results,
-                   text=ordered[:50], capture=True, timeout=TRACE_TIMEOUT)
+                   text=ordered[:50], capture=True, timeout=TRACE_TIMEOUT, env=child_env())
+    # TODO(#4): this is the worker thread's own service (workspace.py SLOW_TOOLS), so
+    # the event-loop service's caches are not dropped. Harmless while trace writes only
+    # meta keys; if trace ever stores graph or observed-call data, invalidate the main
+    # service too (e.g. bump RepoState._generation after a slow tool).
     service.invalidate()                         # trace stored what it ran
     failing = report.failing
     lines = [f"trace: {report.tests} tests ran, {len(failing)} failed"

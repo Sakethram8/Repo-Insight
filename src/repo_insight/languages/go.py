@@ -34,7 +34,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Optional
+from typing import Mapping, Optional
 
 from ..model import ParsedFile
 
@@ -311,17 +311,18 @@ def _packages(command: list[str]) -> tuple[list[str], list[str]]:
 
 
 def run_go_tests(command: list[str], repo_root: Path, cwd: Optional[Path] = None,
-                 timeout: Optional[float] = None) -> tuple[int, list[GoTest], str]:
+                 timeout: Optional[float] = None,
+                 env: Optional[Mapping[str, str]] = None) -> tuple[int, list[GoTest], str]:
     """Run *command* (`go test …`) for each test's outcome, then each test alone with
     -coverprofile. Returns (exit code of the first run, tests, its output).
 
     *timeout* bounds the whole run, not each `go test`: tests not reached by then are
-    left out."""
-    from ..paths import child_env
+    left out. *env* is the environment to start from (default: this process's)."""
     go = shutil.which(command[0]) or command[0]
     cwd = Path(cwd or repo_root)
     patterns, flags = _packages(command)
-    env = {**child_env(), "GOFLAGS": os.environ.get("GOFLAGS", "")}
+    base = os.environ if env is None else env
+    env = {**base, "GOFLAGS": base.get("GOFLAGS", "")}
     deadline = None if timeout is None else time.monotonic() + timeout
     # No stdin: inside the MCP server it carries the protocol.
     first = subprocess.run([go, "test", "-json", "-count=1", *flags, *patterns], cwd=cwd, env=env,

@@ -28,10 +28,10 @@ import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
 from .languages.base import repo_relative
-from .paths import child_env, launchable
+from .paths import launchable
 from .store import GraphStore
 
 RRF_K = 60
@@ -178,14 +178,17 @@ def _run(command: list[str], cwd, env: dict, capture: bool, timeout: Optional[fl
 
 def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
           cwd: str | Path | None = None, shown: int = SHOWN, *, text: Optional[list[str]] = None,
-          capture: bool = False, timeout: Optional[float] = None) -> TraceReport:
+          capture: bool = False, timeout: Optional[float] = None,
+          env: Optional[Mapping[str, str]] = None) -> TraceReport:
     """Run *command* with every test profiled; rank where the failure most likely lives.
 
     *text* is a ranking from the issue already made (else locate makes one from *issue*);
-    *capture* keeps the command's output in the report instead of passing it through."""
+    *capture* keeps the command's output in the report instead of passing it through;
+    *env* is the environment the command starts from (default: this process's). The CLI
+    passes its user's own; a command an agent wrote gets paths.child_env(), without keys."""
     from .observe import node_mapper
     repo_root = Path(store.repo_root).resolve()
-    go_ran = _go_spectrum(store, command, repo_root, cwd, timeout)
+    go_ran = _go_spectrum(store, command, repo_root, cwd, timeout, env)
     if go_ran is not None:
         return _rank(store, repo_root, go_ran, issue, text, shown, command)
     with tempfile.TemporaryDirectory(prefix="ri-trace-") as tmp:
@@ -195,7 +198,7 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
         (hook / "ri_trace_state.py").write_text(_STATE, encoding="utf-8")
         (hook / "sitecustomize.py").write_text(_SITECUSTOMIZE, encoding="utf-8")
         (hook / "ri_trace_pytest.py").write_text(_PYTEST_PLUGIN, encoding="utf-8")
-        env = child_env()
+        env = dict(os.environ if env is None else env)
         env["PYTHONPATH"] = os.pathsep.join([str(hook)] + [p for p in [env.get("PYTHONPATH")] if p])
         env["PYTEST_PLUGINS"] = ",".join([p for p in [env.get("PYTEST_PLUGINS")] if p] + ["ri_trace_pytest"])
         env["REPO_INSIGHT_TRACE_DIR"] = str(out)
@@ -230,13 +233,14 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
     return _rank(store, repo_root, (returncode, output, ran, failed, notes), issue, text, shown, command)
 
 
-def _go_spectrum(store, command, repo_root, cwd, timeout):
+def _go_spectrum(store, command, repo_root, cwd, timeout, env=None):
     """For `go test …`: each test's outcome, then the functions its own coverage ran."""
     from .languages.go import covered_functions, go_modules, is_go_test_command, run_go_tests
     if not is_go_test_command(command):
         return None
     try:
-        returncode, tests, output = run_go_tests(command, repo_root, cwd=cwd, timeout=timeout)
+        returncode, tests, output = run_go_tests(command, repo_root, cwd=cwd, timeout=timeout,
+                                                 env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, "", {}, {}, [f"could not run {command[0]}: {exc}"]
     ran = {f"{t.package}.{t.name}": covered_functions(store, t.covered) for t in tests}

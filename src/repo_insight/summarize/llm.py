@@ -44,7 +44,7 @@ PRICING: dict[str, tuple[float, float]] = {
     "claude-sonnet-5-5": (2.0, 10.0),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-sonnet-4-6": (3.0, 15.0),
-    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-haiku-5-5": (0.10, 0.50),        # prompts up to 100k tokens ($0.50 / $2.50 beyond)
     "claude-haiku-4-5": (1.0, 5.0),
 }
 

@@ -251,11 +251,13 @@ def test_an_incremental_index_matches_a_fresh_one_when_an_interface_grows(tmp_pa
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a shell-script stand-in for go")
-def test_go_runs_share_one_deadline_and_get_no_secrets(tmp_path, monkeypatch):
-    """Each test's coverage run used to get the whole timeout; and no key reaches go."""
+def test_go_runs_share_one_deadline_and_strip_secrets_only_when_asked(tmp_path, monkeypatch):
+    """Each test's coverage run used to get the whole timeout. Keys reach go only from
+    the CLI (the user's own environment), never from trace_failing_test (child_env)."""
     import time
 
     from repo_insight.languages.go import run_go_tests
+    from repo_insight.paths import child_env
     seen = tmp_path / "env.txt"
     fake = tmp_path / "bin" / "go"
     fake.parent.mkdir()
@@ -269,7 +271,9 @@ def test_go_runs_share_one_deadline_and_get_no_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("GITHUB_TOKEN", "leak")
     began = time.monotonic()
-    _, tests, _ = run_go_tests(["go", "test", "./..."], tmp_path, timeout=1.5)
+    _, tests, _ = run_go_tests(["go", "test", "./..."], tmp_path, timeout=1.5, env=child_env())
     assert time.monotonic() - began < 4                   # not 5 tests x 1.5 s
     assert 1 <= len(tests) < 5
     assert "GITHUB_TOKEN" not in seen.read_text(encoding="utf-8")
+    run_go_tests(["go", "test", "./..."], tmp_path, timeout=0.2)      # as the CLI runs it
+    assert "GITHUB_TOKEN=leak" in seen.read_text(encoding="utf-8")
