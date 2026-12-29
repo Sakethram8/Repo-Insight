@@ -31,26 +31,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .paths import launchable
-from .store import GraphStore
+from .store import GraphStore, like_text
 
 @dataclass
 class ObserveReport:
     returncode: int
     processes: int = 0
     pairs_seen: int = 0                 # distinct caller -> callee pairs inside the repo
-    calls_stored: int = 0               # ... between two nodes of the map
+    calls_stored: int = 0               # ... between two nodes of the map (from this run)
+    total_stored: int = 0               # total observed pairs now in the map
+    merged: bool = False
     new_links: int = 0                  # not in the code's edges
     unmapped: int = 0
     notes: list[str] = field(default_factory=list)
 
 
-def observe(store: GraphStore, command: list[str], cwd: str | Path | None = None) -> ObserveReport:
+def observe(store: GraphStore, command: list[str], cwd: str | Path | None = None, *,
+            merge: bool = False, replace: bool = False) -> ObserveReport:
     """Run *command* with every recorder switched on (languages/); store the calls it made."""
     from .languages import registry
     from .languages.go import is_go_test_command
     repo_root = Path(store.repo_root)
     if is_go_test_command(command):
-        return _observe_go(store, command, cwd)
+        return _observe_go(store, command, cwd, merge=merge, replace=replace)
     recorders = registry.recorders()
     with tempfile.TemporaryDirectory(prefix="ri-observe-") as tmp:
         hook_dir, out_dir = Path(tmp) / "hook", Path(tmp) / "out"
@@ -75,15 +78,39 @@ def observe(store: GraphStore, command: list[str], cwd: str | Path | None = None
     static = {(r["src"], r["dst"]) for r in store.conn.execute(
         "SELECT src, dst FROM edges WHERE kind = 'CALLS' AND external = 0")}
     report.new_links = sum(1 for key in calls if key not in static)
-    report.calls_stored = store.replace_observed_calls(calls, " ".join(command))
+    report.calls_stored = len(calls)
+    if merge and not replace:
+        report.merged = True
+        report.total_stored = store.merge_observed_calls(calls, " ".join(command))
+    else:
+        report.total_stored = store.replace_observed_calls(calls, " ".join(command))
     return report
 
 
-def _observe_go(store: GraphStore, command: list[str], cwd) -> ObserveReport:
+def _is_full_go_suite(command: list[str]) -> bool:
+    return any(arg in ("./...", "...", "all") for arg in command[2:])
+
+
+def _go_package_test_ids(store: GraphStore, folders: set[str]) -> set[str]:
+    found: set[str] = set()
+    for folder in folders:
+        prefix = like_text(folder + "/") if folder else ""
+        rows = store.conn.execute(
+            "SELECT id FROM nodes WHERE kind = 'function' AND is_test = 1 "
+            "AND file_path LIKE ? ESCAPE '!' AND file_path NOT LIKE ? ESCAPE '!'",
+            (prefix + "%!_test.go", prefix + "%/%"),
+        )
+        found.update(r["id"] for r in rows)
+    return found
+
+
+def _observe_go(store: GraphStore, command: list[str], cwd, *,
+                merge: bool = False, replace: bool = False) -> ObserveReport:
     """`go test …`: each test run alone with -coverprofile; every function its covered
     blocks fall in is stored as reached by that test (a coverage link, labelled
-    observed like a recorded call)."""
-    from .languages.go import covered_functions, go_modules, run_go_tests, test_node
+    observed like a recorded call). Subpackage runs preserve other packages' coverage
+    unless *replace* is set."""
+    from .languages.go import covered_functions, go_modules, package_dir, run_go_tests, test_node
     repo_root = Path(store.repo_root)
     returncode, tests, _ = run_go_tests(command, repo_root, cwd=cwd)
     report = ObserveReport(returncode=returncode, processes=len(tests))
@@ -92,7 +119,11 @@ def _observe_go(store: GraphStore, command: list[str], cwd) -> ObserveReport:
         return report
     modules = go_modules(repo_root)
     calls: dict[tuple[str, str], int] = {}
+    tested_folders: set[str] = set()
     for test in tests:
+        folder = package_dir(test.package, modules)
+        if folder is not None:
+            tested_folders.add(folder)
         src = test_node(store, test, modules)
         if src is None:
             report.unmapped += 1
@@ -103,7 +134,15 @@ def _observe_go(store: GraphStore, command: list[str], cwd) -> ObserveReport:
     static = {(r["src"], r["dst"]) for r in store.conn.execute(
         "SELECT src, dst FROM edges WHERE kind = 'CALLS' AND external = 0")}
     report.new_links = sum(1 for key in calls if key not in static)
-    report.calls_stored = store.replace_observed_calls(calls, " ".join(command))
+    report.calls_stored = len(calls)
+    use_scoped_merge = not replace and (merge or not _is_full_go_suite(command))
+    if use_scoped_merge:
+        report.merged = True
+        clear_ids = _go_package_test_ids(store, tested_folders)
+        report.total_stored = store.merge_observed_calls(
+            calls, " ".join(command), clear_sources=clear_ids)
+    else:
+        report.total_stored = store.replace_observed_calls(calls, " ".join(command))
     return report
 
 

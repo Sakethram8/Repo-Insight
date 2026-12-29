@@ -44,7 +44,7 @@ class TestExtraction:
     def test_language_is_detected_from_the_extension(self, tmp_path):
         assert language_of("a.ts") == "typescript"
         assert language_of("a.jsx") == "javascript"
-        assert language_of("a.rs") is None
+        assert language_of("a.zig") is None
 
     def test_classes_and_methods_are_found(self, parsed):
         assert [c.name for c in parsed.classes] == ["UserService"]

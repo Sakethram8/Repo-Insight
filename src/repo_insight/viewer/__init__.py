@@ -53,9 +53,11 @@ ROOT = "<repo>"
 
 
 def build_viewer(store: GraphStore, output_path: str | Path, *,
-                 max_nodes: int = 2500, repo_name: str = "repository") -> Path:
+                 max_nodes: int = 2500, max_modules: Optional[int] = None,
+                 repo_name: str = "repository") -> Path:
     """Write the interactive map for *store* to *output_path*."""
-    payload = build_payload(store, max_nodes=max_nodes, repo_name=repo_name)
+    payload = build_payload(store, max_nodes=max_nodes, max_modules=max_modules,
+                            repo_name=repo_name)
     html = _TEMPLATE.read_text(encoding="utf-8")
     if _PLACEHOLDER not in html:
         raise RuntimeError("viewer template is missing its data placeholder")
@@ -78,6 +80,7 @@ def _script_safe(data: str) -> str:
 
 
 def build_payload(store: GraphStore, *, max_nodes: int = 2500,
+                  max_modules: Optional[int] = None,
                   repo_name: str = "repository") -> dict:
     """Assemble nodes, edges, layout and metadata for the page."""
     entries = _entry_points(store)
@@ -86,7 +89,11 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
         for item in group["top"]:
             must.add(item["id"])
             must.update(step.node_id for step in walk(store, item["id"], **ENTRY_WALK))
-    kept = _select_nodes(store, max_nodes, must)
+    all_dirs = list(store.iter_nodes(kind="directory"))
+    all_modules = list(store.iter_nodes(kind="module"))
+    tests_only = _tests_only(all_dirs + all_modules)
+    kept = _select_nodes(store, max_nodes, must, max_modules=max_modules,
+                         all_dirs=all_dirs, all_modules=all_modules)
     kept_ids = {node.id for node in kept}
 
     edges = [
@@ -96,8 +103,8 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
     ]
 
     folders = [node for node in kept if node.kind == "directory"]
+    modules_shown = sum(1 for node in kept if node.kind == "module")
     positions, radii = _layout(kept, edges)
-    tests_only = _tests_only(kept)
     stats = store.stats()
 
     index = {node.id: i for i, node in enumerate(kept)}
@@ -152,6 +159,8 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
         "stats": {
             "files": stats["files"],
             "directories": len(folders),
+            "modules_total": len(all_modules),
+            "modules_shown": modules_shown,
             "nodes_total": stats["nodes"],
             "nodes_shown": len(node_payload),
             "edges_total": stats["edges"],
@@ -164,14 +173,57 @@ def build_payload(store: GraphStore, *, max_nodes: int = 2500,
     }
 
 
-def _select_nodes(store: GraphStore, max_nodes: int, must: set[str] = frozenset()) -> list:
-    """Keep every folder and module, the entry points and their stories (*must*), then
-    the most connected classes and functions."""
-    structure = list(store.iter_nodes(kind="directory")) + list(store.iter_nodes(kind="module"))
+def _select_nodes(store: GraphStore, max_nodes: int, must: set[str] = frozenset(), *,
+                  max_modules: Optional[int] = None,
+                  all_dirs: Optional[list] = None,
+                  all_modules: Optional[list] = None) -> list:
+    """Keep folders and modules (capping low-activity leaf modules on monorepos), the
+    entry points and their stories (*must*), and the most connected classes and functions."""
+    dirs = list(store.iter_nodes(kind="directory")) if all_dirs is None else all_dirs
+    modules = list(store.iter_nodes(kind="module")) if all_modules is None else all_modules
     others = [n for n in store.iter_nodes() if n.kind in ("class", "function")]
-    others.sort(key=lambda n: (n.id not in must, -(n.fan_in * 2 + n.fan_out), n.is_test, n.id))
-    budget = max(max_nodes - len(structure), len([n for n in others if n.id in must]))
-    return structure + others[:budget]
+
+    module_budget = (max(1, int(max_modules)) if max_modules is not None
+                     else max(200, int(max_nodes * 0.6)))
+    if len(modules) <= module_budget:
+        structure = dirs + modules
+        others.sort(key=lambda n: (n.id not in must, -(n.fan_in * 2 + n.fan_out), n.is_test, n.id))
+        budget = max(max_nodes - len(structure), sum(1 for n in others if n.id in must))
+        return structure + others[:budget]
+
+    # Monorepo cap: never drop a module that holds an entry-point story step (*must*).
+    must_symbols = [n for n in others if n.id in must]
+    must_modules = {n.module for n in must_symbols if n.module} | {m.id for m in modules if m.id in must}
+    score: dict[str, int] = defaultdict(int)
+    for sym in others:
+        if sym.module:
+            score[sym.module] += sym.fan_in * 2 + sym.fan_out
+    for row in store.conn.execute(
+            "SELECT src, dst, count FROM edges WHERE kind = 'IMPORTS' AND external = 0"):
+        score[row["src"]] += row["count"]
+        score[row["dst"]] += row["count"] * 2
+    ranked_modules = sorted(
+        modules,
+        key=lambda m: (m.id not in must_modules, m.is_test, -(score[m.id] + m.fan_in * 2 + m.fan_out), m.id),
+    )
+    kept_modules = ranked_modules[:max(module_budget, len(must_modules))]
+    kept_module_ids = {m.id for m in kept_modules}
+
+    # Keep only folders that hold at least one kept module in their subtree.
+    dir_by_id = {d.id: d for d in dirs}
+    active_dirs: set[str] = set()
+    for mod in kept_modules:
+        parent = mod.parent
+        while parent in dir_by_id and parent not in active_dirs:
+            active_dirs.add(parent)
+            parent = dir_by_id[parent].parent
+    kept_dirs = [d for d in dirs if d.id in active_dirs]
+
+    eligible = [n for n in others if not n.module or n.module in kept_module_ids]
+    eligible.sort(key=lambda n: (n.id not in must, -(n.fan_in * 2 + n.fan_out), n.is_test, n.id))
+    symbol_budget = max(max_nodes - len(kept_dirs) - len(kept_modules),
+                        len(must_symbols), max_nodes // 4)
+    return kept_dirs + kept_modules + eligible[:symbol_budget]
 
 
 def _has_tree(store: GraphStore) -> bool:

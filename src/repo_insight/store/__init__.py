@@ -19,7 +19,7 @@ import sqlite3
 import time
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Container, Iterable, Iterator, Optional
 
 import numpy as np
 
@@ -28,7 +28,7 @@ from ..model import Edge, FlowSite, Node
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "14"
+SCHEMA_VERSION = "15"
 STORE_DIRNAME = ".repo-insight"      # the repository's own settings folder (config.toml) — never the map
 DB_FILENAME = "graph.db"
 
@@ -62,6 +62,12 @@ def identifier_words(text: Optional[str]) -> str:
             words += [part.lower() for part in parts]
     return " ".join(dict.fromkeys(words))
 _NODE_BOOL_FIELDS = ("is_method", "is_async", "is_exported", "is_test", "summary_stale")
+
+
+def like_text(text: str) -> str:
+    """*text* to be matched as written inside `LIKE ? ESCAPE '!'`: `_` is in most names,
+    and unescaped it matches any character."""
+    return re.sub(r"([!%_])", r"!\1", text)
 
 
 class StoreError(RuntimeError):
@@ -217,16 +223,50 @@ class GraphStore:
 
     def forget_files(self, paths: Iterable[str]) -> int:
         """Remove files and everything derived from them. Returns nodes dropped."""
-        paths = list(paths)
-        if not paths:
-            return 0
-        marks = ",".join("?" * len(paths))
-        node_ids = [r["id"] for r in self.conn.execute(
-            f"SELECT id FROM nodes WHERE file_path IN ({marks})", paths)]
-        if node_ids:
-            self._delete_nodes(node_ids)       # their edges go with them, by source
-        self.conn.execute(f"DELETE FROM files WHERE path IN ({marks})", paths)
-        return len(node_ids)
+        dropped = 0
+        for chunk in _chunks(list(paths), 400):            # webpack has 40,000 files; SQLite takes 32,766
+            marks = ",".join("?" * len(chunk))
+            node_ids = [r["id"] for r in self.conn.execute(
+                f"SELECT id FROM nodes WHERE file_path IN ({marks})", chunk)]
+            if node_ids:
+                self._delete_nodes(node_ids)       # their edges go with them, by source
+            for table in ("files", "value_facts", "value_uses", "field_defs", "field_uses"):
+                self.conn.execute(f"DELETE FROM {table} WHERE path IN ({marks})", chunk)
+            dropped += len(node_ids)
+        return dropped
+
+    # -- what values are made of (value_types.py) ------------------------------
+
+    def put_fields(self, paths: Iterable[str], defs: list[tuple], uses: list[tuple]) -> None:
+        """Struct fields and global variables of *paths*, and who reads and writes them."""
+        gone = [(path,) for path in paths]
+        for table in ("field_defs", "field_uses"):
+            self.conn.executemany(f"DELETE FROM {table} WHERE path = ?", gone)
+        self.conn.executemany("INSERT INTO field_defs (path, owner, name, line, type) VALUES (?, ?, ?, ?, ?)", defs)
+        self.conn.executemany("INSERT INTO field_uses (path, owner, name, src, line, how, sure) VALUES (?, ?, ?, ?, ?, ?, ?)", uses)
+
+    def put_value_facts(self, facts: dict[str, dict[str, dict[str, list]]], uses: dict[str, set[str]]) -> None:
+        """Replace what the files of *facts* state, {path: {owner: {name: values}}}, and the
+        names their links rest on."""
+        paths = [(path,) for path in {*facts, *uses}]
+        self.conn.executemany("DELETE FROM value_facts WHERE path = ?", paths)
+        self.conn.executemany("DELETE FROM value_uses WHERE path = ?", paths)
+        self.conn.executemany(
+            "INSERT INTO value_facts (path, owner, name, value) VALUES (?, ?, ?, ?)",
+            [(path, owner, name, json.dumps(value)) for path, owners in facts.items()
+             for owner, names in owners.items() for name, values in names.items() for value in values
+             if "@" not in name[1:]])                    # x@120: a callback's own, no other file can use it
+        self.conn.executemany("INSERT INTO value_uses (path, names) VALUES (?, ?)",
+                              [(path, " ".join(sorted(names))) for path, names in uses.items()])
+
+    def value_facts(self, owner: str, ignoring: Container[str] = ()) -> dict[str, list[tuple]]:
+        """{name: values} *owner* has, from files not in *ignoring*."""
+        found: dict[str, list[tuple]] = {}
+        for row in self.conn.execute("SELECT path, name, value FROM value_facts WHERE owner = ? ORDER BY rowid",
+                                     (owner,)):
+            if row["path"] not in ignoring:
+                found.setdefault(row["name"], []).append(_as_tuples(json.loads(row["value"])))
+        return found
 
     def _delete_nodes(self, node_ids: list[str]) -> None:
         for chunk in _chunks(node_ids, 400):
@@ -381,12 +421,14 @@ class GraphStore:
                     f"FROM nodes WHERE kind IN ({marks}) ORDER BY id", kinds)]
 
     def find_nodes_by_name(self, name: str, limit: int = 20) -> list[Node]:
-        """Resolve a bare name or partial FQN to candidate nodes."""
+        """Resolve a bare name or partial FQN to candidate nodes, the likeliest meant first: a
+        function or class before a file of that name, code before tests, the most used first."""
         rows = self.conn.execute(
-            "SELECT * FROM nodes WHERE name = ? OR id = ? OR id LIKE ? "
-            "ORDER BY CASE WHEN id = ? THEN 0 WHEN name = ? THEN 1 ELSE 2 END, length(id) "
+            "SELECT * FROM nodes WHERE name = ? OR id = ? OR id LIKE ? ESCAPE '!' "
+            "ORDER BY CASE WHEN id = ? THEN 0 WHEN name = ? THEN 1 ELSE 2 END, "
+            "kind NOT IN ('function', 'class'), is_test, fan_in DESC, length(id), id "
             "LIMIT ?",
-            (name, name, f"%.{name}", name, name, limit),
+            (name, name, f"%.{like_text(name)}", name, name, limit),
         ).fetchall()
         return [_row_to_node(r) for r in rows]
 
@@ -521,6 +563,24 @@ class GraphStore:
         self.commit()
         return len(calls)
 
+    def merge_observed_calls(self, calls: dict[tuple[str, str], int], command: str, *,
+                             clear_sources: Iterable[str] = ()) -> int:
+        """Merge *calls* into observed_calls, first clearing rows whose src is in
+        *clear_sources* (e.g. re-observed Go package test functions). Returns total rows."""
+        for chunk in _chunks(list(clear_sources), 400):
+            marks = ",".join("?" * len(chunk))
+            self.conn.execute(f"DELETE FROM observed_calls WHERE src IN ({marks})", chunk)
+        if calls:
+            self.conn.executemany(
+                "INSERT INTO observed_calls(src, dst, count) VALUES (?, ?, ?) "
+                "ON CONFLICT(src, dst) DO UPDATE SET count = excluded.count",
+                [(src, dst, n) for (src, dst), n in calls.items()],
+            )
+        self.set_meta("observed_command", command)
+        self.set_meta("observed_at", str(int(time.time())))
+        self.commit()
+        return int(self.conn.execute("SELECT COUNT(*) FROM observed_calls").fetchone()[0])
+
     def observed_calls(self) -> list[tuple[str, str, int]]:
         return [(r["src"], r["dst"], r["count"]) for r in self.conn.execute(
             "SELECT src, dst, count FROM observed_calls")]
@@ -554,7 +614,8 @@ class GraphStore:
         the file too; a rebuild that refills it straight away passes False (VACUUM
         of Home Assistant's map took 14 s, and the space is reused anyway)."""
         for table in ("edges", "nodes", "nodes_fts", "embeddings", "files", "flow_sites",
-                      "summary_leases", "boundaries", "reading_tree", "tree_links", "reexports"):
+                      "summary_leases", "boundaries", "reading_tree", "tree_links", "reexports", "vectors",
+                      "value_facts", "value_uses", "field_defs", "field_uses"):
             self.conn.execute(f"DELETE FROM {table}")
         # What wrote the summaries and vectors that were just deleted no longer applies.
         self.conn.execute("DELETE FROM meta WHERE key IN ('summary_model', 'embed_model', "
@@ -670,6 +731,8 @@ class GraphStore:
             kinds = list(kinds)
             clauses.append(f"kind IN ({','.join('?' * len(kinds))})")
             params.extend(kinds)
+        else:
+            clauses.append("kind != 'RECURSES'")      # places to edit, not steps
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return [_row_to_site(row) for row in self.conn.execute(
             f"SELECT * FROM flow_sites{where} ORDER BY src, seq", params)]
@@ -748,6 +811,29 @@ class GraphStore:
         if not vectors:
             return [], None
         return ids, np.vstack(vectors)
+
+    def cached_vectors(self, model: str, hashes: Iterable[str]) -> dict[str, np.ndarray]:
+        """{text hash: vector} for the texts *model* has embedded before."""
+        hashes, found = list(dict.fromkeys(hashes)), {}
+        for start in range(0, len(hashes), 500):
+            part = hashes[start:start + 500]
+            for row in self.conn.execute(
+                    f"SELECT text_hash, vec FROM vectors WHERE model = ? "
+                    f"AND text_hash IN ({','.join('?' * len(part))})", (model, *part)):
+                found[row["text_hash"]] = np.frombuffer(row["vec"], dtype=np.float32)
+        return found
+
+    def cache_vectors(self, model: str, items: Iterable[tuple[str, np.ndarray]]) -> None:
+        """Keep vectors for next time. A map being written elsewhere just means they are
+        made again: an answer never fails, or waits, for its cache."""
+        try:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO vectors(model, text_hash, vec) VALUES(?,?,?)",
+                [(model, digest, np.asarray(vec, dtype=np.float32).tobytes()) for digest, vec in items])
+            self.conn.commit()
+        except sqlite3.OperationalError as exc:
+            self.conn.rollback()
+            logger.debug("vectors not kept: %s", exc)
 
     # -- lexical search -----------------------------------------------------
 
@@ -942,11 +1028,26 @@ def _migrate_13_to_14(store: GraphStore) -> str:
     return "14"
 
 
+def _migrate_14_to_15(store: GraphStore) -> str:
+    """v15 decides is_test by the file alone: a product method named test_*
+    (Flask.test_request_context) was marked a test. Recomputed per file, no reparse.
+
+    Go files are read again: calls into a package at the top of the module
+    (`store.New()` with store/ beside go.mod) were linked to an id that does not exist."""
+    from ..indexer import _is_test_path
+    kinds = "kind IN ('module', 'class', 'function')"     # what the indexer marks
+    files = [row[0] for row in store.conn.execute(f"SELECT DISTINCT file_path FROM nodes WHERE {kinds}")]
+    store.conn.executemany(f"UPDATE nodes SET is_test = ? WHERE file_path = ? AND {kinds}",
+                           [(int(_is_test_path(path or "")), path) for path in files])
+    store.conn.execute("UPDATE files SET content_hash = '', indexed_at = 0 WHERE path LIKE '%.go'")
+    return "15"
+
+
 _MIGRATIONS = {"3": _migrate_3_to_4, "4": _migrate_4_to_5, "5": _migrate_5_to_6,
                "6": _migrate_6_to_7, "7": _migrate_7_to_8, "8": _migrate_8_to_9,
                "9": _migrate_9_to_10, "10": _migrate_10_to_11,
                "11": _migrate_11_to_12, "12": _migrate_12_to_13,
-               "13": _migrate_13_to_14}
+               "13": _migrate_13_to_14, "14": _migrate_14_to_15}
 
 
 def _row_to_node(row: sqlite3.Row) -> Node:
@@ -981,6 +1082,10 @@ def _row_to_site(row: sqlite3.Row) -> FlowSite:
         is_await=bool(row["is_await"]), deferred=bool(row["deferred"]),
         resolved=bool(row["resolved"]), detail=row["detail"],
     )
+
+
+def _as_tuples(value: Any) -> Any:
+    return tuple(_as_tuples(part) for part in value) if isinstance(value, list) else value
 
 
 def _chunks(items: list[Any], size: int) -> Iterator[list[Any]]:

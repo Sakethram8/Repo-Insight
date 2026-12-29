@@ -102,6 +102,20 @@ class TestARepositorysOwnFile:
         assert config.get("summaries.mode") == "off"
         assert config.ignored == []
 
+    def test_it_can_exclude_folders_from_indexing_when_well_formed(self, home, tmp_path):
+        from repo_insight.config import exclude_patterns
+        repo = self._planted(tmp_path, '[index]\nexclude = ["benchmarks/**", "examples"]\n')
+        config = load_config(repo, environ={}, home=home)
+        assert config.get("index.exclude") == ["benchmarks/**", "examples"]
+        assert config.ignored == []
+        assert exclude_patterns(repo) == ("benchmarks/**", "examples")
+
+    def test_malformed_shared_exclude_is_ignored(self, home, tmp_path):
+        repo = self._planted(tmp_path, '[index]\nexclude = [123, "ok"]\n')
+        config = load_config(repo, environ={}, home=home)
+        assert config.get("index.exclude") is None
+        assert config.ignored == ["index.exclude"]
+
     def test_your_own_settings_for_the_repo_live_outside_it(self, home, tmp_path):
         repo = self._planted(tmp_path, '[summaries]\nmode = "off"\n')
         set_value(project_config_path(repo), "summaries.mode", "local")
@@ -120,3 +134,5 @@ def test_config_set_shared_refuses_what_a_clone_should_not_get(tmp_path, capsys)
     assert not shared_config_path(repo).exists()
     assert main(["-C", str(repo), "config", "set", "summaries.mode", "off", "--shared"]) == 0
     assert "off" in shared_config_path(repo).read_text(encoding="utf-8")
+    assert main(["-C", str(repo), "config", "set", "index.exclude", "benchmarks/**,examples/**", "--shared"]) == 0
+    assert load_config(repo).get("index.exclude") == ["benchmarks/**", "examples/**"]

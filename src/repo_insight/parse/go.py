@@ -20,6 +20,9 @@ from __future__ import annotations
 from typing import Optional
 
 from ..model import CallEdge, ClassDef, FunctionDef, ImportRef, ParsedFile
+from . import bound
+from .go_values import annotation, assigned, chains_of, handed_on, instantiated, parameters, switched
+from .js_values import Scopes
 
 
 def _text(node) -> str:
@@ -79,21 +82,48 @@ class _Calls:
         self.result, self.rel_path = result, rel_path
 
     def collect(self, body, caller: str, receiver: Optional[tuple[str, str]]) -> None:
-        stack = [body]
+        stack, own, notes = [body], Scopes(), self.result.value_notes
         while stack:
             node = stack.pop()
+            own.reach(node.start_byte)
             if node.type == "call_expression":
-                expr = self._callee(node.child_by_field_name("function"), receiver)
+                function = node.child_by_field_name("function")
+                expr = self._callee(function, receiver)
+                chain = None
+                if function is not None and function.type == "selector_expression":
+                    # `NewRouter().Handle()` too, though no name stands for its receiver.
+                    chain = next(iter(chains_of(function)), None)
+                    expr = expr or "".join(_text(function).split())[:120]
+                elif expr and own.name(expr) != expr:
+                    chain = (expr,)
                 if expr:
-                    self._add(caller, expr, node)
+                    self._add(caller, expr, node, own.chain(chain) if chain is not None else None,
+                              own.name(expr) != expr or expr in self.result.bound.get(caller, ()))
+            elif node.type == "type_conversion_expression" and (function := instantiated(node)) is not None:
+                self._add(caller, _text(function), node, next(iter(chains_of(function)), None))
             elif node.type == "composite_literal":
                 kind = node.child_by_field_name("type")
                 if kind is not None and kind.type in ("type_identifier", "qualified_type", "generic_type"):
                     name = type_name(_text(kind))
                     if name:
                         self._add(caller, name, node)
-            elif node.type in ("func_literal",):
-                pass                          # a closure's calls belong to the function around it
+            elif node.type == "func_literal":
+                # A closure's calls belong to the function around it; its names are its own.
+                given = dict(parameters(node.child_by_field_name("parameters")))
+                own.enter(node, named=False, names=set(given))
+                notes.extend((caller, own.name(name), chain) for name, chain in given.items())
+            elif node.type == "type_switch_statement":
+                notes.extend((caller, own.declare(name), chain) for name, chain in switched(node))
+            elif node.type in ("short_var_declaration", "var_spec", "range_clause", "assignment_statement",
+                               "receive_statement"):
+                for name, chain in assigned(node):
+                    chain = own.chain(chain)
+                    notes.append((caller, own.name(name) if node.type == "assignment_statement"
+                                  else own.declare(name), chain))
+            elif node.type in ("identifier", "selector_expression"):
+                chain = handed_on(node)
+                if chain is not None:
+                    self.result.attr_reads.setdefault((caller, own.chain(chain)), node.start_point[0] + 1)
             stack.extend(reversed(node.named_children))
 
     def _callee(self, node, receiver) -> Optional[str]:
@@ -113,10 +143,11 @@ class _Calls:
             return self._callee(node.named_children[0] if node.named_children else None, receiver)
         return None
 
-    def _add(self, caller: str, expr: str, node) -> None:
-        self.result.calls.append(CallEdge(caller_qualname=caller, callee_expr=expr,
+    def _add(self, caller: str, expr: str, node, chain=None, local=False) -> None:
+        plain = node.type == "call_expression" and "." not in expr     # client.New() may name a package
+        self.result.calls.append(CallEdge(caller_qualname=caller, callee_expr=expr, local=plain and local,
                                           file_path=self.rel_path, line=node.start_point[0] + 1,
-                                          column=node.start_point[1]))
+                                          column=node.start_point[1], chain=chain))
 
 
 def parse_go(source_bytes: bytes, rel_path: str, parser) -> ParsedFile:
@@ -156,8 +187,10 @@ def parse_go(source_bytes: bytes, rel_path: str, parser) -> ParsedFile:
                 return_annotation=_text(node.child_by_field_name("result")) or None))
             if name[:1].isupper():
                 result.exports.append(name)
+            _note_function(node, name, result)
             body = node.child_by_field_name("body")
             if body is not None:
+                result.bound[name] = bound.go(node)
                 calls.collect(body, name, None)
         elif node.type == "method_declaration":
             receiver = node.child_by_field_name("receiver")
@@ -176,13 +209,26 @@ def parse_go(source_bytes: bytes, rel_path: str, parser) -> ParsedFile:
                 end_line=node.end_point[0] + 1, docstring=_doc(node), is_method=True,
                 class_name=recv_type, qualname=f"{recv_type}.{name}", params=params,
                 param_types=types, return_annotation=_text(node.child_by_field_name("result")) or None))
+            result.value_notes.extend((f"{recv_type}.{name}", one, chain) for one, chain in parameters(receiver))
+            _note_function(node, f"{recv_type}.{name}", result)
             body = node.child_by_field_name("body")
             if body is not None:
+                result.bound[f"{recv_type}.{name}"] = bound.go(node)
                 calls.collect(body, f"{recv_type}.{name}",
                               (recv_name, recv_type) if recv_name and recv_name != "_" else None)
         elif node.type in ("var_declaration", "const_declaration"):
             calls.collect(node, "<module>", None)
     return result
+
+
+def _note_function(node, qualname: str, result: ParsedFile) -> None:
+    result.value_notes.extend((qualname, name, chain)
+                              for name, chain in parameters(node.child_by_field_name("parameters")))
+    results = node.child_by_field_name("result")
+    if results is not None:
+        result.value_notes.append((qualname, "return", annotation(results)))
+        if results.type == "parameter_list":                # func open() (repo *Repo, err error)
+            result.value_notes.extend((qualname, name, chain) for name, chain in parameters(results))
 
 
 def _type_spec(spec, decl, result: ParsedFile, rel_path: str) -> None:
@@ -205,7 +251,10 @@ def _type_spec(spec, decl, result: ParsedFile, rel_path: str) -> None:
                 embedded = type_name(_text(field_type))
                 if embedded:
                     bases.append(embedded)                    # languages/go.py reads these as embedded
+                    for as_name in ("+", embedded.rpartition(".")[2]):
+                        result.value_notes.append((f"{name}.__classbody__", as_name, annotation(field_type)))
             for field_name in names:
+                result.value_notes.append((f"{name}.__classbody__", _text(field_name), annotation(field_type)))
                 if field_type is not None and type_name(_text(field_type)):
                     result.field_types.append((name, _text(field_name), type_name(_text(field_type))))
     elif kind_node.type == "interface_type":
@@ -231,3 +280,4 @@ def _type_spec(spec, decl, result: ParsedFile, rel_path: str) -> None:
             end_line=element.end_point[0] + 1, docstring=_doc(element), is_method=True,
             class_name=name, qualname=f"{name}.{method}", params=params, param_types=types,
             return_annotation=_text(element.child_by_field_name("result")) or None))
+        _note_function(element, f"{name}.{method}", result)

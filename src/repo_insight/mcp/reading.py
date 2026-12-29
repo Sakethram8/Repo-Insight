@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any, Optional
 
+from ..store import like_text
 from ..reading_tree import ENTRY_ORDER, GUESSED_LINKS, ROOT, SHARED, UNREACHED, place, walk as tree_walk
 
 if TYPE_CHECKING:
@@ -77,6 +78,13 @@ def _entry_evidence(service: "RepoInsightService", node_id: str) -> Optional[tup
     return best["kind"], best["evidence"]
 
 
+# Why a route starts where it does when no entry point leads there. Said as what the map
+# found, not as "unreached": a library's public functions are called from outside, and on
+# 52 real issues the function to fix was twice as likely to be one of these as the others.
+_NO_ENTRY = {"only tests call it": "called by tests, no other caller found",
+             "nothing in the code calls it": "no caller found in the code"}
+
+
 def you_are_here(service: "RepoInsightService", node_id: str) -> Optional[str]:
     """One line: `[cli] runserver.Command.handle → Command.run → … → get_response`.
     A step marked `?` is a guess (an untyped call matched by name)."""
@@ -94,7 +102,7 @@ def you_are_here(service: "RepoInsightService", node_id: str) -> Optional[str]:
     else:
         row = service.store.conn.execute("SELECT reason FROM reading_tree WHERE node_id = ?",
                                          (where.route[0],)).fetchone()
-        tag = f"unreached: {row['reason']}" if row and row["reason"] else "unreached"
+        tag = _NO_ENTRY.get(row["reason"] if row else None, "no entry point found")
     return f"[{tag}] " + " → ".join(steps)
 
 
@@ -160,10 +168,12 @@ def start_here(service: "RepoInsightService", per_kind: int = 6) -> dict:
 
 
 # Words in an issue that look like code: `builtin_str`, `Session.request`,
-# `getHeader`. Plain English ("method", "request") is left to search.
+# `getHeader`. Plain English ("method", "request") is left to search, unless the
+# issue itself puts it in backticks: `And`, `Transport`, `emit()`.
 _CODE_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
-_PATH = re.compile(r"[\w./-]+\.(?:py|js|jsx|ts|tsx|mjs)\b")
-RRF_K = 60
+_QUOTED_NAME = re.compile(r"(?<!`)`(" + _CODE_WORD.pattern + r")(?:\(\))?`(?!`)")
+_PATH = re.compile(r"[\w./-]+\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|go|c|h|cc|cpp|cxx|hh|hpp|hxx|ipp|inl|java|cs|rs|php|rb|kts?|swift)\b")
+RRF_K = 20
 _TEMPLATE_COMMENT = re.compile(r"<!--.*?(?:-->|$)", re.S)
 
 
@@ -178,31 +188,19 @@ def _issue_text(issue: str) -> tuple[str, str]:
 
 
 def _code_words(issue: str) -> list[str]:
+    quoted = set(_QUOTED_NAME.findall(issue))
     words = []
     for word in _CODE_WORD.findall(issue):
         last = word.rsplit(".", 1)[-1]
         looks_like_code = ("_" in last or "." in word
                            or any(c.isupper() for c in last[1:]))
-        if looks_like_code and len(last) >= 3 and word not in words:
+        if word in quoted:
+            keep = len(last) >= 2                 # `Or`, but not `x`
+        else:
+            keep = looks_like_code and len(last) >= 3
+        if keep and word not in words:
             words.append(word)
     return words[:12]
-
-
-def _by_meaning(service: "RepoInsightService", issue: str, k: int) -> list[str]:
-    """Functions and classes nearest the issue by embedding alone."""
-    kinds = {row["id"] for row in service.store.conn.execute(
-        "SELECT id FROM nodes WHERE kind IN ('function', 'class') AND is_test = 0")}
-    return [n for n in service.searcher._vector_search(issue, k * 3, include_tests=False) if n in kinds][:k]
-
-
-def _alternate(first: list[str], second: list[str]) -> list[str]:
-    """first[0], second[0], first[1], second[1], ... without repeats."""
-    out: dict[str, None] = {}
-    for i in range(max(len(first), len(second))):
-        for ranking in (first, second):
-            if i < len(ranking):
-                out.setdefault(ranking[i])
-    return list(out)
 
 
 # Where each of locate's rankings comes from. The first three find code by its
@@ -211,80 +209,119 @@ TEXT_SOURCES = ("search", "title", "meaning")
 STRUCTURE_SOURCES = ("named", "calls_named", "file")
 
 
-def rank_issue(service: "RepoInsightService", issue: str, limit: int = 3
+POOL = 40            # candidates each word-based ranking puts forward to be compared by meaning
+DEPTH = 80           # positions of a ranking that count
+FILE_VOTE = 0.15     # share of a file's best functions added to each function in it
+# "named" and "meaning" weigh double: the one is a name the issue spells out, the other
+# the only ranking that reads the code rather than its words.
+WEIGHTS = {"search": 1.0, "title": 1.0, "named": 2.0, "calls_named": 1.0, "meaning": 2.0}
+
+
+SHARED_BY = 3             # a name or file more places share than this does not say which
+
+
+def _is_file(file: str, path: str) -> bool:
+    """Whether *path*, as someone wrote it, is *file*: either may leave out leading folders."""
+    return f"/{file}".endswith(f"/{path}") or f"/{path}".endswith(f"/{file}")
+
+
+def named_places(service: "RepoInsightService", issue: str) -> tuple[set[str], set[str]]:
+    """(functions and classes, files) that *issue* itself names, distinctively enough to
+    say which is meant. Reads names only: no search, no model."""
+    issue, _ = _issue_text(issue)
+    conn, symbols, files = service.store.conn, set(), set()
+    for word in _code_words(issue):
+        found = [row["id"] for row in conn.execute(
+            "SELECT id FROM nodes WHERE name = ? AND kind IN ('function', 'class') AND is_test = 0 LIMIT ?",
+            (word.rsplit(".", 1)[-1], SHARED_BY + 1))]
+        if len(found) <= SHARED_BY:
+            symbols.update(found)
+    paths = {path.lstrip("./") for path in _PATH.findall(issue)} - {""}
+    if paths:
+        known = [row["file_path"] for row in conn.execute(
+            "SELECT DISTINCT file_path FROM nodes WHERE kind IN ('function', 'class') AND is_test = 0")]
+        for path in paths:
+            found = [file for file in known if _is_file(file, path)]
+            if len(found) <= SHARED_BY:
+                files.update(found)
+    return symbols, files
+
+
+def rank_issue(service: "RepoInsightService", issue: str
                ) -> tuple[list[str], dict[str, set[str]], list[str]]:
     """locate's ranking: (node ids best first, which rankings found each, code words)."""
     conn = service.store.conn
-    rankings: list[tuple[str, list[str]]] = []
+    code = {row["id"]: row["file_path"] for row in conn.execute(
+        "SELECT id, file_path FROM nodes WHERE kind IN ('function', 'class') AND is_test = 0")}
+
+    def by_words(text: str) -> list[str]:
+        return [node_id for node_id, _ in service.store.search_lexical(text, 300, include_tests=False)
+                if node_id in code]
 
     issue, title = _issue_text(issue)
-    hits = [hit.node.id for hit in service.searcher.search(issue, k=limit * 8, include_tests=False)
-            if hit.node.kind in ("function", "class")]
-    rankings.append(("search", hits))
     # The title says what the issue is about in a few words; the body adds detail
     # and noise. Searched on its own, it is one more vote.
-    if len(title.split()) >= 2:
-        rankings.append(("title", [hit.node.id for hit in
-                                   service.searcher.search(title, k=limit * 8, include_tests=False)
-                                   if hit.node.kind in ("function", "class")]))
-
+    rankings = {"search": by_words(issue),
+                "title": by_words(title) if len(title.split()) >= 2 else []}
     words = _code_words(issue)
     named, callers = [], []
     for word in words:
         last = word.rsplit(".", 1)[-1]
         named += [row["id"] for row in conn.execute(
             "SELECT id FROM nodes WHERE name = ? AND kind IN ('function', 'class') AND is_test = 0 "
-            "ORDER BY fan_in DESC LIMIT 5", (last,))]
+            "ORDER BY fan_in DESC, id LIMIT 5", (last,))]
         callers += [row["src"] for row in conn.execute(
             "SELECT e.src FROM edges e JOIN nodes n ON n.id = e.src "
             "WHERE e.kind = 'CALLS' AND n.is_test = 0 AND n.kind IN ('function', 'class') "
-            "AND (e.dst = ? OR e.dst LIKE ?) ORDER BY e.count DESC LIMIT 8",
-            (word, f"%.{last}"))]
-    rankings += [("named", named), ("calls_named", callers)]
+            "AND (e.dst = ? OR e.dst LIKE ? ESCAPE '!') ORDER BY e.count DESC, e.src LIMIT 8",
+            (word, f"%.{like_text(last)}"))]
+    rankings["named"], rankings["calls_named"] = list(dict.fromkeys(named)), list(dict.fromkeys(callers))
 
-    files = [path.lstrip("./") for path in _PATH.findall(issue)]
-    if files:
-        candidates = set().union(*(r for _, r in rankings))
-        in_files = [node_id for node_id in candidates
-                    if (node := _node(service, node_id)) is not None
-                    and any(node.file_path.endswith(path) or path.endswith(node.file_path)
-                            for path in files)]
-        rankings.append(("file", sorted(in_files, key=lambda n: min(
-            (r.index(n) for _, r in rankings if n in r), default=99))))
+    # Taken in turns, so the likeliest are embedded first if there is not time for all.
+    pools = [ranking[:POOL] for ranking in rankings.values()]
+    candidates = list(dict.fromkeys(ranking[i] for i in range(POOL) for ranking in pools if i < len(ranking)))
+    rankings["meaning"] = [n for n in service.searcher.nearest(issue, candidates, DEPTH * 2) if n in code]
 
     score: dict[str, float] = {}
     sources: dict[str, set[str]] = {}
-    for name, ranking in rankings:
-        for position, node_id in enumerate(dict.fromkeys(ranking)):
-            score[node_id] = score.get(node_id, 0.0) + 1.0 / (RRF_K + position)
+    for name, ranking in rankings.items():
+        for position, node_id in enumerate(ranking[:DEPTH]):
+            score[node_id] = score.get(node_id, 0.0) + WEIGHTS[name] / (RRF_K + position)
             sources.setdefault(node_id, set()).add(name)
-    meaning = _by_meaning(service, issue, limit * 8)
-    for node_id in meaning:
-        sources.setdefault(node_id, set()).add("meaning")
-    return _alternate(sorted(score, key=lambda n: -score[n]), meaning), sources, words
+
+    paths = [path.lstrip("./") for path in _PATH.findall(issue)]
+    for node_id in score if paths else ():
+        file = code[node_id]
+        if any(file.endswith(path) or path.endswith(file) for path in paths):
+            score[node_id] += 1.0 / RRF_K
+            sources[node_id].add("file")
+
+    # A file whose functions keep coming up is the likelier file: each function gains a
+    # share of its neighbours' scores, the best counting most.
+    by_file: dict[str, list[float]] = {}
+    for node_id, value in score.items():
+        by_file.setdefault(code[node_id], []).append(value)
+    total = {file: sum(value * 0.5 ** i for i, value in enumerate(sorted(values, reverse=True)[:6]))
+             for file, values in by_file.items()}
+    final = {n: value + FILE_VOTE * (total[code[n]] - value) for n, value in score.items()}
+    return sorted(final, key=lambda n: (-final[n], n)), sources, words
 
 
 def locate(service: "RepoInsightService", issue: str, limit: int = 3) -> dict:
     """The likeliest places to start on *issue*, each with its route.
 
-    Four rankings, fused (reciprocal rank fusion): search over names, docstrings and
-    summaries; functions named like a code word in the issue; functions that *call*
-    one (an issue quoting `builtin_str(method)` points at its caller); functions in
-    a file the issue names.
+    `rank_issue` fuses what search finds for the whole issue and for its title, the
+    functions named like a code word in the issue, the functions that *call* one (an
+    issue quoting `builtin_str(method)` points at its caller), and the nearest by
+    embedding among those; a function in a file the issue names gets a place at the top.
 
-    On 80 SWE-bench Verified tasks, each mapped at its base commit, the top three
-    held a file the real fix changed 49 times (search_code alone: 38) and a changed
-    function 22 times (13). Moving code no entry point reaches to the back made it
-    worse (39 and 17): bugs live in that code too.
-
-    The fused list then alternates with the nearest functions by embedding alone.
-    Fused, a function only the embedding finds has one vote against several keyword
-    lists and sinks; on 219 Django tasks, alternating kept the top result as good and
-    brought two hard fixes the keyword lists missed (13033, 12858) into the top ten."""
+    On 189 real fixes, each mapped at its base commit, the function the fix changed was in
+    the top five 109 times (101 with words alone). The gain is on older projects: on 38
+    fixes from repositories created in 2026, words alone did as well or better."""
     if not _has_tree(service):
         return _no_tree()
     limit = max(1, min(limit, 10))
-    ordered, _, words = rank_issue(service, issue, limit)
+    ordered, _, words = rank_issue(service, issue)
 
     places = []
     for node_id in ordered[:limit]:

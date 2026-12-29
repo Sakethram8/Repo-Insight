@@ -40,6 +40,15 @@ class TestInit:
         with GraphStore.open_existing(sample_repo) as store:
             assert store.get_node("<repo>") is not None       # the whole map, not just symbols
         assert "indexed" in lines(said) and "Ready" in lines(said)
+        assert "repo-insight observe -- python -m pytest" in lines(said)
+
+        # Once observed, init omits the observe tip.
+        with GraphStore.open_existing(sample_repo) as store:
+            store.set_meta("observed_at", "123")
+            store.commit()
+        again: list[str] = []
+        assert run_init(sample_repo, yes=True, say=again.append) == 0
+        assert "repo-insight observe" not in lines(again)
 
     def test_it_registers_the_agents_it_is_told_to(self, sample_repo, home):
         said: list[str] = []
@@ -136,6 +145,25 @@ class TestDoctor:
         (home / ".claude").mkdir()
         check = self.titles(sample_repo)["Claude Code"]
         assert not check.ok and check.fix == "repo-insight connect --agent claude"
+
+    def test_unregistered_secondary_agents_do_not_fail_doctor_once_one_is_registered(
+            self, sample_repo, home, capsys):
+        run_init(sample_repo, yes=True, agents="claude", summaries="off", say=lambda message: None)
+        (home / ".gemini").mkdir()
+        checks = self.titles(sample_repo)
+        assert checks["Claude Code"].ok
+        assert checks["Gemini CLI"].ok and checks["Gemini CLI"].detail == "installed, not registered"
+        assert main(["doctor", str(sample_repo)]) == 0
+        assert "all good" in capsys.readouterr().out
+
+    def test_a_portable_registration_missing_from_path_is_flagged(self, sample_repo, home):
+        run_init(sample_repo, yes=True, agents="claude", summaries="off", say=lambda message: None)
+        config = sample_repo / ".mcp.json"
+        data = json.loads(config.read_text(encoding="utf-8"))
+        data["mcpServers"]["repo-insight"] = {"command": "repo-insight", "args": ["serve", "--repo", "."]}
+        config.write_text(json.dumps(data), encoding="utf-8")
+        check = self.titles(sample_repo)["Claude Code"]
+        assert not check.ok and "repo-insight is missing" in check.detail
 
     def test_a_registration_pointing_at_a_missing_interpreter(self, sample_repo, home):
         run_init(sample_repo, yes=True, agents="claude", summaries="off", say=lambda message: None)

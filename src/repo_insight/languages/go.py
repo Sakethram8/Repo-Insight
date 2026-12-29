@@ -13,10 +13,10 @@ function it reaches.
     p.Save()           a parameter's declared type → that type's method
     MemRepo{…}         constructing the type
 
-A struct whose methods cover an interface's (the module's own interfaces, by name)
+A type whose methods cover an interface's (the module's own interfaces, by name)
 gets that interface as a base, so a call through the interface DISPATCHES to it, as
-an `implements` would. Imports from outside the module stay external. Local variables'
-types are not inferred: `observe -- go test ./...` records what static reading misses.
+an `implements` would. Imports from outside the module stay external. Calls through local
+variables, results and chains (`NewRouter().Handle()`) are followed by value_types.py.
 
 Calls seen running: Go has no in-process sampler here. Each test is run on its own with
 `-coverprofile` (Go's own coverage), and the functions its covered blocks fall in are
@@ -71,11 +71,18 @@ def package_dir(import_path: str, modules: list[tuple[str, str]]) -> Optional[st
 class _Package:
     names: dict[str, str] = field(default_factory=dict)          # top-level name → id
     methods: dict[str, str] = field(default_factory=dict)        # "Type.Method" → id
+    variables: dict[str, str] = field(default_factory=dict)      # package-level var → its module's name
     # (Type, field) → (type as written, the file declaring it: its imports read the type)
     fields: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     embedded: dict[str, list[tuple[str, str]]] = field(default_factory=dict)  # struct → [(type, file)]
     interfaces: dict[str, list[str]] = field(default_factory=dict)     # Type → method names
     structs: set[str] = field(default_factory=set)
+    _all: Optional[dict[str, str]] = None
+
+    def all_names(self) -> dict[str, str]:
+        if self._all is None:
+            self._all = {**self.variables, **self.names}
+        return self._all
 
 
 class _Index:
@@ -97,6 +104,9 @@ class _Index:
                     pkg.embedded[cls.name] = [(base, rel) for base in cls.bases]
                 elif kind == "interface":
                     pkg.interfaces[cls.name] = [f.name for f in pf.functions if f.class_name == cls.name]
+            for where, name, _ in pf.value_notes:              # var defaultRouter = New()
+                if where == "<module>" and "@" not in name:
+                    pkg.variables.setdefault(name, f"{module}.{name}")
             for fn in pf.functions:
                 if fn.is_method:
                     pkg.methods.setdefault(fn.qualname, f"{module}.{fn.qualname}")
@@ -214,6 +224,9 @@ class GoResolver:
         aliases = self._aliases(pf)
         pkg = self.index.packages[here]
         params = {fn.qualname: fn.param_types for fn in pf.functions}
+        pf.package_names = pkg.all_names()
+        pf.imported_packages = {alias: self.index.packages[folder].all_names() if folder is not None else None
+                                for alias, folder in aliases.items()}
         for call in pf.calls:
             expr = call.callee_expr
             target = None
@@ -225,7 +238,7 @@ class GoResolver:
             else:
                 head, _, rest = expr.partition(".")
                 if not rest:
-                    target = pkg.names.get(head)
+                    target = pkg.names.get(head) if not call.local else None
                 elif head in aliases:
                     folder = aliases[head]
                     if folder is not None:
@@ -240,7 +253,7 @@ class GoResolver:
                 call.callee_expr = target
             elif expr.startswith("@"):
                 call.callee_expr = expr[1:]                       # readable, and external
-        # A struct's bases are the module's interfaces whose methods it has (its own and
+        # A type's bases are the module's interfaces whose methods it has (its own and
         # promoted), so calls through them DISPATCH here as `implements` would. Embedding
         # is not a base: Go has no override, so MemRepo.Save never dispatches to an
         # embedder's Save. An interface's embedded interfaces stay its bases.
@@ -253,7 +266,7 @@ class GoResolver:
                     found = self.index.packages[owner[0]].names.get(owner[1]) if owner else None
                     resolved.append(found or base)
                 cls.bases = resolved
-            elif kind == "struct":
+            else:                          # a struct, or a named type: type matchers []string
                 mine = self.method_names((here, cls.name))
                 cls.bases = [other.names[iface]
                              for folder, other in sorted(self.index.packages.items())
@@ -387,11 +400,13 @@ def test_node(store, test: GoTest, modules) -> Optional[str]:
     folder = package_dir(test.package, modules)
     if folder is None:
         return None
+    from ..store import like_text
+
+    prefix = like_text(folder + "/") if folder else ""
     row = store.conn.execute(
         "SELECT id FROM nodes WHERE kind = 'function' AND name = ? AND is_test = 1 "
-        "AND file_path LIKE ? AND file_path NOT LIKE ? ORDER BY file_path LIMIT 1",
-        (test.name, (folder + "/" if folder else "") + "%_test.go",
-         (folder + "/" if folder else "") + "%/%")).fetchone()
+        "AND file_path LIKE ? ESCAPE '!' AND file_path NOT LIKE ? ESCAPE '!' ORDER BY file_path LIMIT 1",
+        (test.name, prefix + "%!_test.go", prefix + "%/%")).fetchone()
     return row["id"] if row else None
 
 

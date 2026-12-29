@@ -24,7 +24,9 @@ from ..model import (
     AttrWrite, CallEdge, ClassDef, ExitSite, FlowContext, FunctionDef, ImportRef, ParsedFile,
     VariableRef,
 )
+from . import bound
 from .flow import ContextBuilder, clean, negate, same_node
+from .py_values import CLASS_LIKE, OTHER, assigned, chains_of, narrowed
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +92,10 @@ def _resolve_callee_expr(call_node) -> Optional[tuple[str, int]]:
             attr_text = attr.text.decode("utf-8")
             # Column points to the attribute (method name), not the object
             return f"{obj_text}.{attr_text}", attr.start_point[1]
+
+    elif func.type == "subscript" and (made := func.child_by_field_name("value")) is not None \
+            and made.type in ("identifier", "attribute") and CLASS_LIKE.search(made.text.decode("utf-8")):
+        return "".join(func.text.decode("utf-8").split())[:120], func.start_point[1]      # Adapter[int](…)
 
     return None
 
@@ -309,6 +315,25 @@ def _returned_self_attribute(function_node) -> Optional[str]:
     return found.pop() if len(found) == 1 else None
 
 
+# What gives a name its value (parse/py_values.py reads them).
+_BINDS = frozenset({"assignment", "named_expression", "for_statement", "for_in_clause", "with_item"})
+
+
+def _note_read(node, where: str, result: ParsedFile) -> None:
+    """An attribute read, `self.pool.size`: if `size` turns out to be a property, reading
+    it runs it. Assigned to (the chain ends in "="), its setter runs. Not one that is called."""
+    parent, step = node.parent, ()
+    if parent is not None:
+        if parent.type == "call" and same_node(parent.child_by_field_name("function"), node):
+            return
+        if parent.type == "assignment" and same_node(parent.child_by_field_name("left"), node):
+            step = ("=",)
+    line = node.start_point[0] + 1
+    for chain in chains_of(node):
+        if len(chain) > 1:
+            result.attr_reads.setdefault((where, (*chain, *step)), line)
+
+
 def _owner(class_stack: list[str], func_stack: list[str]) -> str:
     """The qualname of the scope code sits in. *func_stack* holds full qualnames, so
     a closure's body is `C.m.<locals>.cb`, the name its node has."""
@@ -348,6 +373,17 @@ def _visit(
     ancestors=None,            # (parent, (grandparent, ...)), innermost first
 ) -> list[tuple]:
     """Record what *node* is, and return its children with the scope they are in."""
+
+    if node.type in _BINDS:
+        where = _owner(class_stack, func_stack)
+        result.value_notes.extend((where, name, chain) for name, chain in assigned(node))
+    elif node.type in ("return_statement", "yield") and func_stack:
+        given = node.named_children[0] if len(node.named_children) == 1 else None
+        kind = "return" if node.type == "return_statement" else "yield"
+        result.value_notes.extend((func_stack[-1], kind, chain)
+                                  for chain in chains_of(given) or ([OTHER] if kind == "yield" else []))
+    elif node.type == "attribute":
+        _note_read(node, _owner(class_stack, func_stack), result)
 
     if node.type == "class_definition":
         name_node = node.child_by_field_name("name")
@@ -458,6 +494,7 @@ def _visit(
                 if returned and returned != func_name:
                     result.attr_types.append((qualname, func_name, f"self.{returned}"))
 
+            result.bound.setdefault(qualname, set()).update(bound.python(node))
             # The body is walked with the function on the scope stack (for <locals> nesting)
             inner = func_stack + [qualname]
             return [(child, class_stack, inner) for child in node.children]
@@ -476,6 +513,11 @@ def _visit(
             callee_expr, col = resolved
             # Determine caller context from stacks
             caller_qualname = _owner(class_stack, func_stack)
+            told = narrowed(node)
+            if told:
+                result.value_notes.append((caller_qualname, *told))
+            function = node.child_by_field_name("function")
+            what = chains_of(function) if function.type in ("attribute", "subscript") else []
 
             result.calls.append(CallEdge(
                 caller_qualname=caller_qualname,
@@ -486,6 +528,7 @@ def _visit(
                 # Module-level code has guards too: `if __name__ == "__main__":`.
                 flow=(_flow_context(node, ancestors) if func_stack or not class_stack
                       else FlowContext()),
+                chain=what[0] if len(what) == 1 else None,
             ))
 
     elif node.type == "attribute" and (func_stack or not class_stack):

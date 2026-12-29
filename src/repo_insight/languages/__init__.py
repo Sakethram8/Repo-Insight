@@ -17,6 +17,7 @@ from .base import InProcessRecorder, Key, LanguageAdapter, Pairs
 from .go import GoAdapter
 from .javascript import JavaScriptAdapter, NodeRecorder, TypeScriptAdapter
 from .python import PythonAdapter, PythonRecorder
+from .typed import TypedAdapter, typed_adapters
 
 
 class LanguageRegistry:
@@ -56,6 +57,11 @@ class LanguageRegistry:
         """Extensions whose grammar is installed."""
         return frozenset(e for e in self._by_extension if self.grammar(e) is not None)
 
+    def missing_extensions(self) -> dict[str, str]:
+        """Extensions of registered adapters whose grammar is not installed."""
+        return {e: adapter.name for e, adapter in self._by_extension.items()
+                if self.grammar(e) is None}
+
     def recorders(self) -> list[InProcessRecorder]:
         """Each in-process recorder once (JavaScript and TypeScript share Node's)."""
         seen: dict[str, InProcessRecorder] = {}
@@ -73,7 +79,7 @@ class LanguageRegistry:
             mine = [pf for pf in files if pf.language == adapter.name]
             if not mine:
                 continue
-            key = type(adapter).resolve_imports
+            key = getattr(adapter, "family", None) or type(adapter).resolve_imports
             if key in groups:
                 groups[key][1].extend(mine)
             else:
@@ -93,7 +99,8 @@ class LanguageRegistry:
         return extra
 
 
-registry = LanguageRegistry([PythonAdapter(), JavaScriptAdapter(), TypeScriptAdapter(), GoAdapter()])
+registry = LanguageRegistry([PythonAdapter(), JavaScriptAdapter(), TypeScriptAdapter(), GoAdapter(),
+                             *typed_adapters()])
 
 __all__ = ["LanguageAdapter", "LanguageRegistry", "InProcessRecorder", "registry", "Key", "Pairs",
-           "PythonAdapter", "JavaScriptAdapter", "TypeScriptAdapter", "GoAdapter", "PythonRecorder", "NodeRecorder"]
+           "PythonAdapter", "JavaScriptAdapter", "TypeScriptAdapter", "GoAdapter", "TypedAdapter", "PythonRecorder", "NodeRecorder"]

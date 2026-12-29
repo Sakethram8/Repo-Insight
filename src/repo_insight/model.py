@@ -88,6 +88,9 @@ class FlowContext:
                     or "loop" in self.blocks or "handler" in self.blocks)
 
 
+OUTSIDE_CALL = "(outside)"      # an unresolved call site's detail: on a value known to be another package's
+
+
 @dataclass(slots=True)
 class CallEdge:
     caller_qualname: str                   # "ClassName.method", "func", or "<module>"
@@ -96,6 +99,11 @@ class CallEdge:
     line: int
     column: int = 0                        # column of the method name, not the object
     flow: FlowContext = field(default_factory=FlowContext)
+    # What is called, step by step (parse/py_values.py): ("self", ".pool", ".get").
+    chain: Optional[tuple] = None
+    local: bool = False                    # called by a name of the unnamed callback around it
+    to: Optional[str] = None               # the id it reaches, when an adapter has worked that out (languages/typed.py)
+    guess: bool = False                    # … by its best guess (the only method of that name): inferred
 
 
 @dataclass(slots=True)
@@ -143,6 +151,42 @@ class ExitSite:
 
 
 @dataclass(slots=True)
+class TypedFacts:
+    """What the readers in parse/typed/ note for languages/typed.py, which knows all files.
+
+    A *chain* says what a value is, step by step. It starts with ":T" (a value of the type
+    written T), "this", "super", "name", "name()" (a call of a plain name), "!" (a literal)
+    or "?" (nothing known), and goes on with ".field", ".method()", "[]" (an element) and
+    "~" (what an optional, result or future holds)."""
+
+    space: str = ""                                            # package or namespace, dotted
+    usings: list[str] = field(default_factory=list)            # `import a.b.*`, `using A.B`
+    aliases: dict[str, str] = field(default_factory=dict)      # imported name → its dotted path
+    includes: list[str] = field(default_factory=list)          # C: paths as written
+    spaces: dict[tuple[str, int], str] = field(default_factory=dict)       # (qualname, line) → namespace, if not *space*
+    arity: dict[tuple[str, int], tuple[int, int]] = field(default_factory=dict)  # … → fewest and most arguments
+    returns: dict[tuple[str, int], tuple] = field(default_factory=dict)    # … → chain, when no type is written
+    fields: list[tuple[str, str, tuple]] = field(default_factory=list)     # (type qualname, field, chain)
+    bases_added: list[tuple[str, str]] = field(default_factory=list)       # `impl Trait for T`: (T, Trait)
+    typedefs: dict[str, str] = field(default_factory=dict)
+    arguments: dict[tuple[int, int, str], int] = field(default_factory=dict)   # (line, column, callee) → how many
+    refs: list[tuple[str, tuple, int]] = field(default_factory=list)       # (function, chain, line): used as a value
+    uses: list[tuple[str, str, int]] = field(default_factory=list)         # (function or type, type text, line)
+    links: list[tuple[str, str, str, int, str]] = field(default_factory=list)  # resolved: (from, to id, kind, line, detail)
+    accesses: list[tuple] = field(default_factory=list)        # (function, chain ending in the field, line, how): C and C++
+    stored: list[tuple] = field(default_factory=list)          # (caller, chain ending in the field, function name, line)
+    field_lines: dict[tuple[str, str], int] = field(default_factory=dict)      # ("" owner = a global variable)
+    globals_: dict[str, str] = field(default_factory=dict)     # variable → "static", "extern" or ""
+    renames: dict[str, str] = field(default_factory=dict)      # #define zfree je_free
+    fills: list[tuple[str, int]] = field(default_factory=list)  # (macro, which of its arguments it writes to)
+    field_uses: list[tuple] = field(default_factory=list)      # resolved: (owner id, field, function, line, how, detail, sure)
+    field_defs: list[tuple] = field(default_factory=list)      # (owner id, field, line, type)
+    declares: list[str] = field(default_factory=list)          # C: functions this file declares without a body
+    owners: dict[str, str] = field(default_factory=dict)       # resolved: method id → its type's id, when elsewhere
+    digest: str = ""                                           # of the declarations: do others need reading again?
+
+
+@dataclass(slots=True)
 class ParsedFile:
     file_path: str
     language: str = "python"
@@ -158,6 +202,15 @@ class ParsedFile:
     attr_types: list[tuple[str, str, str]] = field(default_factory=list)
     exits: list[ExitSite] = field(default_factory=list)
     exports: list[str] = field(default_factory=list)          # names in __all__ / JS exports
+    # Function → the names it gives a value itself: parameters, variables, loop variables.
+    # `def takes(edges): return edges()` does not call the file's edges().
+    bound: dict[str, set[str]] = field(default_factory=dict)
+    export_aliases: dict[str, str] = field(default_factory=dict)  # JS `export {local as name}`: name → local
+    # CommonJS, see parse/js_commonjs.py: the names that stand for module.exports, and the
+    # functions that are classes (their bases), and whose member `Reply.prototype.y = …` makes y.
+    api_names: set[str] = field(default_factory=set)
+    prototypes: dict[str, list[str]] = field(default_factory=dict)
+    member_of: dict[str, str] = field(default_factory=dict)
     default_export: Optional[str] = None                      # JS: the local name `export default` gives
     top_level_aliases: list[tuple[str, str]] = field(default_factory=list)
     docstring: Optional[str] = None                           # the module's own
@@ -166,6 +219,16 @@ class ParsedFile:
     # fields, so `h.repo.Find()` can be followed to the type the field holds.
     field_types: list[tuple[str, str, str]] = field(default_factory=list)
     package: Optional[str] = None                             # Go: the `package` clause
+    # Python: what each name is made from, (scope, name, chain), for value_types.py: a
+    # variable, a field ("self.pool"), or a function's "return" and "yield".
+    value_notes: list[tuple[str, str, tuple]] = field(default_factory=list)
+    # Attributes read or assigned to, not called, (scope, chain) -> first line: some are properties.
+    attr_reads: dict[tuple[str, tuple], int] = field(default_factory=dict)
+    # Go: a package is a folder, so its names come from all its files. {name: id} of this
+    # file's package, and {import name: its package's names, or None when it is not ours}.
+    package_names: dict[str, str] = field(default_factory=dict)
+    imported_packages: dict[str, Optional[dict[str, str]]] = field(default_factory=dict)
+    typed: Optional[TypedFacts] = None                        # C, C++, Java, C#, Rust, PHP, Ruby, Kotlin, Swift
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +355,7 @@ class FlowSite:
 
     src: str                               # the enclosing function
     dst: str                               # callee, mutated module, exception, or returned expression
-    kind: str                              # CALLS | MUTATES | RAISES | RETURNS_EARLY
+    kind: str                              # CALLS | MUTATES | RAISES | RETURNS_EARLY | RECURSES
     file_path: str
     line: int
     column: int = 0

@@ -21,6 +21,10 @@ def _maps_in_a_temporary_folder(tmp_path_factory):
         patch.setenv("REPO_INSIGHT_DATA_DIR", str(tmp_path_factory.mktemp("maps-home")))
         patch.setenv("XDG_CONFIG_HOME", str(config))        # Linux, macOS
         patch.setenv("APPDATA", str(config))                # Windows
+        # No test downloads a model; the ones about vectors bring their own backend.
+        patch.setenv("REPO_INSIGHT_EMBED_BACKEND", "none")
+        patch.setenv("HF_HUB_OFFLINE", "1")                 # and none can by accident
+        patch.setenv("REPO_INSIGHT_STRICT", "1")            # a parser's mistake fails the test, not just one file
         yield
 
 SAMPLE = {

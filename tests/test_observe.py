@@ -259,3 +259,39 @@ def test_a_frame_the_map_lacks_is_stepped_over(tmp_path, monkeypatch):
         observe(store, [sys.executable, "run.py"], cwd=repo)
         seen = {(src, dst) for src, dst, _ in store.observed_calls()}
         assert ("app.table.handle", "app.table.save") in seen, seen
+
+
+def test_observe_merge_accumulates_calls_across_separate_runs(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPO_INSIGHT_EMBED_BACKEND", "none")
+    repo = write(tmp_path / "mrg", {
+        "app/__init__.py": "",
+        "app/handlers.py": textwrap.dedent("""
+            def pay(x):
+                return x
+
+            def refund(x):
+                return -x
+
+            def call_by_name(name, x):
+                return globals()[name](x)
+        """),
+        "run_pay.py": "from app.handlers import call_by_name\ncall_by_name('pay', 1)\n",
+        "run_refund.py": "from app.handlers import call_by_name\ncall_by_name('refund', 1)\n",
+    })
+    with GraphStore.open(repo) as store:
+        index_repository(repo, store)
+        observe(store, [sys.executable, "run_pay.py"], cwd=repo)
+        first = {(s, d) for s, d, _ in store.observed_calls()}
+        assert ("app.handlers.call_by_name", "app.handlers.pay") in first
+
+        # Default (merge=False) replaces; merge=True accumulates both runs.
+        report = observe(store, [sys.executable, "run_refund.py"], cwd=repo, merge=True)
+        assert report.merged and report.total_stored >= 2
+        both = {(s, d) for s, d, _ in store.observed_calls()}
+        assert ("app.handlers.call_by_name", "app.handlers.pay") in both
+        assert ("app.handlers.call_by_name", "app.handlers.refund") in both
+
+        observe(store, [sys.executable, "run_refund.py"], cwd=repo, replace=True)
+        only_second = {(s, d) for s, d, _ in store.observed_calls()}
+        assert ("app.handlers.call_by_name", "app.handlers.pay") not in only_second
+        assert ("app.handlers.call_by_name", "app.handlers.refund") in only_second

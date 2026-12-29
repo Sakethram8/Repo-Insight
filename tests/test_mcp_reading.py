@@ -8,7 +8,8 @@ import pytest
 
 from repo_insight.indexer import index_repository
 from repo_insight.mcp import client_tool_definitions, dispatch
-from repo_insight.mcp.service import RepoInsightService
+from repo_insight.mcp.reading import _PATH, _code_words, rank_issue
+from repo_insight.mcp.service import RepoInsightService, _relative_path
 from repo_insight.store import GraphStore
 from tests.test_hierarchy import write
 from tests.test_reading_tree import FILES
@@ -26,7 +27,7 @@ def service(tmp_path, monkeypatch):
 
 def test_the_tools_are_offered():
     names = {tool["name"] for tool in client_tool_definitions()}
-    assert names == {"debug_context", "trace_failing_test", "inspect_symbol"}
+    assert names == {"codebase_search", "read_symbol", "blast_radius", "trace_bug", "check_changes"}
     legacy = {tool["name"] for tool in client_tool_definitions(legacy=True)}
     assert legacy == {"start_here", "search_code", "get_source", "walk", "who_calls"}
 
@@ -63,7 +64,7 @@ class TestYouAreHere:
     def test_unreached_code_says_why(self, service):
         result = dispatch("get_node", {"fqn": "shop.legacy.old_helper"}, service)
         assert result["you_are_here"] == (
-            "[unreached: nothing in the code calls it] legacy.old_report → old_helper")
+            "[no caller found in the code] legacy.old_report → old_helper")
 
     def test_a_guessed_step_is_marked(self, service):
         result = dispatch("get_node", {"fqn": "shop.sessions.SessionStore.save_session"}, service)
@@ -144,3 +145,40 @@ class TestLeanTools:
         result = dispatch("who_calls", {"fqn": "shop.legacy.only_tested"}, service)
         assert any("test_only_tested" in test for test in result["tests"])
         assert all("test_" not in caller["fqn"] for caller in result["callers"])
+
+
+class TestNamesInAnIssue:
+    """A name the issue quotes is a name, however ordinary the word."""
+
+    def test_backticks_make_a_plain_word_a_name(self):
+        assert _code_words("`copy.deepcopy()` on `And`, `Or` or `emit()` fails; see `Transport`") == [
+            "copy.deepcopy", "And", "Or", "emit", "Transport"]
+
+    def test_plain_english_and_single_letters_are_still_left_out(self):
+        assert _code_words("And the Transport method fails with `x` when `a b` is sent") == []
+
+    def test_a_code_block_is_not_one_quoted_name(self):
+        assert _code_words("```python\nmain\n```") == []
+
+    def test_a_quoted_class_with_an_english_name_is_a_suspect(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("REPO_INSIGHT_EMBED_BACKEND", "none")
+        repo = write(tmp_path / "expr", {
+            "expr/__init__.py": "",
+            "expr/nodes.py": "class And:\n    def __new__(cls, left, right):\n        return super().__new__(cls)\n",
+            "expr/copying.py": "class Copier:\n    def __deepcopy__(self, memo):\n"
+                               "        \"\"\"Deepcopy raises for expressions.\"\"\"\n        return self\n"})
+        with GraphStore.open(repo) as store:
+            index_repository(repo, store)
+            ordered, sources, words = rank_issue(RepoInsightService(repo, store=store),
+                                                 "deepcopy raises TypeError on `And` expressions")
+        assert "expr.nodes.And" in ordered[:3] and "named" in sources["expr.nodes.And"]
+
+
+@pytest.mark.parametrize("path", ["store/disk.go", "main.go", "stubs/api.pyi", "web/index.cjs"])
+def test_every_mapped_language_is_a_path_in_an_issue(path):
+    assert _PATH.findall(f"it fails in {path} on start") == [path]
+
+
+def test_a_bare_go_file_is_a_path_not_a_dotted_name(tmp_path):
+    assert _relative_path("main.go", tmp_path) == "main.go"
+    assert _relative_path("pkg.Thing", tmp_path) is None

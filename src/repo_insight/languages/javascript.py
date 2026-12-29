@@ -175,6 +175,7 @@ class TypeScriptAdapter(JavaScriptAdapter):
 def resolve_js_family(files: list[ParsedFile], module_map: dict[str, str], repo_root: Path) -> None:
     """JavaScript and TypeScript import each other, so their imports resolve together, with
     the project's tsconfig paths and workspace packages (parse/js_aliases.py)."""
-    from ..parse.js_aliases import js_aliases
+    from ..parse.js_aliases import ProjectAliases
     from ..resolve import resolve_js_imports
-    resolve_js_imports(files, module_map, js_aliases(repo_root))
+    sources = [path for path in module_map if path.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"))]
+    resolve_js_imports(files, module_map, ProjectAliases(repo_root, sources))

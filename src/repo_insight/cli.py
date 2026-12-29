@@ -4,14 +4,20 @@
     repo-insight init [path]         set up: index, register with agents, choose summaries
     repo-insight doctor [path]       what is working, what isn't, and how to fix it
     repo-insight index [path]        build or refresh the map
+    repo-insight observe -- CMD      run your tests and record which functions call which
+    repo-insight trace -- CMD        profile a failing test with neighbours to rank suspects
     repo-insight summarize [path]    write summaries with a model you choose
     repo-insight config get|set      read or change settings
     repo-insight search QUERY        hybrid search over the map
     repo-insight show FQN            one node, its summary and relationships
+    repo-insight start               entry points, shared code, and what nothing reaches
+    repo-insight locate ISSUE        an issue in plain words → where to start, with routes
+    repo-insight walk FQN            what happens from a function, as a story
     repo-insight browse [path]       walk the map: repo → folders → modules → symbols
     repo-insight map [module]        architecture overview
-    repo-insight flow FQN            what data moves in and out
+    repo-insight flow FQN            what data moves in and out, step by step
     repo-insight impact [ref]        what the current diff puts at risk
+    repo-insight test --diff         the tests your change can affect, best first
     repo-insight ui [path]           build and open the interactive map
     repo-insight serve [path]        run the MCP server over stdio
     repo-insight status [path]       what is indexed
@@ -85,6 +91,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     return run_init(_repo(args).resolve(), yes=args.yes, agents=args.agents,
                     summaries=args.summaries, model=args.model, rebuild=args.rebuild,
                     embed=args.embed, hooks=True if args.with_hooks else None,
+                    briefing=False if args.no_briefing else None,
+                    portable=True if args.portable else None,
                     progress=_progress)
 
 
@@ -110,15 +118,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_observe(args: argparse.Namespace) -> int:
     from .observe import observe
 
-    command = [part for part in args.command if part != "--"] if args.command else []
+    raw = list(args.command or [])
+    if raw and raw[0] == "--":
+        raw = raw[1:]
+    command = raw
     if not command:
-        print("usage: repo-insight observe -- <command that runs your tests>", file=sys.stderr)
+        print("usage: repo-insight observe [--merge | --replace] -- <command that runs your tests>",
+              file=sys.stderr)
         return 2
     root = _repo(args).resolve()
     store = _open_store(root)
     try:
         print(bold(f"Running {' '.join(command)}") + dim("  (every Python process profiled)"))
-        report = observe(store, command)
+        report = observe(store, command, merge=getattr(args, "merge", False),
+                         replace=getattr(args, "replace", False))
     finally:
         store.close()
     if report.returncode:
@@ -126,8 +139,10 @@ def cmd_observe(args: argparse.Namespace) -> int:
     for note in report.notes:
         print(yellow("! " + note))
     if report.calls_stored:
+        extra = (f" ({report.total_stored} total in map)"
+                 if report.merged and report.total_stored != report.calls_stored else "")
         print(green("✓ ") + f"{report.calls_stored} calls between functions recorded from "
-              f"{report.processes} processes; {report.new_links} are not visible in the code")
+              f"{report.processes} processes{extra}; {report.new_links} are not visible in the code")
     return 0 if report.calls_stored else 1
 
 
@@ -179,12 +194,16 @@ def cmd_index(args: argparse.Namespace) -> int:
         print(dim("  edges: " + ", ".join(parts)))
     if report.parse_errors:
         print(yellow(f"  {len(report.parse_errors)} files could not be parsed"))
+    for lang, count in sorted(report.missing_languages.items()):
+        noun = "file" if count == 1 else "files"
+        print(yellow(f"  ! {count} {lang} {noun} skipped (tree-sitter grammar not installed)"))
     if report.lost_definitions:
         print(yellow(f"  {len(report.lost_definitions)} definitions share an id with another and "
                      f"are missing from the map, e.g. {report.lost_definitions[0]}"))
 
-    from .search import embeddings_wanted
-    if args.embed or (not args.no_embed and embeddings_wanted(store, root)):
+    from .search import embedding_mode
+    mode = embedding_mode(store, root)
+    if args.embed or (not args.no_embed and mode == "all"):
         searcher = Searcher(store)
         count = searcher.embed_missing(progress=_progress)
         if count:
@@ -192,11 +211,14 @@ def cmd_index(args: argparse.Namespace) -> int:
         elif searcher.backend is not None:
             print(dim(f"  embeddings up to date ({searcher.backend.name})"))
         else:
-            print(dim("  semantic search unavailable — install 'repo-insight-mcp[embed]' "
+            print(dim("  search by meaning unavailable — install 'repo-insight-mcp[embed]' "
                       "or set REPO_INSIGHT_EMBED_URL; keyword search still works"))
+    elif mode == "auto":
+        print(dim("  search by meaning: functions are embedded as questions need them "
+                  "(--embed does all of them now)"))
     else:
-        print(dim("  no embeddings (search uses names, words and the call graph); "
-                  "add them with --embed"))
+        print(dim("  search by meaning is off (embeddings.enabled = false); "
+                  "search uses names, words and the call graph"))
 
     if args.summarize:
         _run_summarize(store, root, args)
@@ -448,24 +470,27 @@ def cmd_config(args: argparse.Namespace) -> int:
     if args.value is None:
         print(yellow("! set needs a value"), file=sys.stderr)
         return 2
+    value: object = args.value
+    if args.key in ("index.exclude", "server.allowed_roots"):
+        value = [part.strip() for part in args.value.split(",") if part.strip()]
+    else:
+        for convert in (int, float):
+            try:
+                value = convert(args.value)
+                break
+            except ValueError:
+                continue
+        if args.value.lower() in ("true", "false"):
+            value = args.value.lower() == "true"
     if getattr(args, "shared", False):
-        if not shared_key_allowed(args.key, args.value):
-            print(yellow(f"! the repository's shared file may not set {args.key} = {args.value!r}: "
+        if not shared_key_allowed(args.key, value):
+            print(yellow(f"! the repository's shared file may not set {args.key} = {value!r}: "
                          "anyone cloning it would get that setting unasked. Set it for yourself instead "
                          "(drop --shared)."), file=sys.stderr)
             return 2
         target = shared_config_path(root)
     else:
         target = user_config_path() if args.user else project_config_path(root)
-    value: object = args.value
-    for convert in (int, float):
-        try:
-            value = convert(args.value)
-            break
-        except ValueError:
-            continue
-    if args.value.lower() in ("true", "false"):
-        value = args.value.lower() == "true"
     try:
         set_value(target, args.key, value)
     except ConfigError as exc:
@@ -483,8 +508,8 @@ def cmd_search(args: argparse.Namespace) -> int:
     if not hits:
         print("no matches")
         return 1
-    if searcher.matrix is None:
-        print(dim("(keyword search only — no embeddings in this index)\n"))
+    if not searcher.by_meaning:
+        print(dim("(keyword search only — no embedding model available, or embeddings.enabled = false)\n"))
     for hit in hits:
         node = hit.node
         print(f"{cyan(node.id)}  {dim(node.signature())}")
@@ -714,13 +739,18 @@ def cmd_impact(args: argparse.Namespace) -> int:
         return 1
 
     print(bold(f"diff: {result['ref']}"))
-    if not result["changed"]:
+    if not result["changed"] and not result["deleted"]:
         print(dim("  " + result.get("note", "nothing changed")))
         return 0
     for entry in result["changed"]:
         print(f"  {cyan(entry['fqn'])}  {dim('lines ' + ', '.join(entry['changed_lines']))}")
         if entry.get("summary"):
             print(f"     {entry['summary']}")
+    for entry in result["deleted"]:
+        users = entry["still_used_by"]
+        print(f"  {cyan(entry['fqn'])}  {yellow('deleted')}  " + (
+            yellow("still used by " + ", ".join(users[:5]) + (f" +{len(users) - 5} more" if len(users) > 5 else ""))
+            if users else dim("nothing in the map uses it")))
     print(bold(f"\n{result['at_risk_count']} symbols downstream"))
     for entry in result["at_risk"][:20]:
         marker = yellow(" [test]") if entry.get("is_test") else ""
@@ -761,7 +791,8 @@ def cmd_test(args: argparse.Namespace) -> int:
     else:
         for test in selection.tests:
             print(test.runnable)
-        print(dim(f"{len(selection.tests)} tests for {len(selection.changed)} changed definitions "
+        gone = f" and {len(selection.deleted)} deleted" if selection.deleted else ""
+        print(dim(f"{len(selection.tests)} tests for {len(selection.changed)} changed{gone} definitions "
                   f"({selection.affected} callers within {args.depth} hops) since {args.base}"),
               file=sys.stderr)
         for note in selection.notes:
@@ -801,7 +832,8 @@ def cmd_ui(args: argparse.Namespace) -> int:
     root = _repo(args).resolve()
     store = _open_store(root)
     output = Path(args.out) if args.out else store_path(root).parent / "map.html"
-    build_viewer(store, output, max_nodes=args.max_nodes, repo_name=root.name)
+    build_viewer(store, output, max_nodes=args.max_nodes, max_modules=args.max_modules,
+                 repo_name=root.name)
     store.close()
     print(green("✓ ") + f"map written to {output}")
     if args.no_open:
@@ -854,8 +886,13 @@ def serve_page(page: Path):
 def cmd_serve(args: argparse.Namespace) -> int:
     from .mcp import serve
 
-    # The server builds the index itself on first use.
-    serve(_repo(args), legacy_tools=args.legacy_tools)
+    # The server builds the index itself on first use. Without an explicit repo, leave
+    # default_repo unset (None) so user-scope entries discover projects dynamically.
+    repo = (getattr(args, "serve_repo", None)
+            or getattr(args, "repo_option", None)
+            or getattr(args, "path", None)
+            or os.getenv("REPO_INSIGHT_REPO"))
+    serve(repo, legacy_tools=args.legacy_tools)
     return 0
 
 
@@ -879,18 +916,23 @@ def cmd_connect(args: argparse.Namespace) -> int:
         _list_agents(chosen or connectors(), root)
         return 0
 
+    from .init import _briefing_setting, _hooks_setting, _portable_setting
+    import shutil
+    hooks = True if args.with_hooks else _hooks_setting(root)
+    briefing = False if args.no_briefing else _briefing_setting(root)
+    portable = True if args.portable else _portable_setting(root)
     if chosen is None:
         chosen = [connector for connector in connectors() if connector.detect().installed]
         if not chosen:
             print(yellow("! no supported coding agent found") + dim(
                 "  (claude, codex, cursor, vscode, gemini, windsurf, opencode)"))
             print(dim("  Name one with --agent, or give any other MCP client this config:\n"))
-            _print_generic(root)
+            _print_generic(root, portable=portable)
             return 1
 
-    from .init import _hooks_setting
-    hooks = True if args.with_hooks else _hooks_setting(root)
-    spec = ServerSpec.local()
+    spec = ServerSpec.portable() if portable else ServerSpec.local()
+    if portable and not args.remove and shutil.which("repo-insight") is None:
+        print(yellow("! 'repo-insight' is not currently on PATH; make sure your agent can find it"))
     failures = 0
     for connector in chosen:
         scope = preferred if preferred in connector.scopes else connector.default_scope
@@ -898,7 +940,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
             if args.remove:
                 outcome = connector.remove(scope, root, dry_run=args.dry_run)
             else:
-                outcome = connector.install(spec, scope, root, dry_run=args.dry_run, hooks=hooks)
+                outcome = connector.install(spec, scope, root, dry_run=args.dry_run, hooks=hooks,
+                                            briefing=briefing)
         except OSError as exc:
             print(yellow(f"✗ {connector.display_name}: {exc}"))
             failures += 1
@@ -963,19 +1006,23 @@ def _list_agents(chosen, root: Path) -> None:
         print(f"{connector.display_name:12}  {installed:9}  {cells[0]:10}  {cells[1]}")
 
 
-def _print_generic(root: Path) -> None:
+def _print_generic(root: Path, *, portable: bool = False) -> None:
     from .agents import ServerSpec, generic_snippets
 
-    snippets = generic_snippets(ServerSpec.local(root))
+    spec = ServerSpec.portable(root) if portable else ServerSpec.local(root)
+    snippets = generic_snippets(spec)
     print(snippets["json"])
     print(dim("\nor, for clients configured in TOML (Codex):\n"))
     print(snippets["toml"])
 
 
 def cmd_install_mcp(args: argparse.Namespace) -> int:
+    from .init import _portable_setting
+
     root = _repo(args).resolve()
+    portable = True if getattr(args, "portable", False) else _portable_setting(root)
     print(bold("MCP configuration"))
-    _print_generic(root)
+    _print_generic(root, portable=portable)
     print(dim("\nTo write it into your agents' config: repo-insight connect"))
     return 0
 
@@ -992,6 +1039,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("-C", "--path", dest="repo_option", metavar="PATH",
                         help="repository to act on (default: current directory)")
+    from .mcp import _package_version
+    parser.add_argument("-V", "--version", action="version",
+                        version=f"%(prog)s {_package_version()}")
     subparsers = parser.add_subparsers(dest="command")
 
     def add(name: str, help_text: str, func) -> argparse.ArgumentParser:
@@ -1010,17 +1060,22 @@ def build_parser() -> argparse.ArgumentParser:
     init_parser.add_argument("--model", help="summary model, for --summaries api")
     init_parser.add_argument("--rebuild", action="store_true", help="discard any existing index")
     init_parser.add_argument("--embed", action="store_true",
-                             help="also embed for search by meaning (minutes on a large repo)")
+                             help="embed every function now, not as questions need them "
+                                  "(minutes on a large repo)")
     init_parser.add_argument("--with-hooks", action="store_true",
                              help="add the agents' read and edit hooks (off by default)")
+    init_parser.add_argument("--no-briefing", action="store_true",
+                             help="do not add the places a new task names to its message")
+    init_parser.add_argument("--portable", action="store_true",
+                             help="write 'repo-insight serve' instead of this Python interpreter's path")
 
     add("doctor", "what is working, what isn't, and how to fix it", cmd_doctor)
 
     index_parser = add("index", "build or refresh the map", cmd_index)
     index_parser.add_argument("--rebuild", action="store_true", help="discard and rebuild")
     index_parser.add_argument("--embed", action="store_true",
-                              help="also embed for search by meaning (slow on large repos; "
-                                   "kept current from then on)")
+                              help="embed every function now, not as questions need them "
+                                   "(slow on large repos; kept current from then on)")
     index_parser.add_argument("--no-embed", action="store_true",
                               help="skip embeddings even if this map has them")
     index_parser.add_argument("--summarize", action="store_true",
@@ -1052,9 +1107,15 @@ def build_parser() -> argparse.ArgumentParser:
     observe_parser = subparsers.add_parser(
         "observe", help="run your tests and record which functions call which",
         description="Runs COMMAND with every Python process it starts profiled, then stores "
-                    "each caller -> callee it saw in the map, labelled 'observed'. Use -C for "
-                    "the repository if you run it from elsewhere. Example: "
+                    "each caller -> callee it saw in the map, labelled 'observed'. Use --merge "
+                    "to accumulate calls across several test runs (Go subpackage runs preserve "
+                    "other packages automatically unless --replace is set). Example: "
                     "repo-insight observe -- python -m pytest -x")
+    observe_group = observe_parser.add_mutually_exclusive_group()
+    observe_group.add_argument("--merge", action="store_true",
+                               help="merge into previously recorded calls instead of replacing them")
+    observe_group.add_argument("--replace", action="store_true",
+                               help="replace all previously recorded calls (even on a Go subpackage)")
     observe_parser.add_argument("command", nargs=argparse.REMAINDER,
                                 help="the command to run, after --")
     observe_parser.set_defaults(func=cmd_observe)
@@ -1143,12 +1204,18 @@ def build_parser() -> argparse.ArgumentParser:
     ui_parser = add("ui", "build and open the interactive map", cmd_ui)
     ui_parser.add_argument("--out", help="output HTML path")
     ui_parser.add_argument("--max-nodes", type=int, default=2500)
+    ui_parser.add_argument("--max-modules", type=int, default=None,
+                           help="cap modules drawn on huge monorepos (default: scales with --max-nodes)")
     ui_parser.add_argument("--no-open", action="store_true")
 
-    serve_parser = add("serve", "run the MCP server over stdio", cmd_serve)
+    serve_parser = subparsers.add_parser("serve", help="run the MCP server over stdio")
+    serve_parser.add_argument("path", nargs="?", default=None, help="repository path")
+    serve_parser.add_argument("--repo", dest="serve_repo", metavar="PATH",
+                              help="repository to serve (default: project started in, or per-call repo)")
     serve_parser.add_argument("--legacy-tools", action="store_true",
-                              help="offer the five tools of 0.5 instead of debug_context and "
-                                   "inspect_symbol")
+                              help="offer the five tools of 0.5 instead of codebase_search, "
+                                   "read_symbol, blast_radius, trace_bug and check_changes")
+    serve_parser.set_defaults(func=cmd_serve)
     connect_parser = add("connect", "register the MCP server with your coding agents",
                          cmd_connect)
     connect_parser.add_argument("--agent", action="append", metavar="NAME",
@@ -1161,12 +1228,19 @@ def build_parser() -> argparse.ArgumentParser:
     connect_parser.add_argument("--with-hooks", action="store_true",
                                 help="also add the read and edit hooks (Claude Code, OpenCode); "
                                      "off by default, or set agents.hooks = true")
+    connect_parser.add_argument("--no-briefing", action="store_true",
+                                help="do not add the places a new task names to its message "
+                                     "(Claude Code, OpenCode; or set agents.briefing = false)")
+    connect_parser.add_argument("--portable", action="store_true",
+                                help="write 'repo-insight serve' instead of this Python interpreter's path")
     connect_parser.add_argument("--dry-run", action="store_true",
                                 help="show the changes without writing them")
     connect_parser.add_argument("--list", action="store_true",
                                 help="show which agents are installed and registered")
 
-    add("install-mcp", "print MCP config for any other client", cmd_install_mcp)
+    install_mcp_parser = add("install-mcp", "print MCP config for any other client", cmd_install_mcp)
+    install_mcp_parser.add_argument("--portable", action="store_true",
+                                    help="print 'repo-insight serve' instead of this Python interpreter's path")
 
     return parser
 

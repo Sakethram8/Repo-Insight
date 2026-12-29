@@ -227,6 +227,7 @@ class TestStaleness:
 
     def test_a_touch_without_an_edit_refreshes_once_then_settles(self, workspace, git_repo):
         call(workspace, "start_here")
+        settle(workspace, git_repo)                        # a slow machine is still finishing the first index
         state = workspace.state(git_repo.resolve())
         touch_later(git_repo / "app" / "db.py", (git_repo / "app" / "db.py").read_text(encoding="utf-8"))
         call(workspace, "search_code", {"query": "login"})

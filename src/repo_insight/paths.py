@@ -43,7 +43,7 @@ def launchable(command: list[str], env: Optional[Mapping[str, str]] = None) -> l
     return [found, *command[1:]] if found else command
 
 
-# Credentials an agent-written test command (trace_failing_test) must not see: the MCP
+# Credentials an agent-written test command (trace_bug) must not see: the MCP
 # server's environment holds the user's keys. Commands the user runs from the CLI
 # (observe, trace) keep their whole environment.
 _SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")

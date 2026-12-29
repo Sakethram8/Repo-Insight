@@ -7,6 +7,9 @@
     → the tests among those, ranked: the tests most about each changed function first
       (the same ranking who_calls uses), then the rest nearest first
 
+A definition the change deleted is not in the map any more; the tests of whatever still
+refers to it are selected (git_impact.deleted_definitions).
+
 A change outside any function (imports, constants) selects the test modules that
 import that module. A changed test is selected itself. Files that are not code
 select nothing.
@@ -19,7 +22,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .git_impact import GitError, _git, check_revision
+from .git_impact import Deleted, GitError, _git, _Versions, check_revision, deleted_definitions
+from .indexer import _marked_test
+from .languages.typed import TYPED
 from .parse import language_of
 from .paths import launchable
 
@@ -39,13 +44,14 @@ class Selection:
     base: str
     changed_files: list[str] = field(default_factory=list)
     changed: list[str] = field(default_factory=list)          # definitions the diff touches
+    deleted: list[Deleted] = field(default_factory=list)      # ... and those it removed
     affected: int = 0                                          # what calls them, within depth
     tests: list[SelectedTest] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {"base": self.base, "changed_files": self.changed_files, "changed": self.changed,
-                "affected": self.affected,
+                "deleted": [item.to_dict() for item in self.deleted], "affected": self.affected,
                 "tests": [{"id": t.id, "file": t.file, "run": t.runnable, "reason": t.reason}
                           for t in self.tests],
                 "notes": self.notes}
@@ -87,6 +93,8 @@ def is_test_case(node) -> bool:
     if node.language == "go":                    # go test runs Test*, Fuzz* and Example* functions
         return node.kind == "function" and "." not in (node.qualname or "") \
             and node.name.startswith(("Test", "Fuzz", "Example"))
+    if node.language in TYPED and node.language != "ruby":      # @Test, [Fact], #[test], TEST(…), testFoo()
+        return node.kind == "function" and (_marked_test(node.decorators) or node.name.lower().startswith("test"))
     if node.language != "python":
         return node.kind == "module"
     return node.kind == "function" and "<locals>" not in (node.qualname or "") \
@@ -114,15 +122,17 @@ def select_tests(service, base: str = "HEAD", depth: int = 2, per_function: int 
 
     changed: list[str] = []
     modules: list[str] = []
+    versions = _Versions(root, base)
+    selection.deleted = [item for item in deleted_definitions(store, root, base)
+                         if item.used_by or not item.is_test]
     for rel, spans in sorted(ranges.items()):
         if language_of(Path(rel)) is None:
             continue
         on_disk = (root / rel).is_file()
-        ids = _definitions_changed(service, rel, spans) if on_disk else []
-        if not on_disk:                               # deleted: everything the map had there
-            ids = [r["id"] for r in store.conn.execute(
-                "SELECT id FROM nodes WHERE file_path = ? AND kind IN ('function', 'class')", (rel,))]
-        changed += [i for i in ids if i not in changed]
+        for node_id in _definitions_changed(service, rel, spans) if on_disk else []:
+            node = graph.node(node_id)
+            if node_id not in changed and not (node and versions.unchanged(rel, node.qualname)):
+                changed.append(node_id)
         if on_disk and _outside_definitions(service, rel, spans):
             module = store.conn.execute("SELECT id FROM nodes WHERE file_path = ? AND kind = 'module'",
                                         (rel,)).fetchone()
@@ -163,9 +173,29 @@ def select_tests(service, base: str = "HEAD", depth: int = 2, per_function: int 
             affected.add(hit.id)
             if hit.node is not None and hit.node.is_test:
                 reached.append((hit.distance, hit.id, node_id))
+    for item in selection.deleted:
+        for user in item.used_by:
+            node = graph.node(user)
+            if node is None:
+                continue
+            if node.is_test:
+                reached.append((1, user, item.id))
+            else:
+                affected.add(user)
+                for hit in graph.tests_reaching(user, max_depth=depth, limit=per_function):
+                    take(hit.node, f"tests {_short(user)}, which uses deleted {_short(item.id)}")
+            for hit in graph.blast_radius(user, max_depth=depth - 1) if depth > 1 else ():
+                affected.add(hit.id)
+                if hit.node is not None and hit.node.is_test:
+                    reached.append((hit.distance + 1, hit.id, item.id))
+            if node.kind == "module":            # it imports the missing name: nothing in it runs
+                for row in store.conn.execute("SELECT id FROM nodes WHERE module = ? AND is_test = 1 "
+                                              "ORDER BY start_line", (user,)):
+                    reached.append((1, row["id"], item.id))
+    gone = {item.id for item in selection.deleted}
     # 3. Every other test that reaches a changed function within depth, nearest first.
     for _, test_id, target in sorted(reached):
-        take(graph.node(test_id), f"calls {_short(target)}")
+        take(graph.node(test_id), f"{'uses deleted' if target in gone else 'calls'} {_short(target)}")
     # 4. Code outside any function changed: the test modules importing that module.
     for module in modules:
         for row in store.conn.execute(
@@ -178,7 +208,7 @@ def select_tests(service, base: str = "HEAD", depth: int = 2, per_function: int 
     selection.affected = len({a for a in affected if not (graph.node(a) and graph.node(a).is_test)})
     selection.tests = list(chosen.values())
 
-    if not changed and not modules:
+    if not changed and not modules and not selection.deleted:
         selection.notes.append("no code changed")
     elif not store.conn.execute("SELECT 1 FROM observed_calls LIMIT 1").fetchone():
         selection.notes.append("links from the code only; `repo-insight observe -- <your test command>` "

@@ -12,6 +12,7 @@ function rather than once per index run.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -24,26 +25,29 @@ from typing import Any, Callable, Iterable, Optional
 from .dataflow import build_dataflow_edges, resolve_call_via_param_type, resolve_type_name
 from .hierarchy import REPO_ID, adopt_orphans, build_hierarchy
 from .logic_flow import aggregate_onto_edges, make_site, number_sites, outline
-from .model import Edge, Node, ParsedFile
+from .model import OUTSIDE_CALL, Edge, FlowSite, Node, ParsedFile
 from .parse import iter_source_files, language_of, parse_file
 from .resolve import (
     SymbolTable,
     _extract_class_from_qualname,
-    _file_path_to_module_fqn,
-    build_module_fqn_map,
     barrel_reexports,
     build_symbol_table,
     canonicalize_fqn,
+    enclosing_local,
+    is_own_name,
     enrich_star_imports,
-    find_package_dirs,
+    module_ids,
     reexport_map_from,
     resolve_base_class,
     resolve_callee,
+    shadowed_names,
 )
 from .boundaries import BOUNDARIES_VERSION, build_boundaries
 from .reading_tree import TREE_VERSION, build_reading_tree
-from .store import GraphStore
+from .store import GraphStore, like_text
 from .summarize.skeleton import build_fingerprint
+from .languages.typed import OVERLOADS, TYPED, TYPED_EXTENSIONS
+from .value_types import COMMON_METHODS, JAVASCRIPT, JS_COMMON_METHODS, FileValues, GoFileValues, Types
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +66,7 @@ class IndexReport:
     edge_kinds: dict[str, int] = field(default_factory=dict)
     parse_errors: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)      # oversized or minified, with why
+    missing_languages: dict[str, int] = field(default_factory=dict)  # files whose grammar is absent
     summaries_kept: int = 0
     elapsed_seconds: float = 0.0
     stage_seconds: dict[str, float] = field(default_factory=dict)   # where the time went
@@ -90,8 +95,10 @@ def index_repository(
     rebuild: bool = False,
     extensions: Optional[set[str]] = None,
     progress: Optional[Callable[[str], None]] = None,
+    _again: frozenset[str] = frozenset(),
 ) -> IndexReport:
-    """Index (or re-index) *repo_root* into *store*."""
+    """Index (or re-index) *repo_root* into *store*. (*_again*: unchanged files to read as
+    well, because what their calls were followed through has changed.)"""
     started = time.perf_counter()
     repo_root = Path(repo_root).resolve()
     owns_store = store is None
@@ -114,7 +121,8 @@ def index_repository(
         store.wipe(compact=False)        # refilled straight away
 
     # -- 1. discover, and diff against what is already indexed ---------------
-    source_files = list(iter_source_files(repo_root, extensions, skipped=report.skipped))
+    source_files = list(iter_source_files(repo_root, extensions, skipped=report.skipped,
+                                          missing_languages=report.missing_languages))
     report.files_seen = len(source_files)
 
     current: dict[str, tuple[Path, str]] = {}
@@ -129,6 +137,7 @@ def index_repository(
     changed = {rel for rel, (_, digest) in current.items() if previous.get(rel) != digest}
     if previous and store.get_meta("parse_version") != PARSE_VERSION:
         changed = set(current)           # the parser learned something: read every file again
+    changed |= _again & set(current)
     removed = set(previous) - set(current)
     report.files_unchanged = len(current) - len(changed)
     report.files_removed = len(removed)
@@ -155,8 +164,13 @@ def index_repository(
     # (re-reading all of them cost Home Assistant 2,900 files on a one-line edit).
     # JavaScript index files are not re-read either: nothing reads their re-exports
     # yet, and re-reading Sentry's 490 cost 20 s on every one-file edit.
-    package_dirs = find_package_dirs(current)
-    path_modules = {rel: _file_path_to_module_fqn(rel, package_dirs) for rel in current}
+    path_modules = module_ids(current)
+    # Adding or removing a file can rename another's module: a new __init__.py, or a
+    # second app/main.py. Such a file is read again, as if it had changed.
+    renamed = {row["path"] for row in store.conn.execute("SELECT path, module_fqn FROM files")
+               if path_modules.get(row["path"], row["module_fqn"]) != row["module_fqn"]} - changed
+    changed |= renamed
+    report.files_unchanged -= len(renamed)
     stored_reexports = store.get_meta("reexports_version") == REEXPORTS_VERSION
     to_parse = set(changed)
     for rel in current:
@@ -165,12 +179,14 @@ def index_repository(
             to_parse.add(rel)
     if stored_reexports:
         moved = {path_modules[rel] for rel in changed if rel in path_modules}
-        moved |= {row["module_fqn"] for row in store.conn.execute(
-            f"SELECT module_fqn FROM files WHERE path IN ({','.join('?' * len(removed))})",
-            sorted(removed))} if removed else set()
-        for row in store.conn.execute("SELECT DISTINCT path, star FROM reexports WHERE star IS NOT NULL"):
-            if row["star"] in moved and row["path"] in current:
-                to_parse.add(row["path"])
+        moved |= {row["module_fqn"] for chunk in _chunks(sorted(removed), 400) for row in store.conn.execute(
+            f"SELECT module_fqn FROM files WHERE path IN ({','.join('?' * len(chunk))})", chunk)}
+        # … and whoever star-exports that one in turn.
+        stars = [(row["path"], row["star"]) for row in store.conn.execute(
+            "SELECT DISTINCT path, star FROM reexports WHERE star IS NOT NULL") if row["path"] in current]
+        while found := {path for path, star in stars if star in moved and path not in to_parse}:
+            to_parse |= found
+            moved |= {path_modules[path] for path in found if path in path_modules}
 
     say(f"parsing {len(to_parse)} files")
     parsed: list[ParsedFile] = []
@@ -187,7 +203,7 @@ def index_repository(
     # calls resolve afresh: after 231 Django commits, 40 edges pointed at nothing.
     if previous and not rebuild:
         from .languages import registry as _languages
-        callers = (_callers_of_vanished(store, parsed, changed | removed, path_modules)
+        callers = (_callers_of_moved(store, parsed, changed | removed, path_modules)
                    | _callers_of_changed_facts(store, parsed, changed | removed)
                    | _languages.also_reread(store, parsed, changed | removed, current, path_modules)
                    ) - to_parse - removed
@@ -208,11 +224,12 @@ def index_repository(
     # Module FQNs are pure path arithmetic, so the whole repo is mapped even
     # though only a subset was parsed.
     module_fqn_map = dict(path_modules)
-    module_fqn_map.update(build_module_fqn_map(parsed, package_dirs))
     known_modules = set(module_fqn_map.values())
 
     from .languages import registry
     registry.resolve_imports(parsed, module_fqn_map, repo_root)
+    python_modules = {module: path.endswith((".py", ".pyi")) for path, module in module_fqn_map.items()}
+
     def public_names_of(module: str) -> list[str]:
         """A star-imported module that was not re-read: its public names, stored. Test
         modules count too, as they do when parsed (tests/serializers/models/ re-exports
@@ -220,7 +237,11 @@ def index_repository(
         return [row["name"] for row in store.conn.execute(
             "SELECT name FROM nodes WHERE module = ? AND parent = ? AND kind IN ('class', 'function') "
             "AND is_exported = 1", (module, module))
-            if not row["name"].startswith("_")]
+            if not row["name"].startswith("_") or not python_modules.get(module, True)] + [
+            row["alias"][len(module) + 1:] for row in store.conn.execute(
+                "SELECT path, alias FROM reexports WHERE alias LIKE ? ESCAPE '!'", (like_text(module) + ".%",))
+            if not python_modules.get(module, True) and path_modules.get(row["path"]) == module
+            and "." not in row["alias"][len(module) + 1:] and not row["alias"].endswith(".default")]
 
     fresh_reexports = barrel_reexports(parsed, module_fqn_map, public_names_of)
     entries = [entry for found, _ in fresh_reexports.values() for entry in found]
@@ -229,12 +250,13 @@ def index_repository(
             "SELECT path, alias, canonical, star FROM reexports WHERE alias != ''")
             if row["path"] in current and row["path"] not in fresh_reexports]
     reexport_map = reexport_map_from(entries, known_modules)
+    shadowed = shadowed_names(entries, known_modules)
 
     symbol_tables: dict[str, SymbolTable] = {
         pf.file_path: build_symbol_table(pf, module_fqn_map[pf.file_path], module_fqn_map)
         for pf in parsed
     }
-    enrich_star_imports(parsed, symbol_tables, module_fqn_map)
+    enrich_star_imports(parsed, symbol_tables, module_fqn_map, reexport_map)
     stage("resolve")
 
     # -- 4. build nodes ------------------------------------------------------
@@ -265,6 +287,9 @@ def index_repository(
         scope["<module>"] = module_fqn
 
         definitions = _definition_ids(module_fqn, pf.classes, pf.functions, known_modules)
+        if pf.typed is not None:                   # void Foo::bar() {}: Foo may be in another file
+            here = {node_id for _, _, node_id, _ in definitions}
+            definitions = [(kind, item, node_id, parent if parent in here else module_fqn) for kind, item, node_id, parent in definitions]
         for kind, item, node_id, parent in definitions:
             if node_id in nodes:
                 report.lost_definitions.append(f"{pf.file_path}:{item.start_line} {item.qualname}")
@@ -293,7 +318,9 @@ def index_repository(
                 decorators=func.decorators, raises=func.raises,
                 is_method=func.is_method, is_async=func.is_async,
                 is_exported=_is_exported(func.name, pf),
-                is_test=_is_test_path(pf.file_path) or func.name.startswith("test_"),
+                # Only the file decides: Flask.test_request_context in src/flask/app.py
+                # is product code, and pytest collects test_* only from test files.
+                is_test=_is_test_path(pf.file_path) or (pf.typed is not None and _marked_test(func.decorators)),
                 body_hash=_slice_hash(source_lines, func.start_line, func.end_line),
             )
             scope.place(func.qualname, func.start_line, func.end_line, node_id)
@@ -305,15 +332,73 @@ def index_repository(
     # Stored ids of files read again this run are not known: what those files still
     # define is in `nodes`, and a definition they dropped must stop resolving.
     replaced = changed | removed
-    known_fqns = set(nodes) | {
-        row["id"] for row in store.conn.execute("SELECT id, file_path FROM nodes")
-        if row["file_path"] not in replaced
-    }
+    kinds = {node_id: node.kind for node_id, node in nodes.items()}
+    kinds.update((row["id"], row["kind"]) for row in store.conn.execute("SELECT id, kind, file_path FROM nodes")
+                 if row["file_path"] not in replaced and row["id"] not in nodes)
+    known_fqns = set(kinds)
+    # `def layout()` in poetry/layouts/__init__.py beside poetry/layouts/layout.py: the module
+    # has the plain id, but the name in the package is the function.
+    for node_id in sorted(kinds):
+        module, mark, number = node_id.rpartition("~")
+        if mark and number.isdigit() and kinds[node_id] in ("function", "class") and kinds.get(module) == "module":
+            shadowed.setdefault(module, node_id)
     # A name a module defines is that definition, whatever its package re-exports.
     reexport_map = {alias: canonical for alias, canonical in reexport_map.items()
-                    if alias not in known_fqns}
+                    if alias not in known_fqns or alias == canonical}      # (a module standing for itself stays)
 
     stage("nodes")
+
+    # What values are made of, so a call through one can be followed (value_types.py).
+    reading = {pf.file_path for pf in parsed}
+    types = _value_types(store, kinds, known_modules, reexport_map, shadowed, module_fqn_map,
+                         ignoring=replaced | reading)
+    values = {pf.file_path: (GoFileValues if pf.language == "go" else FileValues)(
+                  pf, module_fqn_map[pf.file_path], symbol_tables[pf.file_path], per_file_scope[pf.file_path], types)
+              for pf in parsed if pf.language in FOLLOWED}
+    value_facts = {path: one.facts() for path, one in values.items()}
+    for node_id, node in nodes.items():
+        if node.language != "go" or node.kind != "class":     # a Go type's methods: any file of its folder
+            types.facts[node_id] = {}
+    passed_on = _imported_through(store, parsed, module_fqn_map, known_modules, known_fqns, types, value_facts)
+    for path, owners in value_facts.items():
+        if not path.endswith(".go"):
+            types.facts.update(owners)
+            continue
+        for owner, names in owners.items():
+            types.facts[owner] = {**types.owner_facts(owner), **names}
+    for pf in parsed:
+        if pf.typed is not None:
+            module = module_fqn_map[pf.file_path]
+            value_facts[pf.file_path] = {module: {"@digest": [(pf.typed.digest,)]}}
+            for method, owner in pf.typed.owners.items():      # void Foo::bar() in foo.cc, Foo in foo.h
+                value_facts[pf.file_path].setdefault(method, {})["@owner"] = [(owner,)]
+    class_bases = _bases_of(parsed, per_file_scope, symbol_tables, reexport_map, known_fqns, types)
+    for cls, found in class_bases.items():
+        types.bases[cls] = list(found)
+    value_uses: dict[str, set[str]] = {}
+    field_defs: list[tuple] = []
+    field_uses: list[tuple] = []
+    if previous and not rebuild:
+        again = _files_resting_on(store, value_facts, nodes, class_bases, replaced) | passed_on
+        if stored_reexports:
+            again |= _importers_of_moved_exports(store, fresh_reexports, removed, reexport_map, path_modules, repo_root)
+        again -= reading | _again
+        if again & set(current):
+            say(f"re-reading {len(again)} files whose calls go through what changed")
+            report = index_repository(repo_root, store, extensions=extensions, progress=progress,
+                                      _again=_again | again)
+            if owns_store:
+                store.close()
+            return report
+    property_names = {row["owner"].rpartition(".")[2] for row in store.conn.execute(
+        "SELECT owner FROM value_facts WHERE name = '@property'")} | {
+        owner.rpartition(".")[2] for owners in value_facts.values() for owner, names in owners.items()
+        if "@property" in names}
+    # Names a member read can hand on as a value, `queryFn: api.list` (Python's: dataflow.py).
+    handed_names = {node_id.rpartition(".")[2] for node_id, kind in kinds.items() if kind in ("function", "class")} \
+        if any(pf.language in HANDS_ON for pf in parsed) else set()
+    unplaced: set[tuple[str, str, str]] = set()        # (caller, call, language) on a value of unknown type
+    stage("value types")
 
     # -- 5. build edges ------------------------------------------------------
     say("building edges")
@@ -356,24 +441,72 @@ def index_repository(
             src_id = scope.at(cls.qualname, cls.start_line)
             if src_id is None:
                 continue
-            for base in cls.bases:
-                # A base an adapter already resolved to an id (Go: an embedded type, an
-                # interface the type satisfies) is taken as it is.
-                target = base if base in known_fqns else resolve_base_class(base, table)
-                if not target:
-                    continue
-                target = canonicalize_fqn(target, reexport_map)
+            for target in class_bases.get(src_id, ()):
                 external = target not in known_fqns
                 add_edge(Edge(src=src_id, dst=target, kind="INHERITS",
                               file_path=pf.file_path, line=cls.start_line,
                               external=external, resolved=not external))
 
+        def itself(src_id: str, path: str, call) -> FlowSite:
+            """A function's call to itself: no link between two things, but a place to edit."""
+            return make_site(src_id, src_id, "RECURSES", path, call.line, call.column, call.flow, resolved=True)
+
+        followed = values.get(pf.file_path)
+        adrift: set[tuple[str, str]] = set()           # this file's part of `unplaced`
         for call in pf.calls:
-            src_id = scope.at(call.caller_qualname, call.line)
+            src_id, elsewhere = scope.at(call.caller_qualname, call.line), False
             if src_id is None:
                 continue
-            target = resolve_callee(call.callee_expr, call.caller_qualname, table, known_fqns)
-            if target is None and call.callee_expr in known_fqns:
+            if pf.typed is not None:                   # languages/typed.py has worked it out, or it is not ours
+                known = call.to if call.to in known_fqns else None
+                if known == src_id:
+                    sites.append(itself(src_id, pf.file_path, call))
+                    continue
+                said = call.callee_expr if known and known.rpartition(".")[2] != call.callee_expr else None
+                add_edge(Edge(src=src_id, dst=known or call.callee_expr, kind="CALLS", file_path=pf.file_path, line=call.line,
+                              resolved=known is not None and not call.guess, external=known is None, detail=said))
+                sites.append(make_site(src_id, known or call.callee_expr, "CALLS", pf.file_path, call.line, call.column,
+                                       call.flow, resolved=known is not None))
+                continue
+            if followed is not None:
+                found, elsewhere = _follow(call, followed, types)
+                if len(found) > 1:
+                    # `store = Memory() if fast else Disk()`: a call to either.
+                    for target in sorted(found.keys() - {src_id}):
+                        add_edge(Edge(src=src_id, dst=target, kind="CALLS", file_path=pf.file_path,
+                                      line=call.line, resolved=False, external=False,
+                                      detail=call.callee_expr))
+                    sites.append(make_site(src_id, sorted(found)[0], "CALLS", pf.file_path, call.line,
+                                           call.column, call.flow, resolved=True))
+                    continue
+                if found:
+                    target, called_on = found.popitem()
+                    if target == src_id:
+                        sites.append(itself(src_id, pf.file_path, call))
+                        continue
+                    plain = resolve_callee(call.callee_expr, call.caller_qualname, table, known_fqns)
+                    # Linked through a type: keep the call as written (see _note_raw).
+                    raw = None if plain and canonicalize_fqn(plain, reexport_map) == target else call.callee_expr
+                    add_edge(Edge(src=src_id, dst=target, kind="CALLS", file_path=pf.file_path, line=call.line,
+                                  resolved=True, external=False, detail=raw))
+                    # `SomeEndpoint.as_view()` runs its base's as_view, but the route is SomeEndpoint's.
+                    inherited = called_on if called_on and target.rpartition(".")[0] != called_on else None
+                    sites.append(make_site(src_id, target, "CALLS", pf.file_path, call.line,
+                                           call.column, call.flow, detail=inherited, resolved=True))
+                    continue
+                if not elsewhere and call.chain is not None and pf.language != "go":
+                    adrift.add((src_id, call.callee_expr))
+            if pf.language == "go" and call.callee_expr in known_fqns:
+                # languages/go.py already named it. Resolved again, `store.repo.New` had its
+                # first part taken for the import `store` and became store.repo.repo.New.
+                target = call.callee_expr
+            elif (call.local or (pf.language != "go" and is_own_name(
+                    head := call.callee_expr.partition(".")[0], call.caller_qualname, pf.bound)
+                    and enclosing_local(head, call.caller_qualname, module_fqn, known_fqns) is None)):
+                target = None                       # `def takes(edges): edges()` is not the file's edges()
+            else:
+                target = resolve_callee(call.callee_expr, call.caller_qualname, table, known_fqns)
+            if target is None and not call.local and call.callee_expr in known_fqns:
                 target = call.callee_expr           # an adapter resolved it already (Go packages)
             if target is None:
                 # `store.upsert(...)` where store is an annotated parameter.
@@ -390,11 +523,18 @@ def index_repository(
                 add_edge(Edge(src=src_id, dst=call.callee_expr, kind="CALLS",
                               file_path=pf.file_path, line=call.line,
                               resolved=False, external=True))
-                sites.append(make_site(src_id, call.callee_expr, "CALLS", pf.file_path,
-                                       call.line, call.column, call.flow, resolved=False))
+                sites.append(make_site(src_id, call.callee_expr, "CALLS", pf.file_path, call.line, call.column,
+                                       call.flow, detail=OUTSIDE_CALL if elsewhere else None, resolved=False))
                 continue
             target = canonicalize_fqn(target, reexport_map)
+            for _ in range(4):                       # a module cannot be called: what it stands for is
+                if target not in shadowed or kinds.get(target) != "module":
+                    break
+                target = canonicalize_fqn(shadowed[target], reexport_map)
+            if target not in known_fqns and followed is not None:
+                target = types.place(target) or target
             if target == src_id:
+                sites.append(itself(src_id, pf.file_path, call))
                 continue
             external = target not in known_fqns
             add_edge(Edge(src=src_id, dst=target, kind="CALLS",
@@ -402,6 +542,39 @@ def index_repository(
                           resolved=not external, external=external))
             sites.append(make_site(src_id, target, "CALLS", pf.file_path, call.line,
                                    call.column, call.flow, resolved=not external))
+
+        if followed is not None:
+            for (where, chain), line in pf.attr_reads.items():
+                read = chain[0] if len(chain) == 1 else (chain[-2] if chain[-1] == "=" else chain[-1])[1:]
+                hands_on = pf.language in HANDS_ON and chain[-1] != "=" and read in handed_names
+                if (read not in property_names and not hands_on) or (src_id := scope.at(where, line)) is None:
+                    continue
+                for value in followed.value(chain, where):
+                    for target in (types.handed_on(value) if hands_on else set()) - {src_id}:
+                        add_edge(Edge(src=src_id, dst=target, kind="REFERS", file_path=pf.file_path, line=line,
+                                      resolved=True, external=False))
+                    for target in (types.property_read(value) if read in property_names and len(chain) > 1
+                                   else set()) - {src_id}:
+                        add_edge(Edge(src=src_id, dst=target, kind="CALLS", file_path=pf.file_path, line=line,
+                                      resolved=True, external=False, detail="property"))
+            common = JS_COMMON_METHODS if pf.language in JAVASCRIPT else COMMON_METHODS
+            value_uses[pf.file_path] = types.take_uses() | {
+                name for _, raw in adrift if (name := raw.rpartition(".")[2]) not in common
+            } | {chain[-2] if chain[-1] == "=" else chain[-1] for _, chain in pf.attr_reads}
+            unplaced |= {(src, raw, pf.language) for src, raw in adrift}
+
+        if pf.typed is not None:                       # types taken and returned, functions handed on
+            for where, target, kind, line, detail in pf.typed.links:
+                qualname, _, start = where.partition("\0")
+                src_id = scope.at(qualname, int(start or line))
+                if src_id is not None and target in known_fqns and target != src_id:
+                    add_edge(Edge(src=src_id, dst=target, kind=kind, file_path=pf.file_path, line=line,
+                                  resolved=True, external=False, detail=detail or None))
+            field_defs += [(pf.file_path, *one) for one in pf.typed.field_defs]
+            for owner, name, where, line, how, sure in pf.typed.field_uses:
+                if (src_id := scope.at(where, line) or (module_fqn if where == "<module>" else None)) is not None:
+                    field_uses.append((pf.file_path, owner, name, src_id, line, how, int(sure)))
+            continue
 
         mutations: list = []
         for edge in build_dataflow_edges(pf, module_fqn, table, known_fqns,
@@ -442,8 +615,12 @@ def index_repository(
                                    exit_site.column, exit_site.flow, resolved=resolved))
 
     _resolve_inherited_calls(store, nodes, edges, sites, replaced)
-    sites = number_sites(sites)
+    _link_only_definition(types, edges, unplaced, {module_fqn_map[path]: path for path in module_fqn_map})
+    # A function's calls to itself are places to edit, not steps of its flow or links.
+    recursive = [site for site in sites if site.kind == "RECURSES"]
+    sites = number_sites([site for site in sites if site.kind != "RECURSES"])
     aggregate_onto_edges(edges, sites)
+    sites = [*sites, *number_sites(recursive)]
     stage("edges")
 
     # -- 6. write ------------------------------------------------------------
@@ -477,6 +654,8 @@ def index_repository(
             )
 
         report.nodes = store.upsert_nodes(nodes.values())
+        store.put_value_facts(value_facts, value_uses)
+        store.put_fields([pf.file_path for pf in parsed if pf.typed is not None], field_defs, field_uses)
         report.edges = store.upsert_edges(edges.values())
         report.derived_links = derive_dispatch_links(store)
         store.put_flow_sites(sites)
@@ -578,6 +757,225 @@ def _fingerprints(
         ))
         for node_id, node in nodes.items()
     ]
+
+
+def _bases_of(parsed: list[ParsedFile], scopes: dict, tables: dict[str, SymbolTable],
+              reexport_map: dict[str, str], known_fqns: set[str], types: Types) -> dict[str, list[str]]:
+    """{class id: its base classes, resolved} for the files read this run."""
+    found: dict[str, list[str]] = {}
+    for pf in parsed:
+        for cls in pf.classes:
+            src_id = scopes[pf.file_path].at(cls.qualname, cls.start_line)
+            for base in cls.bases if src_id is not None else ():
+                # A base an adapter already resolved to an id (Go: an embedded type, an
+                # interface the type satisfies) is taken as it is.
+                target = base if base in known_fqns or pf.typed is not None else resolve_base_class(base, tables[pf.file_path])
+                if target:
+                    target = canonicalize_fqn(target, reexport_map)
+                    if target not in known_fqns:
+                        target = types.place(target) or target
+                    found.setdefault(src_id, []).append(target)
+    return found
+
+
+def _imported_through(store: GraphStore, parsed: list[ParsedFile], module_fqn_map: dict[str, str],
+                      modules: set[str], known_fqns: set[str], types: Types, facts: dict) -> set[str]:
+    """`from .queries import find` where queries.py only imports find itself: state, among the
+    facts of queries.py, what its `find` is. (An __init__.py's are re-exports already.)
+    Returns files to read again: ones that pass a name on but were not read this run."""
+    by_module = {module_fqn_map[pf.file_path]: pf for pf in parsed if pf.language == "python"}
+    wanted: dict[str, set[str]] = {}
+    for pf in by_module.values():
+        for imp in pf.imports:
+            if imp.imported_name in (None, "*") or imp.module not in modules:
+                continue
+            name = types.canonical(f"{imp.module}.{imp.imported_name}")
+            owner, _, last = name.rpartition(".")
+            if name not in known_fqns and owner in modules:
+                wanted.setdefault(owner, set()).add(last)
+    for module, pf in by_module.items():                # what others wanted of it before
+        for row in store.conn.execute("SELECT name FROM value_facts WHERE owner = ?", (module,)):
+            wanted.setdefault(module, set()).add(row["name"])
+    unread: set[str] = set()
+    paths = {module: path for path, module in module_fqn_map.items()}
+    queue = [(module, name) for module, names in wanted.items() for name in names]
+    seen = set(queue)
+    while queue:
+        module, name = queue.pop()
+        pf = by_module.get(module)
+        if pf is None:
+            if name not in types.owner_facts(module) and store.conn.execute(
+                    "SELECT 1 FROM edges WHERE src = ? AND kind = 'IMPORTS' AND external = 0 "
+                    "AND (', ' || detail || ',') LIKE ? ESCAPE '!'", (module, f"%, {like_text(name)},%")).fetchone():
+                unread.add(paths[module])
+            continue
+        for imp in pf.imports:
+            if imp.scope or (imp.alias or imp.imported_name) != name or imp.imported_name in (None, "*"):
+                continue
+            target = types.canonical(f"{imp.module}.{imp.imported_name}")
+            if not types.is_ours(target) or target == f"{module}.{name}":
+                continue
+            known = facts.setdefault(pf.file_path, {}).setdefault(module, {}).setdefault(name, [])
+            if (f"={target}",) not in known:
+                known.append((f"={target}",))
+            owner, _, last = target.rpartition(".")
+            if target not in known_fqns and owner in modules and (owner, last) not in seen:
+                seen.add((owner, last))
+                queue.append((owner, last))
+    return unread
+
+
+def _value_types(store: GraphStore, kinds: dict[str, str], modules: set[str], reexport_map: dict[str, str],
+                 shadowed: dict[str, str], module_fqn_map: dict[str, str],
+                 ignoring: set[str]) -> Types:
+    """The follower of values, knowing the files read this run and, from the store, the rest."""
+    bases: dict[str, list[str]] = {}
+    for row in store.conn.execute("SELECT src, dst, file_path FROM edges WHERE kind = 'INHERITS' AND external = 0"):
+        if row["file_path"] not in ignoring:
+            bases.setdefault(row["src"], []).append(row["dst"])
+    conftests = {path.rpartition("/")[0]: module for path, module in module_fqn_map.items()
+                 if path.rpartition("/")[2] == "conftest.py"}
+    return Types({i for i, kind in kinds.items() if kind == "class"},
+                 {i for i, kind in kinds.items() if kind == "function"}, modules, bases, reexport_map,
+                 shadowed, lambda owner: store.value_facts(owner, ignoring), conftests, module_fqn_map)
+
+
+def _follow(call, followed: FileValues, types: Types) -> tuple[dict[str, Optional[str]], bool]:
+    """({what *call* runs: the class it is called on}, whether it is known to be outside the
+    repository), as far as the types of values say. A plain name counts only when the function around it gave it a value."""
+    if call.chain is not None:
+        return types.called(followed.value(call.chain, call.caller_qualname))
+    name = call.callee_expr
+    if not name.isidentifier() or not followed.binds(name, call.caller_qualname):
+        return {}, False
+    return types.called(followed.value((name,), call.caller_qualname))
+
+
+def _importers_of_moved_exports(store: GraphStore, fresh: dict, removed: set[str], reexports: dict[str, str],
+                                path_modules: dict[str, str], repo_root: Path) -> set[str]:
+    """Unchanged files that import a name whose meaning changed: pkg/__init__.py now takes
+    `run` from .b instead of .a, so `from pkg import run` elsewhere is another function."""
+    before: set[tuple[str, str]] = set()
+    for chunk in _chunks(sorted(set(fresh) | removed), 400):
+        before |= {(row["alias"], row["canonical"]) for row in store.conn.execute(
+            f"SELECT alias, canonical FROM reexports WHERE path IN ({','.join('?' * len(chunk))})", chunk)}
+    now = {(alias, canonical) for entries, _ in fresh.values() for alias, canonical, _ in entries}
+    moved = {alias for alias, canonical in before ^ now if alias and alias != canonical}
+    if not moved:
+        return set()
+    aliases: dict[str, list[str]] = {}
+    for alias, canonical in reexports.items():
+        aliases.setdefault(canonical, []).append(alias)
+    queue = list(moved)
+    while queue:                                           # and what re-exports that name in turn
+        found = [alias for alias in aliases.get(queue.pop(), ()) if alias not in moved]
+        moved.update(found)
+        queue += found
+    modules = set(path_modules.values())
+    names: dict[str, set[str]] = {}                        # module → what to look for in its importers
+    for alias in moved:
+        if alias in modules:                               # what calling the module itself runs
+            names.setdefault(alias, set()).add("")
+        owner, _, name = alias.rpartition(".")
+        names.setdefault(owner, set()).add("" if name == "default" else name)
+    wanted: dict[str, set[str]] = {}
+    for chunk in _chunks(sorted(names), 400):
+        for row in store.conn.execute(
+                "SELECT DISTINCT file_path, dst FROM edges WHERE kind = 'IMPORTS' AND external = 0 "
+                f"AND dst IN ({','.join('?' * len(chunk))})", chunk):
+            if row["file_path"] in path_modules and row["file_path"] not in fresh:
+                wanted.setdefault(row["file_path"], set()).update(names[row["dst"]])
+    out = set()
+    for path, looked_for in wanted.items():
+        try:
+            text = "" if "" in looked_for else (repo_root / path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(name in text for name in looked_for):
+            out.add(path)
+    return out
+
+
+def _files_resting_on(store: GraphStore, facts: dict, nodes: dict[str, Node], class_bases: dict[str, list[str]],
+                      replaced: set[str]) -> set[str]:
+    """Unchanged files with a call that was followed through something the changed files now
+    state differently: a field's class, a return type, a method added or gone, a base."""
+    stated = {(owner, name, json.dumps(value)) for owners in facts.values() for owner, names in owners.items()
+              for name, values in names.items() if "@" not in name[1:] for value in values}
+    stated_before, known_before, bases_before = set(), set(), set()
+    for chunk in _chunks(sorted(replaced), 400):
+        marks = ",".join("?" * len(chunk))
+        stated_before |= {(row["owner"], row["name"], row["value"]) for row in store.conn.execute(
+            f"SELECT owner, name, value FROM value_facts WHERE path IN ({marks})", chunk)}
+        known_before |= {row["id"] for row in store.conn.execute(
+            f"SELECT id FROM nodes WHERE file_path IN ({marks}) AND kind IN ('class', 'function')", chunk)}
+        bases_before |= {(row["src"], row["dst"]) for row in store.conn.execute(
+            f"SELECT src, dst FROM edges WHERE kind = 'INHERITS' AND file_path IN ({marks})", chunk)}
+    changed_names = {("." if name == "@property" else "") + (
+        owner.rpartition(".")[2] if name in ("return", "yield", "@property") else name)
+        for owner, name, _ in stated ^ stated_before}
+    now = {node_id for node_id, node in nodes.items() if node.kind in ("class", "function")
+           and node.file_path in replaced}
+    changed_names |= {node_id.rpartition(".")[2] for node_id in now ^ known_before}
+    bases_now = {(cls, base) for cls, found in class_bases.items() for base in found
+                 if cls in nodes and nodes[cls].file_path in replaced}
+    changed_names |= {"^" + cls for cls, _ in bases_now ^ bases_before}
+    if not changed_names:
+        return set()
+    return {row["path"] for row in store.conn.execute("SELECT path, names FROM value_uses")
+            if row["path"] not in replaced and not changed_names.isdisjoint(row["names"].split(" "))}
+
+
+def _link_only_definition(types: Types, edges: dict[tuple[str, str, str], Edge],
+                          unplaced: set[tuple[str, str, str]], modules: dict[str, str]) -> None:
+    """`entry.controller.request_cancel()` where nothing says what `entry` is, but one class
+    in the repository has a request_cancel: linked to it, stored resolved=0 (inferred). Not
+    for names that strings, files or containers have too, nor across languages. (The call
+    sites keep the call as written: the reading tree follows names itself, and says so.)"""
+    def home(node_id: str) -> str:
+        while node_id and node_id not in modules:
+            node_id = node_id.rpartition(".")[0]
+        return modules.get(node_id, "")
+
+    def is_python(node_id: str) -> bool:
+        return home(node_id).endswith((".py", ".pyi"))
+
+    wanted: dict[bool, set[str]] = {True: set(), False: set()}
+    for _, raw, language in unplaced:
+        python, name = language == "python", raw.rpartition(".")[2]
+        if name not in (COMMON_METHODS if python else JS_COMMON_METHODS) and not name.startswith("__"):
+            wanted[python].add(name)
+    definers: dict[tuple[bool, str], list[str]] = {}
+    for function in types.functions:
+        owner, _, name = function.rpartition(".")
+        if (name in wanted[True] or name in wanted[False]) and owner in types.classes \
+                and not home(owner).endswith((".go", *TYPED_EXTENSIONS)):      # those are followed on their own
+            definers.setdefault((is_python(owner), name), []).append(owner)
+
+    def only(python: bool, name: str) -> Optional[str]:
+        owners = definers.get((python, name), ()) if name in wanted[python] else ()
+        if len(owners) == 1:
+            return f"{owners[0]}.{name}"
+        # One class and those that override it: the call is to the first.
+        for owner in owners if len(owners) <= 40 else ():
+            if all(owner in types.order(other) for other in owners):
+                return f"{owner}.{name}"
+        return None
+
+    for src, raw, language in unplaced:
+        edge = edges.get((src, raw, "CALLS"))
+        target = only(language == "python", raw.rpartition(".")[2]) if edge is not None and edge.external else None
+        if target is None or target == src:
+            continue
+        del edges[src, raw, "CALLS"]
+        known = edges.get((src, target, "CALLS"))
+        if known is not None:
+            known.count += edge.count
+            _note_raw(known, raw)
+        else:
+            edge.dst, edge.external, edge.resolved = target, False, False
+            _note_raw(edge, raw)
+            edges[src, target, "CALLS"] = edge
 
 
 def _resolve_inherited_calls(store: GraphStore, nodes: dict[str, Node],
@@ -798,17 +1196,62 @@ def derive_dispatch_links(store: GraphStore) -> int:
             if owner and f"{owner}.__init__" != src:
                 rows.append((src, f"{owner}.__init__", "INITS", file_path, line, 1, file_path))
     for cls, names in methods.items():
-        if cls not in bases:
+        if cls not in bases or classes[cls].endswith(TYPED_EXTENSIONS):
             continue
         for name in names - _NOT_DISPATCHED:
             base = nearest(cls, name, include_self=False)
             if base:
                 rows.append((f"{base}.{name}", f"{cls}.{name}", "DISPATCHES", classes[cls], 0, 0, None))
+    rows += _typed_dispatch(conn, classes, bases)
+    # Defined twice in one place, `if fast: def step(): … else: def step(): …`: calls are
+    # linked to the first, and may run any. (Not a property's setter, nor an overload stub.)
+    for node_id, decorators, file_path, language in conn.execute(
+            "SELECT id, decorators, file_path, language FROM nodes WHERE kind = 'function' AND id LIKE '%~%'"):
+        first, _, number = node_id.rpartition("~")
+        if language in OVERLOADS:                    # not defined twice: another function of the same name
+            continue
+        if number.isdigit() and not any(d.endswith((".setter", ".deleter", ".getter", "overload", ".register"))
+                                        for d in json.loads(decorators or "[]")):
+            rows.append((first, node_id, "DISPATCHES", file_path, 0, 0, None))
     conn.executemany(
         "INSERT OR IGNORE INTO edges (src, dst, kind, file_path, line, count, resolved, external, detail) "
         "VALUES (?, ?, ?, ?, ?, 1, ?, 0, NULL)",
         [(src, dst, kind, fp, line, resolved) for src, dst, kind, fp, line, resolved, _ in rows])
     return len(rows)
+
+
+def _typed_dispatch(conn, classes: dict[str, str], bases: dict[str, list[str]]) -> list[tuple]:
+    """Overrides in C++, Java, C#, Rust, PHP, Ruby, Kotlin and Swift. A method may be written
+    away from its type (`void Foo::bar()`, `impl Foo`): value_facts says whose it is. One name
+    can stand for several functions there: an override takes as many arguments."""
+    owners = {row[0]: json.loads(row[1])[0] for row in conn.execute("SELECT owner, value FROM value_facts WHERE name = '@owner'")}
+    methods: dict[str, dict[str, list[tuple[str, int]]]] = {}
+    for node_id, name, params, decorators, language in conn.execute(
+            "SELECT id, name, params, decorators, language FROM nodes WHERE kind = 'function'"):
+        owner = owners.get(node_id) or node_id.rpartition(".")[0]
+        if language in TYPED and owner in classes and not {"static", "constructor"} & set(json.loads(decorators or "[]")) \
+                and name not in (owner.rpartition(".")[2], "__construct", "initialize", "init"):
+            methods.setdefault(owner, {}).setdefault(name, []).append((node_id, len(json.loads(params or "[]"))))
+    rows = []
+    for cls, names in methods.items():
+        if cls not in bases:
+            continue
+        order, queue, seen = [], list(bases[cls]), {cls}
+        while queue:
+            base = queue.pop(0)
+            if base not in seen:
+                seen.add(base)
+                order.append(base)
+                queue.extend(bases.get(base, ()))
+        for name, mine in names.items():
+            for node_id, count in mine:
+                for base in order:
+                    theirs = methods.get(base, {}).get(name, [])
+                    match = next((one for one, many in theirs if many == count), theirs[0][0] if len(theirs) == len(mine) == 1 else None)
+                    if match:
+                        rows.append((match, node_id, "DISPATCHES", classes[cls], 0, 0, None))
+                        break
+    return rows
 
 
 def _note_raw(edge: Edge, raw: str) -> None:
@@ -820,10 +1263,12 @@ def _note_raw(edge: Edge, raw: str) -> None:
         edge.detail = f"{edge.detail}, {raw}" if edge.detail else raw
 
 
-REEXPORTS_VERSION = "2"       # 2: JavaScript default exports and `export … from`
+REEXPORTS_VERSION = "3"       # 2: JavaScript default exports and `export … from`
 # Bump when the parsers record something new: stored maps are re-read in full once
 # (summaries are kept, as for any unchanged body).
-PARSE_VERSION = "6"           # 6: TypeScript interfaces, enums, type aliases, abstract classes, implements; 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
+FOLLOWED = JAVASCRIPT | {"python", "go"}   # languages whose values are followed (value_types.py)
+HANDS_ON = FOLLOWED                        # … and whose functions used as values are found by following too
+PARSE_VERSION = "18"           # 17: C, C++, Java, C#, Rust, PHP, Ruby, Kotlin, Swift; 15: calls of a function to itself; 8: what names, fields and returns are made of; 7: imports through namespace packages and project roots; 6: TypeScript interfaces, enums, type aliases, abstract classes, implements; 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
                               # 4: one node per definition (~2 for repeats), function-local imports;
                               # 5: calls linked through an attribute or base class keep the call as written
 
@@ -1009,9 +1454,11 @@ def _run_workers(chunks: list[list[tuple[str, str]]], repo_root: Path) -> dict[s
     return results
 
 
-def _callers_of_vanished(store: GraphStore, parsed: list[ParsedFile], touched: set[str],
+def _callers_of_moved(store: GraphStore, parsed: list[ParsedFile], touched: set[str],
                          path_modules: dict[str, str]) -> set[str]:
-    """Files with an edge to a definition that the touched files no longer define."""
+    """Files with an edge to a definition the touched files no longer define, or to one
+    they define now that was outside the map when the edge was made: code that imported a
+    module before it was written stayed unlinked until it was edited itself."""
     if not touched:
         return set()
     before: set[str] = set()
@@ -1030,6 +1477,10 @@ def _callers_of_vanished(store: GraphStore, parsed: list[ParsedFile], touched: s
         files.update(row["file_path"] for row in store.conn.execute(
             f"SELECT DISTINCT file_path FROM edges WHERE dst IN ({','.join('?' * len(chunk))}) "
             "AND file_path IS NOT NULL", chunk))
+    for chunk in _chunks(sorted(now - before), 400):
+        files.update(row["file_path"] for row in store.conn.execute(
+            f"SELECT DISTINCT file_path FROM edges WHERE dst IN ({','.join('?' * len(chunk))}) "
+            "AND external = 1 AND file_path IS NOT NULL", chunk))
     return files
 
 
@@ -1187,6 +1638,12 @@ def _definition_ids(module_fqn: str, classes, functions,
     every definition is a node, none overwrites another."""
     items = sorted([("class", c) for c in classes] + [("function", f) for f in functions],
                    key=lambda pair: (pair[1].start_line, -pair[1].end_line))
+    # `@overload` stubs come before the function that runs: it gets the plain name.
+    stubs = {id(f) for f in functions if any(d.rpartition(".")[2] == "overload" for d in f.decorators)}
+    if stubs:
+        written = {f.qualname for f in functions if id(f) not in stubs}
+        items = ([pair for pair in items if id(pair[1]) not in stubs or pair[1].qualname not in written]
+                 + [pair for pair in items if id(pair[1]) in stubs and pair[1].qualname in written])
     placed: list[tuple[str, int, int, str]] = []        # (qualname, start, end, id)
     used: set[str] = set()
     out = []
@@ -1296,16 +1753,34 @@ def _is_test_path(rel_path: str) -> bool:
     return (
         any(part in _TEST_DIRS for part in parts[:-1])
         or Path(lowered).name.startswith("test_")
-        or Path(lowered).name == "conftest.py"
+        or Path(lowered).name in ("conftest.py", "tests.py")    # tests.py: Django apps
         or lowered.endswith(("_test.py", "_test.go"))
+        or (Path(lowered).suffix in TYPED_EXTENSIONS and _is_typed_test(rel_path))
         # .spec.tsx, .test.jsx, .test.mjs …: React projects keep tests beside the code
         or bool(_JS_TEST_FILE.search(lowered))
     )
 
 
+_TYPED_TEST_FILE = re.compile(r"(?:_|-)(?:unit)?(?:test|tests|unittest|spec)$|^(?:test|spec)[_-]|^Test[A-Z]|(?:[a-z0-9])(?:Test|Tests|IT|TestCase|Spec)$")
+_TYPED_TEST_DIR = re.compile(r"(?:^|[a-z._-])Tests?$|[._-]tests?$|^(?:unit|integration|e2e|functional)[_-]?tests?$|^androidTest$|^benches$", re.M)
+_TEST_MARK = re.compile(r"^(?:\w+(?:\.|::))*(?:test|fact|theory|testmethod|testcase|parameterizedtest|repeatedtest|rstest|proptest|"
+                        r"test_f|test_p|typed_test|boost_auto_test_case|boost_fixture_test_case)$", re.I)
+
+
+def _is_typed_test(rel_path: str) -> bool:
+    """FooTest.java, foo_test.cc, foo_spec.rb, src/Shop.Tests/, commonTest/."""
+    parts = Path(rel_path).parts
+    return bool(_TYPED_TEST_FILE.search(Path(rel_path).stem)) or any(_TYPED_TEST_DIR.search(part) for part in parts[:-1])
+
+
+def _marked_test(decorators: list[str]) -> bool:
+    """`#[test]`, `@Test`, `[Fact]`, gtest's `TEST(…)`: tests kept beside the code."""
+    return any(_TEST_MARK.match(mark) for mark in decorators)
+
+
 def _is_exported(name: str, pf: ParsedFile) -> bool:
     if pf.exports:
-        return name in pf.exports
+        return name in pf.exports or name == pf.default_export or name in pf.export_aliases.values()
     return not name.startswith("_")
 
 

@@ -1,6 +1,6 @@
 """Phase 4 of 0.7: Go. The static map (packages through go.mod, receiver methods across
 files, interfaces satisfied by method set) and calls seen running through per-test
-coverage, used by observe, trace / trace_failing_test and test --diff."""
+coverage, used by observe, trace / trace_bug and test --diff."""
 from __future__ import annotations
 
 import json
@@ -94,6 +94,38 @@ def test_go_declarations():
     assert set(pf.exports) >= {"Repo", "MemRepo", "NewMemRepo", "ID"}
 
 
+def test_calls_into_a_package_at_the_top_of_the_module_are_linked(tmp_path, monkeypatch):
+    """`store.New()` with store/ beside go.mod: its id starts with the import's own name,
+    and was expanded a second time (store.repo.repo.New), so the call had no target."""
+    monkeypatch.setenv("REPO_INSIGHT_DATA_DIR", str(tmp_path / "maps"))
+    root = tmp_path / "app"
+    for rel, text in {
+        "go.mod": "module example.com/app\n\ngo 1.22\n",
+        "store/repo.go": "package store\n\ntype Repo struct{}\n\nfunc New() *Repo { return &Repo{} }\n\n"
+                         "func (r *Repo) Save() {}\n",
+        "store/store.go": "package store\n\nfunc Open() *Repo { return New() }\n",
+        "api/api.go": 'package api\n\nimport "example.com/app/store"\n\n'
+                      "func Handle(r *store.Repo) { store.New(); store.Open(); r.Save() }\n",
+    }.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+
+    def calls(store):
+        return {row["dst"] for row in store.conn.execute(
+            "SELECT dst FROM edges WHERE src = 'api.api.Handle' AND kind = 'CALLS' AND external = 0")}
+    wanted = {"store.repo.New", "store.store.Open", "store.repo.Repo.Save"}
+    with GraphStore.open(root) as store:
+        index_repository(root, store)
+        assert calls(store) == wanted
+        # A map 0.7.2 built holds the wrong links: its Go files are read again.
+        store.conn.execute("UPDATE edges SET dst = 'store.repo.repo.New', external = 1 WHERE dst = 'store.repo.New'")
+        store.set_meta("schema_version", "14")
+        store.conn.commit()
+    with GraphStore.open(root) as store:
+        index_repository(root, store)
+        assert calls(store) == wanted
+
+
 def test_go_mod_says_which_imports_are_the_repositorys(tmp_path):
     (tmp_path / "go.mod").write_text("module example.com/shop\n\ngo 1.22\n", encoding="utf-8")
     (tmp_path / "tools").mkdir()
@@ -178,7 +210,7 @@ def _git(root, *args):
 
 
 @needs_go
-def test_init_observe_debug_context_and_test_diff_on_a_go_module(go_app, monkeypatch, capsys):
+def test_init_observe_codebase_search_and_test_diff_on_a_go_module(go_app, monkeypatch, capsys):
     from repo_insight.init import run_init
     from repo_insight.mcp import dispatch
     from repo_insight.mcp.service import RepoInsightService
@@ -197,10 +229,11 @@ def test_init_observe_debug_context_and_test_diff_on_a_go_module(go_app, monkeyp
     # init: the map, no agents, no embeddings
     assert run_init(go_app, yes=True, agents="", say=lambda m: None) == 0
 
-    # observe through coverage: tests reach what local variables hid from the static map
+    # observe through coverage: running one subpackage at a time keeps both packages' coverage
     with GraphStore.open(go_app) as store:
-        report = observe(store, ["go", "test", "./..."], cwd=go_app)
-        assert report.returncode == 0 and report.processes == 4, report
+        r1 = observe(store, ["go", "test", "./internal/store"], cwd=go_app)
+        r2 = observe(store, ["go", "test", "./internal/service"], cwd=go_app)
+        assert r1.returncode == 0 and r2.returncode == 0 and r2.merged
         seen = {(src, dst) for src, dst, _ in store.observed_calls()}
     assert ("internal.store.memory_test.TestSaveThenFind", "internal.store.memory.MemRepo.Find") in seen
     assert ("internal.service.service_test.TestPromote", "internal.service.service.Service.Promote") in seen
@@ -214,16 +247,16 @@ def test_init_observe_debug_context_and_test_diff_on_a_go_module(go_app, monkeyp
     assert set(selected) == {"./internal/store:TestSaveThenFind", "./internal/service:TestPromote"}, selected
     assert main(["-C", str(go_app), "test", "--diff", "--run"]) == 1        # the bug fails them
 
-    # trace_failing_test traces the failing command: what only the failing tests ran comes first
+    # trace_bug traces the failing command: what only the failing tests ran comes first
     service = RepoInsightService(go_app)
     try:
-        text = dispatch("trace_failing_test", {"issue_text": "a saved user cannot be found again",
+        text = dispatch("trace_bug", {"issue_text": "a saved user cannot be found again",
                                                "failing_test_cmd": "go test ./internal/..."}, service)
     finally:
         service.store.close()
     assert text.startswith("trace: 4 tests ran, 2 failed"), text
     first = next(line for line in text.splitlines() if line.startswith("1. "))
-    assert first.startswith("1. [runtime-trace] | internal.store.memory.MemRepo.Save |"), text
+    assert first.startswith("1. [ran] | internal.store.memory.MemRepo.Save |"), text
     assert first.endswith("| ./internal/store:TestSaveThenFind") or first.endswith("| ./internal/service:TestPromote"), text
 
 
@@ -253,7 +286,7 @@ def test_an_incremental_index_matches_a_fresh_one_when_an_interface_grows(tmp_pa
 @pytest.mark.skipif(sys.platform == "win32", reason="a shell-script stand-in for go")
 def test_go_runs_share_one_deadline_and_strip_secrets_only_when_asked(tmp_path, monkeypatch):
     """Each test's coverage run used to get the whole timeout. Keys reach go only from
-    the CLI (the user's own environment), never from trace_failing_test (child_env)."""
+    the CLI (the user's own environment), never from trace_bug (child_env)."""
     import time
 
     from repo_insight.languages.go import run_go_tests

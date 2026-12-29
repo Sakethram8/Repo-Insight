@@ -216,11 +216,12 @@ def estimate_cost(store: GraphStore, repo_root: Path, model: str,
 def estimate_plan(store: GraphStore, repo_root: Path, model: Optional[str], *,
                   limit: Optional[int] = None, include_documented: bool = False,
                   include_lowconf: bool = False, levels: Iterable[str] = LEVELS,
-                  edge_limit: int = 200, include_tests: bool = False) -> dict:
+                  edge_limit: int = 200, include_tests: bool = False, sizes: bool = True) -> dict:
     """What a run would send, per level, and what it would cost — before spending.
 
     Token counts are estimates from text length. Thinking tokens, which some
-    models spend and bill as output, are not included.
+    models spend and bill as output, are not included. *sizes* False only counts the
+    items: it reads no source, which on 80,000 functions takes most of the time.
     """
     levels = tuple(levels)
     result: dict = {"model": model, "levels": {}}
@@ -229,7 +230,7 @@ def estimate_plan(store: GraphStore, repo_root: Path, model: Optional[str], *,
         pending, needs_summary = symbols_pending(store, limit, include_documented, include_lowconf,
                                                  include_tests)
         input_tokens = flows = 0
-        for node in pending:
+        for node in pending if sizes else ():
             source = extract_source(node, repo_root) or ""
             skeleton = build_code_skeleton(source, node.language)[:SKELETON_CHAR_BUDGET]
             input_tokens += token_estimate(skeleton) + 60

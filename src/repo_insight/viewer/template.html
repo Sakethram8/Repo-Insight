@@ -509,11 +509,16 @@ function renderFolder(n) {
       <span class="n">${esc(other ? other.n + "/" : "")}</span>
       <span class="w">×${Number(e.n) || 1}</span></button>`;
   });
+  const totalItems = Number(n.c) || 0;
+  const shownCount = Number(kids.length);
+  const countText = shownCount < totalItems
+    ? `${shownCount} of ${totalItems} items shown`
+    : `${totalItems} items`;
   bodyEl.innerHTML = `
     <div class="section">
       <div class="fqn">${esc(n.f)}/</div>
       <div class="summary">${n.s ? esc(n.s) : '<span class="empty">no summary yet</span>'}</div>
-      <div class="meta"><span class="tag">folder</span>${Number(n.c) || 0} items</div>
+      <div class="meta"><span class="tag">folder</span>${esc(countText)}</div>
     </div>
     ${section("contains", kids.map(row))}
     ${section("depends on", weighted(deps, "out"))}

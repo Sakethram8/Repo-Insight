@@ -146,6 +146,7 @@ class TraceReport:
     suspects: list[Suspect] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     output: str = ""                 # the command's output, when captured
+    not_started: str = ""            # why the command could not be started at all
 
 
 OUTPUT_KEPT = 20_000
@@ -189,6 +190,8 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
     from .observe import node_mapper
     repo_root = Path(store.repo_root).resolve()
     go_ran = _go_spectrum(store, command, repo_root, cwd, timeout, env)
+    if isinstance(go_ran, TraceReport):
+        return go_ran
     if go_ran is not None:
         return _rank(store, repo_root, go_ran, issue, text, shown, command)
     with tempfile.TemporaryDirectory(prefix="ri-trace-") as tmp:
@@ -205,9 +208,7 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
         try:
             returncode, output, timed_out = _run(command, cwd, env, capture, timeout)
         except OSError as exc:
-            report = TraceReport(returncode=127)
-            report.notes.append(f"could not run {command[0]}: {exc.strerror or exc}")
-            return report
+            return _not_started(command, exc.strerror or exc)
         records = []
         for path in sorted(glob.glob(str(out / "tests.*.jsonl"))):
             for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -233,6 +234,11 @@ def trace(store: GraphStore, command: list[str], issue: Optional[str] = None,
     return _rank(store, repo_root, (returncode, output, ran, failed, notes), issue, text, shown, command)
 
 
+def _not_started(command: list[str], why) -> TraceReport:
+    message = f"could not run {command[0]}: {why}"
+    return TraceReport(returncode=127, notes=[message], not_started=message)
+
+
 def _go_spectrum(store, command, repo_root, cwd, timeout, env=None):
     """For `go test …`: each test's outcome, then the functions its own coverage ran."""
     from .languages.go import covered_functions, go_modules, is_go_test_command, run_go_tests
@@ -242,7 +248,7 @@ def _go_spectrum(store, command, repo_root, cwd, timeout, env=None):
         returncode, tests, output = run_go_tests(command, repo_root, cwd=cwd, timeout=timeout,
                                                  env=env)
     except (OSError, subprocess.SubprocessError) as exc:
-        return 127, "", {}, {}, [f"could not run {command[0]}: {exc}"]
+        return _not_started(command, getattr(exc, "strerror", None) or exc)
     ran = {f"{t.package}.{t.name}": covered_functions(store, t.covered) for t in tests}
     failed = {f"{t.package}.{t.name}": t.failed for t in tests}
     return returncode, output[-OUTPUT_KEPT:], ran, failed, []

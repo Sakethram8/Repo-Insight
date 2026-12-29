@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 
 import numpy as np
@@ -73,6 +74,12 @@ class TestSummaryLifecycle:
 
 
 class TestDeletion:
+    def test_forgetting_more_files_than_a_query_takes(self, store):
+        # webpack: 40,000 files, and `index` ended in "too many SQL variables".
+        if hasattr(store.conn, "setlimit"):                # Python 3.11
+            store.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        assert store.forget_files(f"src/{n}.js" for n in range(1500)) == 0
+
     def test_forgetting_a_file_removes_its_nodes_and_edges(self, store):
         store.upsert_nodes([make_node("a.b", file_path="a.py"),
                             make_node("c.d", file_path="c.py")])

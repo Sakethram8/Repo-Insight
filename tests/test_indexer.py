@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sys
 
+import pytest
+
 from repo_insight.indexer import index_repository
 from repo_insight.store import GraphStore
 
@@ -224,6 +226,62 @@ class TestWhichFoldersAreLeftOut:
         self._write(tmp_path, "build/lib/app.py", "dist/app.py", "venv/lib/x.py", "app.py")
         assert self._names(tmp_path) == ["app.py"]
 
+    def test_configured_exclude_globs_skip_and_prune_files(self, tmp_path, monkeypatch):
+        from repo_insight.config import set_value, shared_config_path
+        from repo_insight.store import GraphStore
+
+        monkeypatch.setenv("REPO_INSIGHT_DATA_DIR", str(tmp_path / "maps"))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        repo = tmp_path / "repo"
+        self._write(repo, "src/app.py", "benchmarks/run.py", "benchmarks/agent/mini.py",
+                    "examples/demo.py", "src/gen/api.pb.py")
+        with GraphStore.open(repo) as store:
+            index_repository(repo, store)
+            assert store.get_node("benchmarks.run.f") is not None
+
+            set_value(shared_config_path(repo), "index.exclude",
+                      ["benchmarks/**", "examples", "*.pb.py"])
+            assert self._names(repo) == ["src/app.py"]
+            report = index_repository(repo, store)
+            assert report.files_removed == 4
+            assert store.get_node("benchmarks.run.f") is None
+            assert store.get_node("src.app.f") is not None
+
+
+    def test_exclude_globs(self):
+        from repo_insight.parse import compile_excludes
+        cases = {
+            "benchmarks/**": (["benchmarks/a.py", "benchmarks/x/y.py"], ["src/benchmarks/a.py", "benchmarks2/a.py"]),
+            "examples": (["examples/a.py", "examples"], ["src/examples/a.py", "examples_x.py"]),
+            "docs/": (["docs/conf.py"], ["src/docs/conf.py"]),
+            "./tools/*.py": (["tools/gen.py"], ["tools/sub/gen.py"]),
+            "*.pb.py": (["a.pb.py", "src/gen/api.pb.py"], ["src/pb.py/a.py", "apb.py"]),
+            "src/**/gen_*.py": (["src/gen_a.py", "src/x/y/gen_b.py"], ["gen_a.py", "src/x/a_gen.py"]),
+            "**/vendor/**": (["vendor/a.js", "web/vendor/x/a.js"], ["web/vendors/a.js"]),
+            "**/a/*/b/**/c.py": (["a/x/b/c.py", "z/a/a/x/b/q/c.py"], ["a/b/c.py"]),
+            "pages/[id].ts?": (["pages/[id].tsx"], ["pages/i.tsx"]),
+        }
+        for pattern, (out, kept) in cases.items():
+            excluded = compile_excludes([pattern])
+            assert [p for p in out if not excluded(p)] == [], pattern
+            assert [p for p in kept if excluded(p)] == [], pattern
+        assert not compile_excludes(["", "  ", "/"])("a.py")
+
+    def test_a_hostile_exclude_pattern_cannot_stall_the_index(self):
+        """A cloned repository may set index.exclude: as one regular expression, `*a*a…b`
+        against a long name backtracked for hours."""
+        import time
+
+        from repo_insight.config import shared_key_allowed
+        from repo_insight.parse import compile_excludes
+        patterns = ["*a" * 90 + "b", "**/" * 60 + "b", "**a" * 60 + "b", "a/" + "**/a/" * 38 + "b", "?*" * 90 + "b"]
+        assert shared_key_allowed("index.exclude", patterns)
+        excluded = compile_excludes(patterns)
+        started = time.perf_counter()
+        assert not excluded("a" * 250 + ".py")
+        assert not excluded("/".join(["a"] * 400) + "/a.py")
+        assert time.perf_counter() - started < 2
+
 
 class TestParallelParsing:
     def test_a_parallel_index_matches_a_serial_one(self, tmp_path, monkeypatch):
@@ -420,3 +478,25 @@ class TestSkippingWholeRepoPasses:
             assert store.conn.execute("SELECT 1 FROM boundaries WHERE node_id = 'shop.tool.run' "
                                       "AND kind = 'script'").fetchone()
         assert self._derived(repo) == self._fresh(tmp_path, files, "fresh3")
+
+
+def test_a_file_the_parser_fails_on_costs_only_itself(tmp_path, monkeypatch):
+    from repo_insight import parse
+    from repo_insight.languages.python import PythonAdapter
+    (tmp_path / "good.py").write_text("def fine(): return 1\n")
+    (tmp_path / "odd.py").write_text("def strange(): return 1\n")
+    real = PythonAdapter.parse_file
+
+    def failing(self, path, content, parser=None):
+        if str(path) == "odd.py":
+            raise AttributeError("a line nobody thought of")
+        return real(self, path, content, parser)
+
+    monkeypatch.setattr(PythonAdapter, "parse_file", failing)
+    with pytest.raises(AttributeError):                     # the tests are strict (conftest.py)
+        parse.parse_source(b"", "odd.py")
+    monkeypatch.delenv("REPO_INSIGHT_STRICT")
+    report = index_repository(tmp_path, rebuild=True)
+    assert [line.split(":")[0] for line in report.parse_errors] == ["odd.py"]
+    with GraphStore.open(tmp_path) as store:
+        assert store.get_node("good.fine") is not None

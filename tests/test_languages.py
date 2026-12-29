@@ -26,7 +26,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "ts_app"
 
 def test_every_language_is_an_adapter():
     names = [a.name for a in registry.adapters]
-    assert names == ["python", "javascript", "typescript", "go"]
+    assert names == ["python", "javascript", "typescript", "go", "c", "cpp", "java", "csharp", "rust", "php", "ruby", "kotlin", "swift"]
     assert all(isinstance(a, LanguageAdapter) for a in registry.adapters)
     assert registry.for_path("a/b.tsx").name == "typescript" and language_of("x.mjs") == "javascript"
     assert registry.for_path("README.md") is None
@@ -47,6 +47,28 @@ def test_a_missing_grammar_leaves_its_extensions_out():
             return None
     mine = LanguageRegistry([PythonAdapter(), JavaScriptAdapter(), Absent()])
     assert mine.for_path("a.ts") is None and ".ts" not in mine.extensions()
+    assert mine.missing_extensions() == {".ts": "typescript", ".tsx": "typescript"}
+
+
+def test_indexing_reports_files_skipped_when_a_grammar_is_missing(tmp_path, monkeypatch, capsys):
+    from repo_insight.cli import main
+
+    monkeypatch.setenv("REPO_INSIGHT_DATA_DIR", str(tmp_path / "maps"))
+    repo = tmp_path / "poly"
+    repo.mkdir()
+    (repo / "app.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    (repo / "ui.ts").write_text("export function run() {}\n", encoding="utf-8")
+    (repo / "View.tsx").write_text("export const View = () => null\n", encoding="utf-8")
+
+    class Absent(TypeScriptAdapter):
+        def grammar(self, extension):
+            return None
+
+    mine = LanguageRegistry([PythonAdapter(), JavaScriptAdapter(), Absent()])
+    monkeypatch.setattr("repo_insight.parse._registry", lambda: mine)
+    assert main(["index", str(repo), "--no-embed"]) == 0
+    out = capsys.readouterr().out
+    assert "2 typescript files skipped" in out
 
 
 # -- TypeScript's own declarations -----------------------------------------------------

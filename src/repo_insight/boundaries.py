@@ -342,7 +342,7 @@ def detect(store: GraphStore, repo_root: str | Path) -> list[Boundary]:
                     line=row["line"])
         for row in conn.execute(f"SELECT src, dst, detail, line FROM flow_sites WHERE kind = 'CALLS' "
                                 f"AND src IN ({marks}) AND dst LIKE '%.as_view'", sorted(urlconfs)):
-            view = row["detail"] or row["dst"].removesuffix(".as_view")
+            view = row["detail"] if row["detail"] in nodes else row["dst"].removesuffix(".as_view")
             dst = nodes.get(view)
             if dst is not None and dst["kind"] == "class" and not dst["is_test"]:
                 add(view, "entry", "route", f"named in {nodes[row['src']]['file_path']}",

@@ -144,6 +144,24 @@ def test_a_base_revision_and_json(shop, capsys):
     assert data["command"][1:3] == ["-m", "pytest"] and len(data["tests"]) == 2
 
 
+def test_deleting_a_function_selects_the_tests_of_what_still_uses_it(shop, capsys):
+    edit(shop, "shop/pricing.py", "def _clean(prices):\n    return [p for p in prices if p is not None]\n\n", "")
+    capsys.readouterr()
+    assert main(["-C", str(shop), "test", "--diff", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["deleted"] == [{"fqn": "shop.pricing._clean", "kind": "function", "file": "shop/pricing.py",
+                                "still_used_by": ["shop.pricing.total"]}]
+    assert data["changed"] == []                       # not the function next to the deletion
+    assert {t["run"] for t in data["tests"]} == {"tests/test_pricing.py::test_total",
+                                                 "tests/test_pricing.py::test_discount"}
+
+
+def test_deleting_a_file_selects_the_tests_that_used_it(shop, capsys):
+    (shop / "shop/shipping.py").unlink()
+    assert selected(shop, capsys) == ["tests/test_shipping.py::TestFee::test_heavy",
+                                      "tests/test_shipping.py::TestFee::test_light"]
+
+
 def test_run_executes_only_the_selected_tests(shop, capsys, monkeypatch):
     edit(shop, "shop/shipping.py", "return 5 if", "return 6 if")       # breaks test_light only
     import repo_insight.affected as module
