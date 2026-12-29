@@ -164,9 +164,9 @@ The browser map gains a second view:
   Framework rules (§3) cover the common cases; the rest is labelled, not hidden.
 - **Resolution errors** put a function under the wrong parent. The resolver's tests
   matter more once the tree depends on them.
-- **Languages**: Python and JS/TS only. C (the Linux kernel, CPython's core) needs
-  its own parser and entry rules (`main`, syscalls, `module_init`, `EXPORT_SYMBOL`);
-  it is a later step.
+- **Languages**: written when the map read Python and JS/TS only. Go followed, and 0.8.0
+  added C, C++, Java, C#, Rust, PHP, Ruby, Kotlin and Swift. Entry rules for these
+  nine (`main`; for C also syscalls, `module_init`, `EXPORT_SYMBOL`) are still a later step.
 
 ## 11. Build order and checks
 

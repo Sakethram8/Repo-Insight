@@ -101,6 +101,42 @@ class TestFolders:
     def test_the_repo_root_is_not_drawn(self, indexed):
         assert "<repo>" not in {n["id"] for n in build_payload(indexed)["nodes"]}
 
+    def test_monorepo_module_cap_trims_leaf_modules_and_empty_folders_while_keeping_stories(
+            self, tmp_path, monkeypatch):
+        from repo_insight.indexer import index_repository
+        from repo_insight.store import GraphStore
+
+        monkeypatch.setenv("REPO_INSIGHT_EMBED_BACKEND", "none")
+        monkeypatch.setenv("REPO_INSIGHT_DATA_DIR", str(tmp_path / "maps"))
+        root = tmp_path / "mono"
+        (root / "core").mkdir(parents=True)
+        (root / "core" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "core" / "hub.py").write_text("def shared():\n    return 1\n", encoding="utf-8")
+        (root / "cli.py").write_text(
+            "from core.hub import shared\ndef main():\n    return shared()\nif __name__ == '__main__':\n    main()\n",
+            encoding="utf-8",
+        )
+        for i in range(60):
+            leaf = root / "plugins" / f"p{i:03d}"
+            leaf.mkdir(parents=True)
+            code = "from core.hub import shared\ndef run():\n    return shared()\n" if i < 5 else "def idle():\n    return 0\n"
+            (leaf / "mod.py").write_text(code, encoding="utf-8")
+
+        with GraphStore.open(root) as store:
+            index_repository(root, store)
+            payload = build_payload(store, max_nodes=30, max_modules=12)
+
+        assert payload["stats"]["modules_total"] == 63
+        assert payload["stats"]["modules_shown"] == 12
+        ids = {n["id"] for n in payload["nodes"]}
+        # Entry point and its story module survive; idle plugin folders with 0 kept modules are pruned
+        assert {"cli", "cli.main", "core.hub", "core.hub.shared"} <= ids
+        kept_modules = {n["id"] for n in payload["nodes"] if n["k"] == "module"}
+        for n in payload["nodes"]:
+            if n["k"] in ("function", "class") and n["m"]:
+                assert n["m"] in kept_modules
+        assert payload["stats"]["directories"] < 20
+
 
 class TestPacking:
     """Folder layout: discs packed without overlap, compact even when flat and large."""

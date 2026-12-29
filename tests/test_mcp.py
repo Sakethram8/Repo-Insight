@@ -159,13 +159,13 @@ class TestStdioServer:
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = await session.list_tools()
-                    call = await session.call_tool("inspect_symbol", {"symbol_id": "app.auth.login"})
+                    call = await session.call_tool("read_symbol", {"symbol": "app.auth.login"})
                     hidden = await session.call_tool("get_source", {"fqn": "app.auth.login"})
                     return ({t.name for t in tools.tools}, call.content[0].text,
                             json.loads(hidden.content[0].text))
 
         names, source, hidden = asyncio.run(asyncio.wait_for(exchange(), timeout=30))
-        assert names == {"debug_context", "inspect_symbol"}
+        assert names == {"codebase_search", "read_symbol", "blast_radius", "trace_bug", "check_changes"}
         assert source.startswith("app.auth.login | function | app/auth.py:")   # plain text
         assert "def login" in source
         assert "unknown tool" in hidden["error"]       # 0.5's tools are not reachable by default
@@ -216,14 +216,19 @@ class TestStdioServer:
                 async with ClientSession(read, write) as session:
                     init = await session.initialize()
                     tools = await session.list_tools()
-                    call = await session.call_tool("debug_context", {"issue_text": "authenticate login"})
-                    missing = await session.call_tool("inspect_symbol", {"symbol_id": "no_such_thing"})
+                    call = await session.call_tool("codebase_search", {"query": "authenticate login"})
+                    missing = await session.call_tool("read_symbol", {"symbol": "no_such_thing"})
                     return init, tools, call, missing
 
         init, tools, call, missing = asyncio.run(asyncio.wait_for(exchange(), timeout=60))
-        assert "not in the map" in missing.content[0].text
-        assert "debug_context" in init.instructions
+        assert missing.content[0].text.startswith("error: 'no_such_thing' is not in the map")
+        assert missing.is_error
+        assert "codebase_search" in init.instructions
         assert all("repo" in tool.input_schema["properties"] for tool in tools.tools)
+        hints = {tool.name: tool.annotations for tool in tools.tools}
+        assert hints["trace_bug"].destructive_hint and not hints["trace_bug"].read_only_hint
+        assert hints["codebase_search"].read_only_hint and not hints["codebase_search"].destructive_hint
+        assert all(h is not None and h.open_world_hint is False for h in hints.values())
         assert not call.is_error
         assert "app.auth.login" in call.content[0].text
         assert store_path(git_repo).exists()

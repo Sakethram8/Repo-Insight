@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "repo-insight": {
-      "command": "venv/bin/python",
-      "args": ["-m", "repo_insight.mcp", "--repo", "."]
+      "command": "repo-insight",
+      "args": ["serve", "--repo", "."]
     }
   }
 }

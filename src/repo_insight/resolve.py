@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
@@ -77,6 +78,45 @@ def build_module_fqn_map(parsed_files: list["ParsedFile"],
     return result
 
 
+def module_ids(file_paths: Iterable[str]) -> dict[str, str]:
+    """{file path: module id} for a whole repository, no two files the same.
+
+    Two files can earn one name: `app/main.py` in each of two services, `tests/` packages
+    in several projects, `gate.py` beside `gate.ts`. Sharing the id, one file replaced the
+    other in the map (198 of AiSOC's 3,662 were missing). The name stays with the file whose
+    path it is, or with the only one that is not a test; otherwise nobody gets it, so that
+    `import app.main` from outside both services links to neither. The rest are named by
+    their path."""
+    paths = sorted({path.replace("\\", "/") for path in file_paths})
+    packages = find_package_dirs(paths)
+    ids = {path: _file_path_to_module_fqn(path, packages) for path in paths}
+    sharing: dict[str, list[str]] = {}
+    for path, name in ids.items():
+        sharing.setdefault(name, []).append(path)
+    taken = set(sharing)
+    for name in sorted(name for name, files in sharing.items() if len(files) > 1):
+        files = sorted(sharing[name], key=lambda path: (path.endswith(".pyi"), _in_tests(path), path))
+        code = [path for path in _python_modules(files) if not _in_tests(path)]
+        keeper = next((path for path in files if _file_path_to_module_fqn(path) == name),
+                      code[0] if len(code) == 1 else None)
+        for path in files:
+            if path == keeper:
+                continue
+            by_path = _file_path_to_module_fqn(path)
+            choices = [by_path, f"{by_path}_{path.rpartition('.')[2]}"]
+            new, number = next((c for c in choices if c not in taken), None), 2
+            while new is None:
+                candidate = f"{choices[1]}_{number}"
+                new, number = (candidate if candidate not in taken else None), number + 1
+            taken.add(new)
+            ids[path] = new
+    return ids
+
+
+def _in_tests(path: str) -> bool:
+    return any(part in ("test", "tests", "testing", "fixtures", "examples") for part in path.split("/")[:-1])
+
+
 def find_package_dirs(file_paths: Iterable[str]) -> set[str]:
     """Directories that are Python packages: those with an __init__.py, and folders
     without one that sit inside a package (namespace packages, PEP 420).
@@ -102,11 +142,15 @@ def find_package_dirs(file_paths: Iterable[str]) -> set[str]:
     return packages
 
 
-# Files that stand for their containing directory rather than a module of
-# their own: Python packages and JS/TS barrel files.
-_INDEX_STEMS = frozenset({"__init__", "index"})
+def _stands_for_its_folder(path: PurePosixPath) -> bool:
+    """A Python package's __init__.py, or a JS/TS index file. (Python's own index.py is an
+    ordinary module: treated as a package file, it replaced its package in the map.)"""
+    return path.stem == ("__init__" if path.suffix in (".py", ".pyi") else "index") and path.suffix not in _NO_INDEX
 
-_SOURCE_SUFFIXES = (".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go")
+
+_NO_INDEX = (".go", ".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++", ".ipp", ".tpp", ".inl",
+             ".java", ".cs", ".rs", ".php", ".rb", ".rake", ".kt", ".kts", ".swift")
+_SOURCE_SUFFIXES = (".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", *_NO_INDEX)
 
 
 def _file_path_to_module_fqn(file_path: str,
@@ -128,7 +172,7 @@ def _file_path_to_module_fqn(file_path: str,
     path = PurePosixPath(file_path.replace("\\", "/"))
     stem = path.stem if path.suffix in _SOURCE_SUFFIXES else path.name
     dirs = list(path.parent.parts)
-    tail: list[str] = [] if stem in _INDEX_STEMS and path.suffix != ".go" else [stem]
+    tail: list[str] = [] if _stands_for_its_folder(path) else [stem]
 
     # Only trim when the file actually sits in a package. A test or script in a
     # plain directory keeps its full path as its identity, so two same-named
@@ -145,7 +189,8 @@ def _file_path_to_module_fqn(file_path: str,
                 break
         dirs = dirs[root:]
 
-    return ".".join(p for p in dirs + tail if p and p != ".")
+    # An index.js or __init__.py at the top of the repository has no folder to be named after.
+    return ".".join(p for p in dirs + tail if p and p != ".") or stem
 
 
 
@@ -154,9 +199,89 @@ def _file_path_to_module_fqn(file_path: str,
 # Python relative imports under a source root
 # ---------------------------------------------------------------------------
 
+def _python_modules(paths: Iterable[str]) -> list[str]:
+    """The Python files among *paths*, without a .pyi stub whose .py is there too."""
+    paths = {path for path in paths if path.endswith((".py", ".pyi"))}
+    return sorted(path for path in paths if not (path.endswith(".pyi") and path[:-1] in paths))
+
+
+_PROJECT_FILES = ("pyproject.toml", "setup.py", "setup.cfg")
+
+
+class ImportNames:
+    """What `import a.b.c` can mean when no module has that id.
+
+    An id uses only the folders that are packages, but code also imports through folders
+    without an __init__.py (`repowise/cli/…` split over packages/cli/src and
+    packages/core/src) and through a `src/` that has one. Of 19 repositories created in
+    2026, three lost 94-98% of their own imports that way, and with them the links between
+    files. Here every Python file is listed under each name it has from an *import root*:
+
+    - a project root: a folder with a pyproject.toml, setup.py or setup.cfg, or named src;
+      its modules can be imported from anywhere;
+    - any other folder that is not itself a package, for the files beside or below it
+      (a script and its helpers).
+
+    A folder inside a package is no root: in `openharness/mcp/types.py`, `mcp.types` is
+    the installed library, not that file."""
+
+    def __init__(self, module_fqn_map: dict[str, str], repo_root: Optional[Path] = None) -> None:
+        paths = _python_modules(module_fqn_map)
+        packages = {path.rpartition("/")[0] for path in paths if path.endswith("__init__.py")}
+        self.known = {module_fqn_map[path] for path in paths}
+        project: dict[str, bool] = {}
+
+        def is_project(folder: str) -> bool:
+            if folder not in project:
+                project[folder] = folder.rpartition("/")[2] == "src" or (
+                    folder not in packages and repo_root is not None
+                    and any((Path(repo_root) / folder / name).is_file() for name in _PROJECT_FILES))
+            return project[folder]
+
+        # name -> [(root folder, first folder or file under it, is a project root, module id,
+        #           that first folder is a package)]
+        self.places: dict[str, list[tuple[str, str, bool, str, bool]]] = {}
+        for path in sorted(paths):
+            *folders, file = path.split("/")
+            stem = file.rpartition(".")[0]
+            parts = folders if stem == "__init__" else [*folders, stem]
+            for cut in range(len(parts)):
+                root = "/".join(folders[:cut])
+                if is_project(root) or root not in packages:
+                    top = "/".join(parts[:cut + 1])
+                    self.places.setdefault(".".join(parts[cut:]), []).append(
+                        (root, top, is_project(root), module_fqn_map[path], top in packages))
+
+    def find(self, module: str, importer: str) -> Optional[str]:
+        """The id of the module *importer* means by *module*, or None when it is outside
+        the repository or could be more than one."""
+        places = self.places.get(module)
+        if not places or module.partition(".")[0] in sys.stdlib_module_names:
+            return None
+        if module in self.known and len({place[3] for place in places}) == 1:
+            return None                                   # its id already, and nobody else's
+        near = [place for place in places
+                if (not place[0] or importer.startswith(place[0] + "/"))
+                and (place[2] or place[4] or not importer.startswith(place[1] + "/"))]
+        if near:
+            closest = max(len(place[0]) for place in near)
+            found = {place[3] for place in near if len(place[0]) == closest}
+        else:
+            found = {place[3] for place in places if place[2]}
+        return found.pop() if len(found) == 1 else None
+
+    def changed_since(self, before: "ImportNames") -> set[str]:
+        """Names, and ids behind them, that another set of files gives another meaning."""
+        names = {name for name in self.places.keys() | before.places.keys()
+                 if self.places.get(name) != before.places.get(name)}
+        return names | {place[3] for name in names
+                        for place in (*self.places.get(name, ()), *before.places.get(name, ()))}
+
+
 def remap_python_imports(
     parsed_files: list["ParsedFile"],
     module_fqn_map: dict[str, str],
+    repo_root: Optional[Path] = None,
 ) -> None:
     """Rewrite path-derived import targets to package-aware FQNs, in place.
 
@@ -166,14 +291,12 @@ def remap_python_imports(
     Mirrors resolve_js_imports, which does the same job for path specifiers.
     """
     alias = {}
-    for file_path, module_fqn in module_fqn_map.items():
-        if not file_path.endswith((".py", ".pyi")):
-            continue
+    for file_path in _python_modules(module_fqn_map):
+        module_fqn = module_fqn_map[file_path]
         path_derived = _file_path_to_module_fqn(file_path)
         if path_derived != module_fqn:
             alias[path_derived] = module_fqn
-    if not alias:
-        return
+    names = ImportNames(module_fqn_map, repo_root)
 
     # Longest aliased prefix first, found by walking up the dotted name: a handful of
     # lookups per import. (Scanning every alias for every import was 465 million
@@ -188,6 +311,16 @@ def remap_python_imports(
                 if prefix in alias:
                     imp.module = ".".join([alias[prefix], *parts[cut:]])
                     break
+            else:
+                found = names.find(imp.module, pf.file_path)
+                if found is None and imp.imported_name not in (None, "*") and imp.module not in names.known:
+                    # `from fromager import resolver`, fromager/ a folder with no __init__.py:
+                    # there is no module of that name, but there is a fromager/resolver.py.
+                    part = names.find(f"{imp.module}.{imp.imported_name}", pf.file_path)
+                    if part is not None:
+                        imp.module, imp.alias, imp.imported_name = part, imp.alias or imp.imported_name, None
+                        continue
+                imp.module = found or imp.module
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +334,7 @@ _JS_CANDIDATE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 def resolve_js_imports(
     parsed_files: list["ParsedFile"],
     module_fqn_map: dict[str, str],
-    aliases: Optional[list] = None,
+    aliases=None,
 ) -> None:
     """Rewrite JS/TS import specifiers into module FQNs, in place.
 
@@ -229,7 +362,7 @@ def resolve_js_specifier(
     specifier: str,
     importer_path: str,
     known_paths: set[str],
-    aliases: Optional[list] = None,
+    aliases=None,
 ) -> Optional[str]:
     """Resolve a JS/TS specifier to a repo file path, or None.
 
@@ -241,7 +374,9 @@ def resolve_js_specifier(
         if not aliases:
             return None   # bare specifier — an external package
         from .parse.js_aliases import apply_alias
-        for candidate in apply_alias(specifier, aliases):
+        given = apply_alias(specifier, aliases) if isinstance(aliases, list) \
+            else aliases.candidates(specifier, importer_path.replace("\\", "/"))
+        for candidate in given:
             found = _existing_js_file(candidate, known_paths)
             if found is not None:
                 return found
@@ -256,18 +391,25 @@ def resolve_js_specifier(
             target = target.parent
         else:
             target = target / part
-    return _existing_js_file(str(target).lstrip("./"), known_paths)
+    found = "/".join(part for part in target.parts if part not in (".", ".."))
+    return _existing_js_file(found, known_paths)
 
 
 def _existing_js_file(candidate: str, known_paths: set[str]) -> Optional[str]:
     if candidate in known_paths:
         return candidate
+    # `import "./db.js"` in TypeScript names what db.ts is compiled to.
+    stem, dot, extension = candidate.rpartition(".")
+    for source in {"js": ("ts", "tsx"), "jsx": ("tsx",), "mjs": ("mts",), "cjs": ("cts",)}.get(extension, ()):
+        if f"{stem}.{source}" in known_paths:
+            return f"{stem}.{source}"
     for suffix in _JS_CANDIDATE_SUFFIXES:
         if f"{candidate}{suffix}" in known_paths:
             return f"{candidate}{suffix}"
+    folder = f"{candidate}/" if candidate else ""             # `from "."` at the top
     for suffix in _JS_CANDIDATE_SUFFIXES:
-        if f"{candidate}/index{suffix}" in known_paths:
-            return f"{candidate}/index{suffix}"
+        if f"{folder}index{suffix}" in known_paths:
+            return f"{folder}index{suffix}"
     return None
 
 # ---------------------------------------------------------------------------
@@ -351,6 +493,9 @@ def _process_import(imp, module_fqn: str, module_fqn_map: dict[str, str], table:
 ReexportEntry = tuple[str, str, Optional[str]]
 
 
+JS_LANGUAGES = frozenset({"javascript", "typescript", "tsx", "jsx"})
+
+
 def barrel_reexports(
     parsed_files: list["ParsedFile"],
     module_fqn_map: dict[str, str],
@@ -364,17 +509,39 @@ def barrel_reexports(
     by_module = {module_fqn_map[pf.file_path]: pf for pf in parsed_files
                  if pf.file_path in module_fqn_map}
 
-    def public_names(module: str) -> list[str]:
+    ours = set(module_fqn_map.values())
+
+    def public_names(module: str, seen: frozenset[str] = frozenset()) -> list[str]:
         """What `from <module> import *` brings in: its __all__, else its public
-        top-level classes and functions."""
+        top-level classes and functions and what it imported from this repository itself
+        (pde/grids/__init__.py defines nothing: it imports CartesianGrid from .cartesian)."""
         source = by_module.get(module)
         if source is None:
             return public_names_of(module) if public_names_of else []
+        if source.language in JS_LANGUAGES:
+            # `export *` passes on what the module exports itself and what it re-exports,
+            # by another `export *` too: zod's z.string goes through three of them.
+            names = [*source.exports, *source.export_aliases]
+            for imp in source.imports:
+                if not imp.reexport:
+                    continue
+                if imp.imported_name != "*":
+                    names += [name for name in (imp.alias or imp.imported_name,) if name]
+                elif imp.module != module and imp.module not in seen:
+                    names += public_names(imp.module, seen | {module})
+            return [name for name in dict.fromkeys(names) if name != "default"]
         if source.exports:
             return list(source.exports)
         names = [c.name for c in source.classes if "." not in c.qualname]
         names += [f.name for f in source.functions if f.qualname == f.name]
-        return [name for name in names if not name.startswith("_")]
+        for imp in source.imports if source.language == "python" else ():
+            if imp.scope or imp.module not in ours or imp.imported_name is None:
+                continue
+            if imp.imported_name != "*":
+                names.append(imp.alias or imp.imported_name)
+            elif imp.module != module and imp.module not in seen:
+                names += public_names(imp.module, seen | {module})
+        return [name for name in dict.fromkeys(names) if not name.startswith("_")]
 
     result: dict[str, tuple[list[ReexportEntry], set[str]]] = {}
     for pf in parsed_files:
@@ -389,13 +556,29 @@ def barrel_reexports(
         if not python and pf.default_export:
             # `import Page from './page'` binds page.default: name the real node.
             entries.append((f"{pkg_module}.default", _local_target(pf, pkg_module, pf.default_export), None))
+        if not python and pf.api_names:
+            # CommonJS: require('./reply') is what the file hands out, `import x from` it too.
+            entries.append((pkg_module, f"{pkg_module}.default", None) if pf.default_export else
+                           (f"{pkg_module}.default", pkg_module, None))
+        if not python:
+            # const numberType = ZodNumber.create; export { numberType as number }
+            entries += [(f"{pkg_module}.{alias}", _local_target(pf, pkg_module, name), None)
+                        for alias, name in pf.export_aliases.items() if alias != name]
+            # import * as z from "./external.js"; export { z }
+            handed = {imp.alias or imp.imported_name for imp in pf.imports if not imp.reexport and not imp.scope}
+            for name in pf.exports:
+                target = _local_target(pf, pkg_module, name) if name in handed else None
+                if target is not None and target != f"{pkg_module}.{name}":
+                    entries.append((f"{pkg_module}.{name}", target, None))
         for imp in pf.imports:
             if not python and not imp.reexport:
                 continue                             # JS: only `export … from` re-exports
             if python and imp.scope:
                 continue                             # an import inside a function exports nothing
             if imp.imported_name is None:
-                if not python and imp.alias:         # export * as ns from 'm'
+                if imp.alias == "module.exports":    # module.exports = require('m')
+                    entries.append((pkg_module, imp.module, None))
+                elif not python and imp.alias:       # export * as ns from 'm'
                     entries.append((f"{pkg_module}.{imp.alias}", imp.module, None))
                 continue
             if imp.imported_name == "*":
@@ -405,6 +588,10 @@ def barrel_reexports(
             else:
                 entries.append((f"{pkg_module}.{imp.alias or imp.imported_name}",
                                 f"{imp.module}.{imp.imported_name}", None))
+        if not python:                               # exported values: public, though not in the map
+            named = {alias for alias, _, _ in entries} | {f"{pkg_module}.{one.qualname}"
+                                                          for one in (*pf.classes, *pf.functions)}
+            entries += [(name, name, None) for one in pf.exports if (name := f"{pkg_module}.{one}") not in named]
         result[pf.file_path] = (entries, stars)
     return result
 
@@ -412,9 +599,8 @@ def barrel_reexports(
 def _local_target(pf: "ParsedFile", module: str, name: str) -> str:
     """What *name* means at the top of *pf*: an import's target, else its own node."""
     for imp in pf.imports:
-        if (imp.alias or imp.imported_name) == name and imp.imported_name not in (None, "*") \
-                and not imp.reexport:
-            return f"{imp.module}.{imp.imported_name}"
+        if (imp.alias or imp.imported_name) == name and imp.imported_name != "*" and not imp.reexport:
+            return f"{imp.module}.{imp.imported_name}" if imp.imported_name else imp.module
     return f"{module}.{name}"
 
 
@@ -423,7 +609,12 @@ def reexport_map_from(entries: Iterable[ReexportEntry], modules: set[str]) -> di
     same name, and a name that is a real module is never an alias: without that, an
     import inside a function of django/__init__.py (`from django.apps import apps`)
     made "django.apps" mean "django.apps.apps", and every name under the package was
-    rewritten round after round."""
+    rewritten round after round.
+
+    Nor is a module under such a name part of the alias: src/index.ts with
+    `export {compile} from './compile/compile.js'` makes "src.compile" the function, and
+    src/compile/data/parse.ts stays what it is. It stands in the map as itself, so that the
+    longest known name wins. In vega-lite every link into src/compile/ was lost to this."""
     entries = list(entries)
     reexport_map: dict[str, str] = {}
     for explicit in (True, False):
@@ -434,7 +625,27 @@ def reexport_map_from(entries: Iterable[ReexportEntry], modules: set[str]) -> di
                 reexport_map[alias_fqn] = canonical_fqn
             else:
                 reexport_map.setdefault(alias_fqn, canonical_fqn)
+    aliases = set(reexport_map)
+    for module in modules:
+        above = module.rpartition(".")[0]
+        while above:
+            if above in aliases:
+                reexport_map.setdefault(module, module)
+                break
+            above = above.rpartition(".")[0]
     return reexport_map
+
+
+def shadowed_names(entries: Iterable[ReexportEntry], modules: set[str]) -> dict[str, str]:
+    """The re-exports reexport_map_from leaves out because a module has that name too:
+    `pkg/ops/__init__.py` with `from pkg.ops.resize import resize`. As a module the name is
+    pkg/ops/resize.py, but `resize(img)` runs the function. toqito is laid out like this
+    throughout: every call of its public functions led to a module."""
+    found: dict[str, str] = {}
+    for alias_fqn, canonical_fqn, _ in entries:
+        if alias_fqn in modules and canonical_fqn != alias_fqn:
+            found.setdefault(alias_fqn, canonical_fqn)
+    return found
 
 
 def build_reexport_map(
@@ -477,6 +688,10 @@ def canonicalize_fqn(fqn: str, reexport_map: dict[str, str]) -> str:
             prefix = ".".join(parts[:i])
             if prefix in reexport_map:
                 canonical_prefix = reexport_map[prefix]
+                if canonical_prefix.startswith(prefix + ".") and (current + ".").startswith(canonical_prefix + "."):
+                    # src.createQueries → src.createQueries.svelte.createQueries (the file is
+                    # createQueries.svelte.ts): the full name starts with its own alias.
+                    continue
                 suffix = ".".join(parts[i:])
                 candidate = f"{canonical_prefix}.{suffix}" if suffix else canonical_prefix
                 if candidate == current or candidate in seen:
@@ -499,6 +714,7 @@ def enrich_star_imports(
     parsed_files: list["ParsedFile"],
     symbol_tables: dict[str, "SymbolTable"],
     module_fqn_map: dict[str, str],
+    reexport_map: Optional[dict[str, str]] = None,
 ) -> None:
     """Resolve within-repo star imports by enumerating source module exports.
 
@@ -525,6 +741,11 @@ def enrich_star_imports(
         module_exports[mod] = names
         if pf.exports:
             module_all[mod] = set(pf.exports)
+    # `from pkg import *` in a script or test: what the package re-exports counts too.
+    for alias in reexport_map or ():
+        package, _, name = alias.rpartition(".")
+        if not name.startswith("_"):
+            module_exports.setdefault(package, set()).add(name)
 
     for pf in parsed_files:
         table = symbol_tables[pf.file_path]
@@ -642,6 +863,16 @@ def _method_on_new_object(expr: str) -> Optional[tuple[str, str]]:
     return None
 
 
+def is_own_name(name: str, scope_qualname: str, bound: dict[str, set[str]]) -> bool:
+    """Whether the function *scope_qualname*, or one around it, gives *name* a value itself
+    (see parse/bound.py): it then means nothing else in there."""
+    while scope_qualname and scope_qualname != "<module>":
+        if name in bound.get(scope_qualname, ()):
+            return True
+        scope_qualname = scope_qualname.rpartition(".<locals>.")[0]
+    return False
+
+
 def enclosing_local(name: str, scope_qualname: str, module_fqn: str,
                     known_fqns: set[str]) -> Optional[str]:
     """The node id of *name* defined inside the function *scope_qualname* or one
@@ -668,19 +899,18 @@ def _extract_class_from_qualname(qualname: str) -> Optional[str]:
         "standalone_function"     → None
         "<module>"                → None
         "MyClass.__classbody__"   → "MyClass"
+        "MyClass.method.<locals>.inner"  → "MyClass"  (`self` in a closure is the method's)
+        "mixin.<locals>.Inner.method"    → "mixin.<locals>.Inner"
     """
     if not qualname or qualname in ("<module>", "<locals>"):
         return None
-    # `self` inside a closure in a method is the method's `self`.
-    qualname = qualname.split(".<locals>.", 1)[0]
-    parts = qualname.rsplit(".", maxsplit=1)
-    if len(parts) < 2:
-        return None  # top-level function, no enclosing class
-    class_part = parts[0]
-    # Filter out <locals> sentinel — nested function inside module-level function
-    if class_part == "<locals>":
-        return None
-    return class_part
+    while qualname:
+        around, _, name = qualname.rpartition(".<locals>.")
+        class_part = name.rpartition(".")[0]
+        if class_part:
+            return f"{around}.<locals>.{class_part}" if around else class_part
+        qualname = around
+    return None
 
 
 # ---------------------------------------------------------------------------

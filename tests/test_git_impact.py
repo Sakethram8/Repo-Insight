@@ -80,3 +80,75 @@ class TestImpact:
                         "commit", "-qm", "tweak"], check=True, capture_output=True)
         result = diff_impact(store, repo, "HEAD")
         assert [c["fqn"] for c in result["changed"]] == ["app.db.query"]
+
+
+class TestDeletions:
+    """What the diff removed has no node in a refreshed map; whoever still uses it does."""
+
+    @staticmethod
+    def _deleted(repo, store, refresh=True, ref=None):
+        if refresh:
+            index_repository(repo, store)
+        return {d["fqn"]: d["still_used_by"] for d in diff_impact(store, repo, ref)["deleted"]}
+
+    @pytest.fixture
+    def shop(self, tmp_path):
+        repo = tmp_path / "shop"
+        for rel, text in {
+            "shop/__init__.py": "from shop.pricing import clean\n",
+            "shop/pricing.py": "class Base:\n    def go(self):\n        return 1\n\n\n"
+                               "class Kid(Base):\n    def go(self):\n        return 2\n\n\n"
+                               "def clean(x):\n    return x\n\n\ndef total(xs):\n    return sum(xs)\n",
+            "shop/api.py": "from shop.pricing import Kid, clean, total\n\n\n"
+                           "def handler(xs):\n    return total(xs) + clean(1) + Kid().go()\n",
+        }.items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding="utf-8")
+        for args in (["init", "-q"], ["add", "-A"], ["-c", "user.email=t@e", "-c", "user.name=T", "commit", "-qm", "a"]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        with GraphStore.open(repo) as store:
+            index_repository(repo, store)
+            yield repo, store
+
+    @pytest.mark.parametrize("refresh", [True, False])
+    def test_a_deleted_function_names_its_callers_and_importers(self, shop, refresh):
+        repo, store = shop
+        edit(repo / "shop/pricing.py", "def clean(x):\n    return x\n\n\n", "")
+        assert self._deleted(repo, store, refresh) == {"shop.pricing.clean": ["shop.api.handler", "shop"]}
+        result = diff_impact(store, repo)
+        assert result["changed"] == []                 # its neighbours did not change
+        assert {r["fqn"] for r in result["at_risk"]} >= {"shop.api.handler"}
+
+    @pytest.mark.parametrize("refresh", [True, False])
+    def test_a_deleted_file(self, shop, refresh):
+        repo, store = shop
+        (repo / "shop/pricing.py").unlink()
+        found = self._deleted(repo, store, refresh)
+        assert found["shop.pricing.clean"] == ["shop.api.handler", "shop"]
+        assert found["shop.pricing.total"] == ["shop.api.handler"]
+
+    def test_a_commit_range(self, shop):
+        repo, store = shop
+        edit(repo / "shop/pricing.py", "def clean(x):\n    return x\n\n\n", "")
+        subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@e", "-c", "user.name=T", "commit", "-qam", "b"],
+                       check=True, capture_output=True)
+        assert self._deleted(repo, store, ref="HEAD~1..HEAD") == {"shop.pricing.clean": ["shop.api.handler", "shop"]}
+
+    def test_a_name_that_is_still_there_is_not_deleted(self, shop):
+        repo, store = shop
+        edit(repo / "shop/pricing.py", "def clean(x):\n    return x\n", "from shop.util import clean\n")
+        (repo / "shop/util.py").write_text("def clean(x):\n    return x\n", encoding="utf-8")
+        assert self._deleted(repo, store) == {}        # moved, and still importable from here
+        edit(repo / "shop/pricing.py", "from shop.util import clean\n", "clean = str\n")
+        assert self._deleted(repo, store) == {}
+        text = (repo / "shop/pricing.py").read_text(encoding="utf-8")
+        (repo / "shop/pricing.py").unlink()
+        (repo / "shop/pricing").mkdir()
+        (repo / "shop/pricing/__init__.py").write_text(text, encoding="utf-8")
+        assert self._deleted(repo, store) == {}        # the module became a package
+
+    def test_an_override_the_base_still_has_leaves_no_users(self, shop):
+        repo, store = shop
+        edit(repo / "shop/pricing.py", "class Kid(Base):\n    def go(self):\n        return 2\n",
+             "class Kid(Base):\n    pass\n")
+        assert self._deleted(repo, store) == {"shop.pricing.Kid.go": []}

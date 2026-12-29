@@ -160,7 +160,10 @@ def build_code_skeleton(source_code: str, language: str = "python") -> str:
         return source_code
 
 
-_JS_STRING = re.compile(r"""(['"`])(?:\\.|(?!\1).){40,}?\1""", re.S)
+# Each character can match in one way only. Written as `\\.|(?!\1).`, a backslash could
+# match in two, and one unclosed quote in minified code kept `init` busy for minutes.
+_JS_STRING = re.compile(r"""'(?:\\.|[^'\\\n]){40,}'|"(?:\\.|[^"\\\n]){40,}"|`(?:\\.|[^`\\]){40,}`""", re.S)
+_JS_LIMIT = 40_000          # characters looked at: a bundled file is one line of megabytes
 _JS_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 
 
@@ -170,7 +173,7 @@ def _js_skeleton(source_code: str) -> str:
     There is no ast.unparse equivalent here, so this is deliberately textual —
     enough to cut token count without pretending to understand the syntax.
     """
-    text = _JS_COMMENT.sub("", source_code)
+    text = _JS_COMMENT.sub("", source_code[:_JS_LIMIT])
     text = _JS_STRING.sub("'...'", text)
     lines = [line.rstrip() for line in text.splitlines()]
     return "\n".join(line for line in lines if line.strip())

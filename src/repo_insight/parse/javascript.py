@@ -20,6 +20,11 @@ from ..model import (
     VariableRef,
 )
 from .flow import ContextBuilder, clean, negate, same_node, unwrap_parens
+from . import bound
+from . import js_commonjs as commonjs
+from . import js_docs as docs
+from .js_values import (FUNCTIONS, WRAPPERS, Scopes, annotation, assigned, bindings, callbacks, chains_of, handed_in, imported_module,
+                        module_name, narrowed, parameters)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +42,15 @@ _CLASS_NODES = ("class_declaration", "class", "abstract_class_declaration")
 _TS_TYPE_NODES = {"interface_declaration": "interface", "enum_declaration": "enum",
                   "type_alias_declaration": "type"}
 _SIGNATURE_NODES = ("method_signature", "abstract_method_signature")
+
+
+def _is_overload(node, name: str) -> bool:
+    """`write(line: string): void;` above `write(arg: any) {…}` in the same class: the
+    implementation is the method, and the one that reading it or calling it means."""
+    later = node.next_named_sibling
+    while later is not None and later.type in ("comment", *_SIGNATURE_NODES):
+        later = later.next_named_sibling
+    return later is not None and later.type == "method_definition" and _text(later.child_by_field_name("name")) == name
 
 
 def _type_name(node) -> Optional[str]:
@@ -154,13 +168,82 @@ _ITERATING = frozenset({"map", "forEach", "filter", "reduce", "reduceRight", "so
                         "flatMap", "find", "findIndex"})
 
 
+def _given_name(node, parent) -> tuple[Optional[str], object]:
+    """(name, the node that gives it) of a function written as a value:
+
+        const handler = () => …              handler
+        const Dialog = forwardRef((props) => …)   Dialog, through a wrapper of one function
+        handleClick = () => …                in a class: a field that is a method
+        { load: async () => … }              in an object kept as a class, see _object_api
+    """
+    if parent is None:
+        return None, None
+    holder = parent
+    if parent.type == "arguments" and same_node(next(iter(parent.named_children), None), node):
+        holder = parent.parent
+        for _ in range(4):                                   # memo(forwardRef(…))
+            callee = holder.child_by_field_name("function") if holder is not None \
+                and holder.type == "call_expression" else None
+            if callee is None:
+                return None, None
+            called = _text(callee).rpartition(".")[2]
+            above = holder.parent
+            if above is not None and above.type == "variable_declarator":
+                name = above.child_by_field_name("name")
+                # `const Page = withRouter(() => …)` too: a component by its capital.
+                if name is None or name.type != "identifier" or not (
+                        called in WRAPPERS or (_text(name)[:1].isupper() and called[:4] in ("with", "crea"))):
+                    return None, None
+                return _text(name), above
+            if called not in WRAPPERS or above is None or above.type != "arguments":
+                return None, None
+            holder = above.parent
+        return None, None
+    if holder.type == "variable_declarator":
+        name = holder.child_by_field_name("name")
+        return (_text(name), holder) if name is not None and name.type == "identifier" else (None, None)
+    if holder.type in ("public_field_definition", "field_definition"):
+        name = holder.child_by_field_name("name") or holder.child_by_field_name("property")
+        return (_text(name), holder) if name is not None and name.type != "computed_property_name" else (None, None)
+    if holder.type == "assignment_expression":               # exports.load = …, Reply.prototype.send = …
+        name, _ = commonjs.member(node)
+        return (name, holder) if name else (None, None)
+    if holder.type == "export_statement":                    # export default () => …
+        return "default", holder
+    if holder.type == "pair" and (_object_api(holder.parent) or commonjs.gathered(holder.parent)):
+        key = holder.child_by_field_name("key")
+        return (_text(key), holder) if key is not None and key.type == "property_identifier" else (None, None)
+    return None, None
+
+
+def _object_api(node) -> Optional[str]:
+    """"api" for the object of `const api = { get() {…}, post: async () => … }` at the top of
+    a file: functions gathered under a name, called as `api.get()`. Kept as a class."""
+    if node is None or node.type != "object" or node.parent is None:
+        return None
+    holder = node.parent
+    while holder is not None and holder.type in ("as_expression", "satisfies_expression", "parenthesized_expression"):
+        holder = holder.parent
+    if holder is None or holder.type != "variable_declarator":
+        return None
+    name, outer = holder.child_by_field_name("name"), holder.parent.parent if holder.parent is not None else None
+    if outer is not None and outer.type == "export_statement":
+        outer = outer.parent
+    if name is None or name.type != "identifier" or outer is None or outer.type != "program":
+        return None
+    for child in node.named_children:
+        if child.type == "method_definition" or (child.type == "pair" and (value := child.child_by_field_name("value"))
+                                                 is not None and value.type in _FUNCTION_NODES):
+            return _text(name)
+    return None
+
+
 def _is_named_function(node, parent) -> bool:
     """The walker's own rule for a function that becomes a node (see _visit)."""
-    if node.child_by_field_name("name") is not None:
-        return True
-    return (parent is not None and parent.type == "variable_declarator"
-            and (name := parent.child_by_field_name("name")) is not None
-            and name.type == "identifier")
+    name = node.child_by_field_name("name")
+    if name is not None:
+        return name.type not in ("string", "computed_property_name", "number")
+    return _given_name(node, parent)[0] is not None
 
 
 def _flow_context(site, ancestors) -> FlowContext:
@@ -235,6 +318,64 @@ def _flow_context(site, ancestors) -> FlowContext:
     return ctx.build()
 
 
+def _accessor(node, name: str) -> list[str]:
+    """`get size()` is read, not called: marked as Python's @property is."""
+    if node.type != "method_definition":
+        return []
+    for child in node.children:
+        if child.type in ("get", "set"):
+            return ["property"] if child.type == "get" else [f"{name}.setter"]
+        if child.is_named and child.type in ("property_identifier", "private_property_identifier"):
+            break
+    return []
+
+
+def _note_function(node, qualname: str, result: ParsedFile, given_by=None) -> None:
+    """What a function's parameters hold and what it gives back."""
+    declared_as = given_by.child_by_field_name("type") if given_by is not None \
+        and given_by.type == "variable_declarator" else None
+    result.value_notes.extend((qualname, name, chain) for name, chain in parameters(node, declared_as))
+    result.value_notes.extend((qualname, name, chain) for name, chain in callbacks(node))
+    if result.language == "javascript":
+        result.value_notes.extend((qualname, name, chain) for name, chain in docs.signature(node))
+    returns = node.child_by_field_name("return_type")
+    if returns is not None:
+        result.value_notes.append((qualname, "return", annotation(returns)))
+    elif node.type == "arrow_function" and (body := node.child_by_field_name("body")) is not None \
+            and body.type != "statement_block":
+        result.value_notes.extend((qualname, "return", chain) for chain in chains_of(body))
+
+
+def _returns_from_named(ancestors) -> bool:
+    """Whether a `return` is the named function's own, not an unnamed callback's inside it,
+    and no type says already what that function gives back."""
+    chain, climbed = ancestors, 0
+    while chain is not None and climbed < MAX_CLIMB:
+        node, chain = chain
+        climbed += 1
+        if node.type in _FUNCTION_NODES:
+            return node.child_by_field_name("return_type") is None \
+                and _is_named_function(node, chain[0] if chain is not None else None)
+    return False
+
+
+def _note_read(node, where: str, result: ParsedFile, own: Scopes) -> None:
+    """`this.pool.size` read, not called: a getter runs, or a method is handed on. Assigned
+    to (the chain ends in "="), a setter runs."""
+    parent, step = node.parent, ()
+    if parent is not None:
+        if parent.type in ("call_expression", "new_expression") and (
+                same_node(parent.child_by_field_name("function"), node)
+                or same_node(parent.child_by_field_name("constructor"), node)):
+            return
+        if parent.type == "assignment_expression" and same_node(parent.child_by_field_name("left"), node):
+            step = ("=",)
+    line = node.start_point[0] + 1
+    for chain in chains_of(node):
+        if len(chain) > 1:
+            result.attr_reads.setdefault((where, (*own.chain(chain), *step)), line)
+
+
 def _scope_qualname(class_stack: list[str], func_stack: list[str]) -> str:
     if func_stack:
         return func_stack[-1]              # the stack holds full qualnames
@@ -260,7 +401,7 @@ def _import_from_statement(node, rel_path: str) -> list[ImportRef]:
             elif spec.type == "namespace_import":             # * as ns
                 ident = next((c for c in spec.named_children if c.type == "identifier"), None)
                 if ident is not None:
-                    refs.append(ImportRef(rel_path, module, alias=_text(ident), imported_name="*"))
+                    refs.append(ImportRef(rel_path, module, alias=_text(ident), imported_name=None))
             elif spec.type == "named_imports":                # { a, b as c }
                 for item in spec.named_children:
                     if item.type != "import_specifier":
@@ -282,12 +423,6 @@ def _import_from_statement(node, rel_path: str) -> list[ImportRef]:
 def _is_dynamic_import(call) -> bool:
     func = call.child_by_field_name("function")
     return func is not None and func.type == "import"
-
-
-def _string_argument(call) -> Optional[str]:
-    args = call.child_by_field_name("arguments")
-    literal = next((c for c in args.named_children if c.type == "string"), None) if args else None
-    return _text(literal).strip("'\"`") if literal is not None else None
 
 
 def _default_export_name(node) -> Optional[str]:
@@ -362,7 +497,7 @@ def _require_import(node, rel_path: str) -> list[ImportRef]:
         return [ImportRef(rel_path, module, alias=None, imported_name=None)]
 
     if name_node.type == "identifier":
-        return [ImportRef(rel_path, module, alias=_text(name_node), imported_name="*")]
+        return [ImportRef(rel_path, module, alias=_text(name_node), imported_name=None)]
 
     if name_node.type == "object_pattern":                    # destructured require
         refs = []
@@ -388,11 +523,12 @@ def _walk(root, result: ParsedFile, rel_path: str, class_stack: list[str],
     """Walk the tree in document order, without recursion: minified bundles nest
     thousands of levels deep, and a recursive walk dies on them."""
     pending = [(root, class_stack, func_stack, False, None)]
+    own = Scopes()
     while pending:
         node, classes, funcs, exported, ancestors = pending.pop()
         below = (node, ancestors)                 # the chain its children hang from
         pending.extend((child, c, f, e, below) for child, c, f, e in
-                       reversed(_visit(node, result, rel_path, classes, funcs, exported, ancestors)))
+                       reversed(_visit(node, result, rel_path, classes, funcs, exported, ancestors, own)))
 
 
 def _visit(
@@ -403,8 +539,11 @@ def _visit(
     func_stack: list[str],
     exported: bool = False,
     ancestors=None,            # (parent, (grandparent, ...)), innermost first
+    own: Optional[Scopes] = None,
 ) -> list[tuple]:
     """Record what *node* is, and return its children with the scope they are in."""
+    own = own or Scopes()
+    own.reach(node.start_byte)
 
     if node.type == "export_statement":
         if node.child_by_field_name("source") is not None:     # export … from 'm'
@@ -421,12 +560,18 @@ def _visit(
                     result.default_export = result.default_export or _text(name)
                 else:
                     result.exports.append(_text(name))
+                    if alias is not None:
+                        result.export_aliases[_text(alias)] = _text(name)
         return [(child, class_stack, func_stack, True) for child in node.named_children]
 
     if node.type in _CLASS_NODES:
         name_node = node.child_by_field_name("name")
-        if name_node is not None:
-            class_name = _text(name_node)
+        # `const Client = class { … }`, `module.exports = class { … }`
+        called = _text(name_node) if name_node is not None else _given_name(node, node.parent)[0]
+        if called is not None:
+            # A class made inside a function (a mixin) belongs to it, and its methods to the class.
+            class_name = f"{func_stack[-1]}.<locals>.{called}" if func_stack else called
+            class_stack, func_stack = ([], []) if func_stack else (class_stack, func_stack)
             bases = []
             for child in node.named_children:
                 if child.type == "class_heritage":
@@ -441,7 +586,7 @@ def _visit(
                                     bases.append(name)
 
             result.classes.append(ClassDef(
-                name=class_name,
+                name=called,
                 file_path=rel_path,
                 start_line=node.start_point[0] + 1,
                 end_line=node.end_point[0] + 1,
@@ -457,7 +602,8 @@ def _visit(
             if body is not None:
                 inner = class_stack + [class_name]
                 return [(child, inner, func_stack, False) for child in body.named_children]
-        return []
+            return []
+        return [(child, class_stack, func_stack, False) for child in node.children]
 
     if node.type in _TS_TYPE_NODES and not func_stack:
         name_node = node.child_by_field_name("name")
@@ -474,17 +620,29 @@ def _visit(
         if exported:
             result.exports.append(name)
         body = node.child_by_field_name("body")
-        if node.type == "interface_declaration" and body is not None:
+        stated = node.child_by_field_name("value") if node.type == "type_alias_declaration" else None
+        for part in (stated.named_children if stated is not None and stated.type == "intersection_type" else [stated]):
+            if part is not None and part.type == "object_type":
+                body = part
+        if stated is not None and stated.type != "object_type":     # type Shape = Circle | Square
+            result.value_notes.append((f"{qualname}.__classbody__", "|", annotation(stated)))
+        if node.type != "enum_declaration" and body is not None:
             inner = class_stack + [name]
             return [(child, inner, func_stack, False) for child in body.named_children
-                    if child.type in _SIGNATURE_NODES]
+                    if child.type in _SIGNATURE_NODES or child.type == "property_signature"]
+        return []
+
+    if node.type == "property_signature":
+        name_node, declared = node.child_by_field_name("name"), node.child_by_field_name("type")
+        if class_stack and not func_stack and name_node is not None and declared is not None:
+            result.value_notes.append((_scope_qualname(class_stack, func_stack), _text(name_node), annotation(declared)))
         return []
 
     if node.type in _SIGNATURE_NODES and class_stack and not func_stack:
         # An interface's or abstract class's method: no body, but calls through the type
         # land here, and an implementation's override is linked to it.
         name_node = node.child_by_field_name("name")
-        if name_node is not None:
+        if name_node is not None and not _is_overload(node, _text(name_node)):
             params, param_types = _extract_params(node)
             result.functions.append(FunctionDef(
                 name=_text(name_node), file_path=rel_path,
@@ -492,25 +650,46 @@ def _visit(
                 docstring=_jsdoc(node), is_method=True, class_name=class_stack[-1],
                 qualname=".".join(class_stack + [_text(name_node)]),
                 params=params, param_types=param_types, return_annotation=_return_type(node)))
+            _note_function(node, result.functions[-1].qualname, result)
         return []
 
     if node.type in _FUNCTION_NODES:
         name_node = node.child_by_field_name("name")
-        func_name = _text(name_node) if name_node is not None else None
+        # `'page.open'() {}` and `[Symbol.iterator]() {}` have no name a call could write.
+        func_name = _text(name_node) if name_node is not None and name_node.type not in (
+            "string", "computed_property_name", "number") else None
 
-        # `const handler = () => {...}` / `const f = function () {...}`
-        if func_name is None and node.parent is not None and node.parent.type == "variable_declarator":
-            parent_name = node.parent.child_by_field_name("name")
-            if parent_name is not None and parent_name.type == "identifier":
-                func_name = _text(parent_name)
-
+        given_by = None
+        if func_name is None or node.type in FUNCTIONS:
+            given, given_by = _given_name(node, node.parent)
+            # memo(function Inner() {}): called by the outer name
+            func_name = given if given and not (given == "default" and func_name) else func_name
+        handed = [(name, own.chain(chain)) for name, chain in handed_in(node)] if func_name is None else []
         if func_name is not None:
+            own.defines(func_name)
+        own.enter(node, named=func_name is not None)
+        put_on = commonjs.owner_of(node) if func_name is not None and not class_stack and not func_stack else ""
+        if put_on:
+            if put_on in result.member_of:
+                class_stack = result.member_of[put_on].split(".")
+            elif put_on.rpartition(".")[0] in ("", "module"):         # `this` in app.init is app
+                result.value_notes.append((func_name, "self", (put_on.rpartition(".")[2],)))
+        if func_name is None:
+            result.value_notes.extend((_scope_qualname(class_stack, func_stack), own.name(name), chain)
+                                      for name, chain in handed)
+        else:
             if func_stack:
                 qualname = f"{func_stack[-1]}.<locals>.{func_name}"
             else:
                 qualname = ".".join(class_stack + [func_name])
 
             params, param_types = _extract_params(node)
+            if qualname in result.prototypes:                # function Reply () {}, Reply.prototype.send = …
+                result.classes.append(ClassDef(
+                    name=func_name, file_path=rel_path, start_line=node.start_point[0] + 1,
+                    end_line=node.end_point[0] + 1, docstring=_jsdoc(node), qualname=qualname,
+                    bases=result.prototypes[qualname], decorators=[]))
+                class_stack, func_name, qualname = [func_name], "constructor", f"{func_name}.constructor"
             result.functions.append(FunctionDef(
                 name=func_name,
                 file_path=rel_path,
@@ -524,7 +703,10 @@ def _visit(
                 param_types=param_types,
                 return_annotation=_return_type(node),
                 is_async=any(c.type == "async" for c in node.children),
+                decorators=_accessor(node, func_name),
             ))
+            result.bound.setdefault(qualname, set()).update(bound.javascript(node))
+            _note_function(node, qualname, result, given_by)
             if exported and not class_stack:
                 result.exports.append(func_name)
 
@@ -534,6 +716,41 @@ def _visit(
     if node.type == "import_statement":
         result.imports.extend(_import_from_statement(node, rel_path))
         return []
+
+    if node.type in ("variable_declarator", "assignment_expression", "for_in_statement"):
+        where = _scope_qualname(class_stack, func_stack)
+        told = docs.type_above(node) if result.language == "javascript" and node.type != "for_in_statement" else None
+        target = node.child_by_field_name("name" if node.type == "variable_declarator" else "left")
+        for name, chain in bindings(target, [told]) if told else assigned(node):
+            chain = own.chain(chain)
+            result.value_notes.append((where, own.name(name) if node.type == "assignment_expression"
+                                       else own.declare(name), chain))
+
+    if node.type in ("public_field_definition", "field_definition") and class_stack:
+        name_node = node.child_by_field_name("name") or node.child_by_field_name("property")
+        declared, value = node.child_by_field_name("type"), node.child_by_field_name("value")
+        if name_node is not None and (value is None or value.type not in _FUNCTION_NODES):
+            where = ".".join(class_stack) + ".__classbody__"
+            told = docs.type_above(node) if declared is None and result.language == "javascript" else None
+            for chain in [annotation(declared)] if declared is not None else [told] if told else chains_of(value):
+                result.value_notes.append((where, _text(name_node), chain))
+
+    if node.type == "binary_expression" and (told := narrowed(node)):
+        result.value_notes.append((_scope_qualname(class_stack, func_stack), own.name(told[0]), told[1]))
+
+    if node.type == "object" and not func_stack and not class_stack and (api := _object_api(node)):
+        holder = node.parent
+        while holder.type != "variable_declarator":
+            holder = holder.parent
+        result.classes.append(ClassDef(
+            name=api, file_path=rel_path, start_line=holder.start_point[0] + 1, end_line=node.end_point[0] + 1,
+            docstring=_jsdoc(holder.parent), qualname=api, bases=[], decorators=["object"]))
+        where = f"{api}.__classbody__"
+        for pair in (child for child in node.named_children if child.type == "pair"):
+            key, value = pair.child_by_field_name("key"), pair.child_by_field_name("value")
+            if key is not None and value is not None and value.type not in _FUNCTION_NODES:
+                result.value_notes.extend((where, _text(key), chain) for chain in chains_of(value))
+        return [(child, [api], func_stack, False) for child in node.children]
 
     if node.type == "variable_declarator":
         requires = _require_import(node, rel_path)
@@ -557,10 +774,17 @@ def _visit(
                 flow=_flow_context(node, ancestors) if func_stack else FlowContext(),
             ))
 
+    if node.type == "call_expression" and (module := commonjs.required(node)) is not None \
+            and node.parent.type != "variable_declarator":
+        # require('./reply').send, module.exports = { reply: require('./reply') }
+        result.imports.append(ImportRef(rel_path, module, alias=module_name(module), imported_name=None))
+
     if node.type == "call_expression" and _is_dynamic_import(node):
         # `lazy(() => import('./page'))`: the page's default export is used here.
-        module = _string_argument(node)
+        module = imported_module(node)
         if module:
+            # `const {open} = await import('./page')`: a value too, the module itself.
+            result.imports.append(ImportRef(rel_path, module, alias=module_name(module), imported_name=None))
             alias = f"import#{len(result.imports)}"      # a name no code can write
             result.imports.append(ImportRef(rel_path, module, alias=alias, imported_name="default"))
             if func_stack:
@@ -573,6 +797,9 @@ def _visit(
         resolved = _callee_expr(node)
         if resolved is not None:
             callee_expr, column = resolved
+            function = node.child_by_field_name("function")
+            what = [own.chain(chain) for chain in chains_of(function)] if function.type == "member_expression" \
+                else [(name,)] if (name := own.name(callee_expr)) != callee_expr else []
             result.calls.append(CallEdge(
                 caller_qualname=_scope_qualname(class_stack, func_stack),
                 callee_expr=callee_expr,
@@ -580,7 +807,13 @@ def _visit(
                 line=node.start_point[0] + 1,
                 column=column,
                 flow=_flow_context(node, ancestors) if func_stack else FlowContext(),
+                chain=what[0] if len(what) == 1 else None,
+                local=own.hides(callee_expr.partition(".")[0]),
             ))
+
+    if node.type == "return_statement" and func_stack and _returns_from_named(ancestors):
+        value = next(iter(node.named_children), None)
+        result.value_notes.extend((func_stack[-1], "return", own.chain(chain)) for chain in chains_of(value))
 
     if node.type == "return_statement" and func_stack:
         # Only a return that may not happen is a step worth recording.
@@ -635,6 +868,9 @@ def _visit(
                         flow=_flow_context(node, ancestors),
                     ))
 
+    if node.type == "member_expression":
+        _note_read(node, _scope_qualname(class_stack, func_stack), result, own)
+
     if node.type == "member_expression" and func_stack:
         obj = node.child_by_field_name("object")
         prop = node.child_by_field_name("property")
@@ -655,23 +891,29 @@ def _visit(
                     line=node.start_point[0] + 1,
                 ))
 
-    if node.type == "identifier" and func_stack:
+    if node.type in ("identifier", "shorthand_property_identifier"):
+        # At the top of a file too: `routes = [{element: <Home />}]`, `on("click", submit)`.
         name = _text(node)
         parent = node.parent
         skip = (
             len(name) < 2
             or name in _JS_NOISE
+            or (parent is not None and parent.type == "member_expression"
+                and _text(parent.child_by_field_name("property")) != "bind")    # onError: log.bind(this)
             or (parent is not None and parent.type in (
-                "member_expression", "function_declaration", "class_declaration",
+                "function_declaration", "function_signature", "class_declaration",
                 "method_definition", "formal_parameters", "required_parameter",
-                "optional_parameter", "variable_declarator", "import_specifier",
+                "optional_parameter", "import_specifier", "export_specifier", "export_statement",
                 "namespace_import", "import_clause", "property_identifier",
             ))
+            or (parent is not None and parent.type == "variable_declarator"
+                and same_node(parent.child_by_field_name("name"), node))
+            or (parent is not None and parent.type == "new_expression")
             or (parent is not None and parent.type == "call_expression"
                 and (fn := parent.child_by_field_name("function")) is not None
                 and fn.start_point == node.start_point)
         )
-        if not skip:
+        if not skip and not own.hides(name):
             result.variable_refs.append(VariableRef(
                 user_qualname=_scope_qualname(class_stack, func_stack),
                 name=name,
@@ -687,5 +929,10 @@ def parse_javascript(source_bytes: bytes, rel_path: str, parser, language: str) 
     """Parse JS/TS source into a ParsedFile. *parser* is a configured tree_sitter.Parser."""
     tree = parser.parse(source_bytes)
     result = ParsedFile(file_path=rel_path, language=language)
+    if language == "javascript":
+        commonjs.read(tree.root_node, source_bytes, result)
+        docs.read(source_bytes, result, lambda text: [
+            ref for node in parser.parse(text.encode()).root_node.named_children if node.type == "import_statement"
+            for ref in _import_from_statement(node, rel_path)])
     _walk(tree.root_node, result, rel_path, class_stack=[], func_stack=[])
     return result

@@ -8,6 +8,10 @@ change to one method implicates only that method's callers.
     git diff --unified=0 → changed line ranges → nodes overlapping them
                          → blast radius of exactly those nodes
 
+What the diff deleted is no longer in the map, so it is found the other way round:
+definitions in the base version of a file and not in the new one, and whoever still
+refers to them (`deleted_definitions`).
+
 It also says when an edit changes *behaviour* rather than just text: each changed
 function is parsed at the diff's base and at its new version, and their logic
 flows compared — a call added or removed, a condition that now guards a call
@@ -18,8 +22,10 @@ its own, because it always reflects the working tree.
 from __future__ import annotations
 
 import logging
+import posixpath
 import re
 import subprocess
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Iterable, Optional
@@ -221,6 +227,189 @@ def compare_steps(old: list[tuple], new: list[tuple]) -> dict:
     return result
 
 
+@dataclass
+class Deleted:
+    """A definition the diff removed, and what in the map still refers to it."""
+    id: str
+    kind: str                                    # function | class
+    file: str
+    is_test: bool = False
+    used_by: list[str] = field(default_factory=list)      # node ids, callers first
+
+    def to_dict(self) -> dict:
+        return {"fqn": self.id, "kind": self.kind, "file": self.file, "still_used_by": self.used_by}
+
+
+def _definitions(parsed: Optional[ParsedFile]) -> dict[str, str]:
+    """{qualified name: kind}, without what is defined inside a function."""
+    if parsed is None:
+        return {}
+    return {d.qualname or d.name: kind for kind, defs in (("function", parsed.functions), ("class", parsed.classes))
+            for d in defs if "<locals>" not in (d.qualname or "")}
+
+
+def deleted_definitions(store: GraphStore, repo_root: Path, base: str, new: Optional[str] = None,
+                        diff: Optional[list[str]] = None) -> list[Deleted]:
+    """Functions and classes that exist at *base* and not at *new* (None: the working
+    tree), outermost only, each with the nodes that still refer to it.
+
+    The map follows the working tree, so a deleted definition has no node any more; a
+    reference to it is kept as an external link to its old id. (A map not yet refreshed
+    still has the node, and its callers are found the same way.) A name that moved, with
+    its callers updated, therefore shows no users."""
+    from .config import exclude_patterns
+    from .indexer import _is_test_path
+    from .parse import compile_excludes
+    listed = _git(repo_root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=MD",
+                  "--end-of-options", *(diff if diff is not None else [base]), "--")
+    left_out = compile_excludes(exclude_patterns(repo_root))
+    paths = [p for p in listed.split("\0") if p and language_of(p) is not None and not left_out(p)]
+    found: list[Deleted] = []
+    module_ids: dict[str, str] = {}
+    for path in paths:
+        source = _source_at(repo_root, base, path)
+        if source is None:
+            continue
+        now = _source_at(repo_root, new, path)
+        if now is None and path.endswith(".py"):     # p.py became p/__init__.py, or the reverse
+            twin = path[:-len("/__init__.py")] + ".py" if path.endswith("/__init__.py") else path[:-3] + "/__init__.py"
+            now = _source_at(repo_root, new, twin)
+        after = parse_source(now, path) if now is not None else None
+        still = _definitions(after)
+        gone = {name: kind for name, kind in _definitions(parse_source(source, path)).items()
+                if name not in still and not _still_bound(after, now, name)}
+        if not gone:
+            continue
+        if not module_ids:
+            module_ids = _module_ids(store, paths)
+        for name, kind in gone.items():
+            if any(name.startswith(outer + ".") for outer in gone):
+                continue                         # its class went too
+            item = Deleted(f"{module_ids[path]}.{name}", kind, path, _is_test_path(path))
+            node = store.get_node(item.id)
+            if node is not None and node.file_path != path:
+                continue                         # another file now defines the same id
+            item.used_by = _still_using(store, repo_root, item, module_ids[path], name, now is None)
+            found.append(item)
+    return found
+
+
+def _still_bound(after: Optional[ParsedFile], source: Optional[bytes], name: str) -> bool:
+    """The definition went, the name did not: `from .new_home import name`, `name = other`."""
+    if after is None or source is None:
+        return False
+    if any(name in (imp.alias, imp.imported_name) for imp in after.imports if not imp.scope):
+        return True
+    last = re.escape(name.rsplit(".", 1)[-1]).encode()
+    indent = rb"[ \t]+" if "." in name else rb"(?:export[ ]+)?(?:(?:const|let|var)[ ]+)?"
+    return re.search(rb"^" + indent + last + rb"[ \t]*(?:=[^=]|:)", source, re.M) is not None
+
+
+def _module_ids(store: GraphStore, paths: list[str]) -> dict[str, str]:
+    """The module id of each path, as the indexer names it, deleted files included."""
+    from .resolve import module_ids
+    known = [row["path"] for row in store.conn.execute("SELECT path FROM files")]
+    ids = module_ids({*known, *paths})
+    return {path: ids[path] for path in paths}
+
+
+def _still_using(store: GraphStore, repo_root: Path, item: Deleted, module: str, name: str,
+                 file_gone: bool) -> list[str]:
+    conn = store.conn
+    users: dict[str, None] = {}
+    escaped = re.sub(r"([\\%_])", r"\\\1", item.id)
+    for row in conn.execute(
+            "SELECT src FROM edges WHERE kind NOT IN ('CONTAINS', 'IMPORTS', 'DEPENDS_ON') "
+            "AND (dst = ? OR dst LIKE ? ESCAPE '\\') ORDER BY count DESC, src", (item.id, escaped + ".%")):
+        users[row["src"]] = None
+    # The same file, or a file of the same Go package, uses the bare name.
+    folder = posixpath.dirname(item.file)
+    for row in conn.execute(
+            "SELECT e.src, n.file_path FROM edges e JOIN nodes n ON n.id = e.src "
+            "WHERE e.external = 1 AND e.dst = ? AND e.kind != 'IMPORTS' ORDER BY e.src", (name,)):
+        same_package = item.file.endswith(".go") and row["file_path"].endswith(".go") \
+            and posixpath.dirname(row["file_path"]) == folder
+        if row["file_path"] == item.file or same_package:
+            users[row["src"]] = None
+    if file_gone and not item.file.endswith((".py", ".pyi", ".go")):
+        users.update(dict.fromkeys(_relative_users(store, item.file, name)))
+    if "." in name:                              # a method: nobody imports it by name
+        return [user for user in users if user != item.id]
+    # Modules that import it: an import of a missing name fails before any call does.
+    seen = {_module_of(store, user) for user in users}
+    for row in conn.execute(
+            "SELECT DISTINCT e.src, n.file_path FROM edges e JOIN nodes n ON n.id = e.src "
+            "WHERE e.kind = 'IMPORTS' AND e.dst = ? ORDER BY e.src", (module,)):
+        if row["src"] in seen or row["src"] == module:
+            continue
+        if _imports_name(repo_root, row["file_path"], module, name):
+            users[row["src"]] = None
+    return [user for user in users if user != item.id and not user.startswith(item.id + ".")]
+
+
+def _module_of(store: GraphStore, node_id: str) -> str:
+    node = store.get_node(node_id)
+    return (node.module or node.id) if node is not None else ""
+
+
+def _relative_users(store: GraphStore, path: str, name: str) -> list[str]:
+    """Who calls *name* through `./x`, a specifier that no longer leads to a file."""
+    target = posixpath.splitext(path)[0]
+    stems = {target, target[:-len("/index")] if target.endswith("/index") else target}
+    found = []
+    for row in store.conn.execute(
+            "SELECT e.src, e.dst, n.file_path FROM edges e JOIN nodes n ON n.id = e.src "
+            "WHERE e.external = 1 AND e.kind != 'IMPORTS' AND e.dst LIKE '.%' ORDER BY e.src"):
+        specifier, _, called = row["dst"].rpartition("/")
+        stem, _, called = called.partition(".")
+        where = posixpath.normpath(posixpath.join(posixpath.dirname(row["file_path"]), specifier, stem))
+        if where in stems and (called == name or called.startswith(name + ".") or called.endswith("." + name)):
+            found.append(row["src"])
+    return found
+
+
+def _imports_name(repo_root: Path, path: str, module: str, name: str) -> bool:
+    source = _source_at(repo_root, None, path)
+    if source is None:
+        return False
+    for imp in parse_source(source, path).imports:
+        if imp.imported_name != name:
+            continue
+        said = imp.module                        # as written, or by path: src.app.db for app.db
+        if said.startswith(".") or said == module or said.endswith("." + module) or module.endswith("." + said):
+            return True
+    return False
+
+
+class _Versions:
+    """The files of a diff at both ends, to tell an edit from a neighbour's.
+
+    A pure deletion leaves git only a line number: the line above it, often the end of
+    the function before. That function's text is the same, so it did not change."""
+
+    def __init__(self, repo_root: Path, base: str, new: Optional[str] = None):
+        self.repo_root, self.base, self.new = repo_root, base, new
+        self._texts: dict[tuple[Optional[str], str], dict[str, list[bytes]]] = {}
+
+    def _of(self, revision: Optional[str], path: str) -> dict[str, list[bytes]]:
+        key = (revision, path)
+        if key not in self._texts:
+            texts: dict[str, list[bytes]] = {}
+            source = _source_at(self.repo_root, revision, path)
+            if source is not None and language_of(path) is not None:
+                lines = source.splitlines()
+                parsed = parse_source(source, path)
+                for d in parsed.functions + parsed.classes:
+                    texts.setdefault(d.qualname or d.name, []).append(
+                        b"\n".join(lines[d.start_line - 1:d.end_line]))
+            self._texts[key] = texts
+        return self._texts[key]
+
+    def unchanged(self, path: str, qualname: Optional[str]) -> bool:
+        before = self._of(self.base, path).get(qualname or "")
+        return before is not None and before == self._of(self.new, path).get(qualname or "")
+
+
 def behaviour_changes(repo_root: Path, changed: list[tuple[Node, list[tuple[int, int]]]],
                       ref: Optional[str] = None) -> list[dict]:
     """Changed functions whose logic flow differs from the diff's base version."""
@@ -255,31 +444,40 @@ def diff_impact(store: GraphStore, repo_root: str | Path, ref: Optional[str] = N
     repo_root = Path(repo_root)
     graph = graph or CodeGraph(store)
 
-    changed = changed_nodes(store, repo_root, ref)
-    if not changed:
-        return {"ref": ref or "working tree", "changed": [], "at_risk": [],
+    base, new = _revisions(ref)
+    versions = _Versions(repo_root, base, new)
+    changed = [(node, spans) for node, spans in changed_nodes(store, repo_root, ref)
+               if node.kind not in ("function", "class") or not versions.unchanged(node.file_path, node.qualname)]
+    deleted = [item for item in deleted_definitions(store, repo_root, base, new, diff_range(ref))
+               if item.used_by or not item.is_test]
+    if not changed and not deleted:
+        return {"ref": ref or "working tree", "changed": [], "deleted": [], "at_risk": [],
                 "note": "no indexed functions or classes overlap this diff"}
 
     changed_ids = {node.id for node, _ in changed}
     at_risk: dict[str, dict] = {}
 
+    def risk(node_id: str, node: Optional[Node], distance: int, path: str, because: str) -> None:
+        entry = at_risk.setdefault(node_id, {"fqn": node_id, "distance": distance,
+                                             "because_of": [], "path": path})
+        if because not in entry["because_of"]:
+            entry["because_of"].append(because)
+        entry["distance"] = min(entry["distance"], distance)
+        if node is not None:
+            entry["file"] = f"{node.file_path}:{node.start_line}"
+            entry["is_test"] = node.is_test
+            if node.summary:
+                entry["summary"] = node.summary
+
     for node, _ in changed:
         for hit in graph.blast_radius(node.id, max_depth=depth):
-            if hit.id in changed_ids:
-                continue                       # changed together; not a surprise
-            entry = at_risk.setdefault(hit.id, {
-                "fqn": hit.id,
-                "distance": hit.distance,
-                "because_of": [],
-                "path": hit.path_str(),
-            })
-            entry["because_of"].append(node.id)
-            entry["distance"] = min(entry["distance"], hit.distance)
-            if hit.node is not None:
-                entry["file"] = f"{hit.node.file_path}:{hit.node.start_line}"
-                entry["is_test"] = hit.node.is_test
-                if hit.node.summary:
-                    entry["summary"] = hit.node.summary
+            if hit.id not in changed_ids:      # changed together; not a surprise
+                risk(hit.id, hit.node, hit.distance, hit.path_str(), node.id)
+    for item in deleted:                       # its users are at risk even if the diff touched them
+        for user in item.used_by:
+            risk(user, graph.node(user), 1, f"{user} → {item.id} (deleted)", item.id)
+            for hit in graph.blast_radius(user, max_depth=depth - 1) if depth > 1 else ():
+                risk(hit.id, hit.node, hit.distance + 1, f"{hit.path_str()} → {item.id} (deleted)", item.id)
 
     ranked = sorted(at_risk.values(), key=lambda item: (item["distance"], item["fqn"]))
     return {
@@ -295,6 +493,7 @@ def diff_impact(store: GraphStore, repo_root: str | Path, ref: Optional[str] = N
             }
             for node, spans in sorted(changed, key=lambda item: item[0].id)
         ],
+        "deleted": [item.to_dict() for item in deleted],
         "behaviour_changes": behaviour_changes(repo_root, changed, ref),
         "at_risk": ranked,
         "at_risk_count": len(ranked),
@@ -302,4 +501,4 @@ def diff_impact(store: GraphStore, repo_root: str | Path, ref: Optional[str] = N
     }
 
 
-__all__ = ["diff_impact", "changed_nodes", "changed_line_ranges", "GitError"]
+__all__ = ["diff_impact", "deleted_definitions", "Deleted", "changed_nodes", "changed_line_ranges", "GitError"]

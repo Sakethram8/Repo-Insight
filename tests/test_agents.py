@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -190,6 +191,15 @@ class TestRepoPinning:
         assert "--repo" not in json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["repo-insight"]["args"]
         assert "pass the repository path" in outcome.notes[0]
 
+    def test_portable_spec_writes_repo_insight_serve_while_hooks_keep_python(self, home, repo):
+        portable = ServerSpec(command="repo-insight", base_args=("serve",), python=PYTHON)
+        ClaudeCode(FakeHost(home)).install(portable, PROJECT, repo, hooks=True)
+        entry = json.loads((repo / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["repo-insight"]
+        assert entry == {"command": "repo-insight", "args": ["serve", "--repo", "."]}
+        hook_cmd = json.loads((repo / ".claude/settings.local.json").read_text(encoding="utf-8"))[
+            "hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        assert PYTHON in hook_cmd and "repo_insight.hooks checked" in hook_cmd
+
 
 # ---------------------------------------------------------------------------
 # Codex (TOML)
@@ -282,7 +292,7 @@ class TestClaudeUserScope:
         write(home / ".claude.json", json.dumps({"mcpServers": {"repo-insight": {
             "type": "stdio", "command": PYTHON, "args": ["-m", "repo_insight.mcp"], "env": {}}}}))
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
-        ClaudeCode(host).install(spec, USER, repo)            # no hooks: nothing else to write
+        ClaudeCode(host).install(spec, USER, repo)            # writes the briefing hook, once
         assert ClaudeCode(host).install(spec, USER, repo).action == "unchanged"
         assert host.commands == []
 
@@ -301,15 +311,24 @@ class TestClaudeUserScope:
         settings = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8"))
         assert settings["hooks"]["PostToolUse"] == groups[:1]
 
-    def test_hooks_are_opt_in(self, home, repo, spec):
+    def test_the_briefing_is_on_and_the_after_edit_hook_opt_in(self, home, repo, spec):
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
+        path = repo / ".claude/settings.local.json"
+
+        def hooks() -> dict:
+            return json.loads(path.read_text(encoding="utf-8"))["hooks"]
+
         ClaudeCode(host).install(spec, PROJECT, repo)
-        assert not (repo / ".claude/settings.local.json").exists()
+        assert list(hooks()) == ["UserPromptSubmit"]
+        command = hooks()["UserPromptSubmit"][0]["hooks"][0]["command"]
+        assert command.endswith("repo_insight.hooks brief --tools=mcp__repo-insight__")
         ClaudeCode(host).install(spec, PROJECT, repo, hooks=True)
-        assert (repo / ".claude/settings.local.json").exists()
+        assert set(hooks()) == {"UserPromptSubmit", "PostToolUse"}
         outcome = ClaudeCode(host).install(spec, PROJECT, repo)     # connecting again without
-        assert not (repo / ".claude/settings.local.json").exists()
+        assert list(hooks()) == ["UserPromptSubmit"]
         assert any("hook removed" in note for note in outcome.notes)
+        ClaudeCode(host).install(spec, PROJECT, repo, briefing=False)
+        assert not path.exists()
 
     def test_project_scope_puts_the_hook_in_local_settings(self, home, repo, spec):
         host = FakeHost(home, binaries={"claude": "/bin/claude"})
@@ -405,7 +424,7 @@ class TestOpenCode:
         return OpenCode(FakeHost(home))
 
     def test_registers_the_server_and_lists_the_guide(self, home, repo, spec):
-        from repo_insight.mcp import AGENT_GUIDE
+        from repo_insight.mcp import agent_guide
         oc = self.connector(home)
         outcome = oc.install(spec, USER, repo)
         assert outcome.action == "created"
@@ -414,7 +433,7 @@ class TestOpenCode:
             "type": "local", "command": [PYTHON, "-m", "repo_insight.mcp"], "enabled": True}
         guide = home / ".config/opencode/repo-insight.md"
         assert config["instructions"] == [str(guide)]
-        assert guide.read_text(encoding="utf-8") == AGENT_GUIDE
+        assert guide.read_text(encoding="utf-8") == agent_guide("repo-insight_")
         assert not any(repo.iterdir())                       # nothing written into the repo
 
     def test_keeps_what_the_user_had_and_is_idempotent(self, home, repo, spec):
@@ -444,14 +463,36 @@ class TestOpenCode:
         assert config == {"instructions": ["a.md"], "mcp": {}}
         assert not oc.guide_path.exists() and not oc.plugin_path.exists()
 
-    def test_the_plugin_is_opt_in(self, home, repo, spec):
+    def test_the_plugin_briefs_and_reads_and_edits_are_opt_in(self, home, repo, spec):
         oc = self.connector(home)
         oc.install(spec, USER, repo)
-        assert not oc.plugin_path.exists() and oc.guide_path.exists()
+        plugin = oc.plugin_path.read_text(encoding="utf-8")
+        assert '"chat.message"' in plugin and "BRIEFING = true" in plugin and "LOOKING = false" in plugin
         oc.install(spec, USER, repo, hooks=True)
-        assert oc.plugin_path.exists()
+        assert "LOOKING = true" in oc.plugin_path.read_text(encoding="utf-8")
+        oc.install(spec, USER, repo, briefing=False)
+        assert not oc.plugin_path.exists() and oc.guide_path.exists()
+
+    def test_an_offline_first_start_is_warned_about_once(self, home, repo, spec):
+        """OpenCode waits for its own package whenever a plugin exists: 72 s a start offline."""
+        said = self.connector(home).install(spec, USER, repo).notes
+        assert any("offline, each start waits" in note and "--no-briefing" in note for note in said)
+        (home / ".config/opencode/plugin/repo-insight.js").unlink()
+        (home / ".config/opencode/node_modules").mkdir()
+        said = self.connector(home).install(spec, USER, repo).notes
+        assert said and not any("each start waits" in note for note in said)
+
+    def test_the_guide_names_the_tools_as_opencode_does(self, home, repo, spec):
+        """A guide saying `read_symbol` made a model call exactly that: OpenCode has only
+        `repo-insight_read_symbol`."""
+        from repo_insight.mcp import client_tool_definitions
+        oc = self.connector(home)
         oc.install(spec, USER, repo)
-        assert not oc.plugin_path.exists()
+        guide = oc.guide_path.read_text(encoding="utf-8")
+        for name in (tool["name"] for tool in client_tool_definitions()):
+            assert f"repo-insight_{name}" in guide
+            assert not re.search(rf"(?<!repo-insight_)\b{name}\b", guide)
+        assert '"repo-insight_"' in oc.plugin_path.read_text(encoding="utf-8")
 
     def test_writes_the_after_edit_plugin(self, home, repo, spec):
         oc = self.connector(home)

@@ -137,7 +137,24 @@ class PythonAdapter:
 
     def resolve_imports(self, files: list[ParsedFile], module_map: dict[str, str], repo_root: Path) -> None:
         from ..resolve import remap_python_imports
-        remap_python_imports(files, module_map)
+        remap_python_imports(files, module_map, repo_root)
+
+    def also_reread(self, store, parsed: list[ParsedFile], touched: set[str], current,
+                    module_map: dict[str, str]) -> set[str]:
+        """Unchanged files whose imports mean something else now that a Python file was
+        added or removed, so an update and a fresh build agree."""
+        from ..resolve import ImportNames
+        stored = {row["path"]: row["module_fqn"] for row in store.conn.execute("SELECT path, module_fqn FROM files")}
+        if not any(path.endswith(self.extensions) for path in stored.keys() ^ set(current)):
+            return set()
+        names = sorted(ImportNames(module_map, store.repo_root).changed_since(ImportNames(stored, store.repo_root)))
+        found: set[str] = set()
+        for start in range(0, len(names), 400):
+            chunk = names[start:start + 400]
+            found |= {row["file_path"] for row in store.conn.execute(
+                "SELECT DISTINCT file_path FROM edges WHERE kind = 'IMPORTS' AND file_path IS NOT NULL "
+                f"AND dst IN ({','.join('?' * len(chunk))})", chunk)}
+        return {path for path in found if path.endswith(self.extensions)}
 
     def recorder(self) -> Optional[PythonRecorder]:
         return PythonRecorder()

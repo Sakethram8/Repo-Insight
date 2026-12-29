@@ -15,7 +15,7 @@ an API key being present is not a decision to spend it.
     max_cost_usd = 5.0                 # a run estimated above this is refused
     [summaries.api]
     provider = "anthropic"             # anthropic | openai | openai-compatible
-    model = "claude-opus-5"
+    model = "claude-sonnet-5-5"
     [summaries.local]
     runtime = "auto"                   # auto | ollama | llamacpp
     url = "http://localhost:11434/v1"  # a server you already run; else one is managed here

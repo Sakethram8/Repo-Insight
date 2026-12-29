@@ -15,6 +15,16 @@ def repo(sample_repo):
     return sample_repo
 
 
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_version_prints_the_installed_package_version(flag, capsys):
+    from repo_insight.mcp import _package_version
+    with pytest.raises(SystemExit) as stop:
+        main([flag])
+    assert stop.value.code == 0
+    assert capsys.readouterr().out.strip() == f"repo-insight {_package_version()}"
+    assert _package_version() != "0.0.0"
+
+
 class TestIndex:
     def test_index_reports_what_it_built(self, sample_repo, capsys):
         assert main(["index", str(sample_repo), "--no-embed"]) == 0
@@ -78,6 +88,20 @@ class TestOutputs:
         config = json.loads(printed[printed.index("{"):printed.rindex("}") + 1])
         assert "repo-insight" in config["mcpServers"]
 
+    def test_install_mcp_portable_uses_the_binary(self, repo, capsys):
+        assert main(["install-mcp", str(repo), "--portable"]) == 0
+        printed = capsys.readouterr().out
+        entry = json.loads(printed[printed.index("{"):printed.rindex("}") + 1])["mcpServers"]["repo-insight"]
+        assert entry["command"] == "repo-insight" and entry["args"][0] == "serve"
+
+    def test_serve_leaves_repo_unset_until_given_one(self, monkeypatch):
+        called = []
+        monkeypatch.delenv("REPO_INSIGHT_REPO", raising=False)
+        monkeypatch.setattr("repo_insight.mcp.serve", lambda repo, legacy_tools=False: called.append((repo, legacy_tools)))
+        assert main(["serve"]) == 0
+        assert main(["serve", "--repo", ".", "--legacy-tools"]) == 0
+        assert called == [(None, False), (".", True)]
+
     def test_summarize_dry_run_spends_nothing(self, repo, capsys):
         assert main(["summarize", str(repo), "--dry-run"]) == 0
         assert "dry run" in capsys.readouterr().out
@@ -111,6 +135,13 @@ class TestConnect:
     def test_named_agent_and_scope(self, repo, home):
         assert main(["connect", str(repo), "--agent", "codex", "--scope", "user"]) == 0
         assert "[mcp_servers.repo-insight]" in (home / ".codex/config.toml").read_text(encoding="utf-8")
+
+    def test_portable_connect_writes_shareable_command_and_warns_when_not_on_path(self, repo, home, capsys):
+        assert main(["connect", str(repo), "--agent", "claude", "--portable"]) == 0
+        out = capsys.readouterr().out
+        entry = json.loads((repo / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["repo-insight"]
+        assert entry == {"command": "repo-insight", "args": ["serve", "--repo", "."]}
+        assert "not currently on PATH" in out
 
     def test_dry_run_writes_nothing(self, repo, home, capsys):
         assert main(["connect", str(repo), "--agent", "cursor", "--dry-run"]) == 0

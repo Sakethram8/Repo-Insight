@@ -17,8 +17,9 @@ from ..hierarchy import REPO_ID, dir_id
 from ..logic_flow import is_step
 from ..indexer import index_repository
 from ..model import DATAFLOW_EDGE_KINDS
+from ..resolve import _SOURCE_SUFFIXES
 from ..search import Searcher
-from ..store import GraphStore, StoreError
+from ..store import GraphStore, StoreError, like_text
 from ..summarize import store_agent_summary
 from ..summarize.skeleton import extract_source
 from .reading import exits_of, you_are_here
@@ -107,8 +108,8 @@ class RepoInsightService:
                 return module.id, None
             # A folder folded into its only subfolder: go to the nearest one below.
             below = self.store.conn.execute(
-                "SELECT id FROM nodes WHERE kind = 'directory' AND file_path LIKE ? "
-                "ORDER BY length(file_path) LIMIT 1", (relative + "/%",)).fetchone()
+                "SELECT id FROM nodes WHERE kind = 'directory' AND file_path LIKE ? ESCAPE '!' "
+                "ORDER BY length(file_path) LIMIT 1", (like_text(relative) + "/%",)).fetchone()
             if below is not None:
                 return below["id"], None
         return self._resolve(text)
@@ -169,7 +170,7 @@ def search_code(service: RepoInsightService, query: str, limit: int = 6,
     result = {
         "query": query,
         "results": [_compact(entry) for entry in results],
-        "semantic_search": service.searcher.matrix is not None,
+        "semantic_search": service.searcher.by_meaning,
     }
     if scope_id:
         result["scope"] = scope_id
@@ -298,7 +299,7 @@ def _link(service: RepoInsightService, node_id: str, weight: int, kind: str) -> 
 
 def _relative_path(text: str, repo_root: Path) -> Optional[str]:
     """A repo-relative POSIX path for *text*, or None if it is not path-like."""
-    if "/" not in text and "\\" not in text and "." in text and not text.endswith((".py", ".js", ".ts", ".jsx", ".tsx", ".mjs")):
+    if "/" not in text and "\\" not in text and "." in text and not text.endswith(_SOURCE_SUFFIXES):
         return None                       # a dotted name, not a path
     path = Path(text.replace("\\", "/"))
     if path.is_absolute():
@@ -628,7 +629,7 @@ def index_status(service: RepoInsightService) -> dict:
         stats = service.store.stats()
     except StoreError as exc:
         return {"error": str(exc)}
-    stats["semantic_search"] = service.searcher.matrix is not None
+    stats["semantic_search"] = service.searcher.by_meaning
     stats["vectors"] = len(service.searcher.ids)
     return stats
 

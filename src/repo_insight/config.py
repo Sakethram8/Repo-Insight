@@ -48,9 +48,10 @@ ENVIRONMENT: dict[str, str] = {
     "REPO_INSIGHT_SUMMARY_MODEL": "summaries.api.model",
 }
 
-# What a repository's own file may set, and to which values (None: any value).
+# What a repository's own file may set, and to which values (None: validated by shared_key_allowed).
 SHARED_KEYS: dict[str, Optional[set]] = {
     "summaries.mode": {"off"},
+    "index.exclude": None,
 }
 _warned: set[str] = set()
 
@@ -108,11 +109,43 @@ def _flatten(data: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
     return flat
 
 
+def _valid_exclude_pattern(item: Any) -> bool:
+    return isinstance(item, str) and 0 < len(item.strip()) <= 200 and "\x00" not in item
+
+
 def shared_key_allowed(dotted: str, value: Any) -> bool:
     if dotted not in SHARED_KEYS:
         return False
+    if dotted == "index.exclude":
+        if isinstance(value, str):
+            return "\x00" not in value and len(value) <= 1000
+        return (isinstance(value, (list, tuple)) and len(value) <= 64
+                and all(_valid_exclude_pattern(item) for item in value))
     allowed = SHARED_KEYS[dotted]
     return allowed is None or str(value).lower() in allowed
+
+
+def parse_pattern_list(raw: Any) -> tuple[str, ...]:
+    """Normalize a comma-separated string or string list into clean glob patterns."""
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple)):
+        items = [item for item in raw if isinstance(item, str)]
+    else:
+        return ()
+    return tuple(p.strip() for p in items
+                 if isinstance(p, str) and 0 < len(p.strip()) <= 200 and "\x00" not in p)
+
+
+def exclude_patterns(repo_root: Optional[str | Path]) -> tuple[str, ...]:
+    """Configured `index.exclude` globs for *repo_root*, or () when unset."""
+    if repo_root is None:
+        return ()
+    try:
+        raw = load_config(repo_root).get("index.exclude")
+    except ConfigError:
+        return ()
+    return parse_pattern_list(raw)
 
 
 def _only_shared(data: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -199,4 +232,5 @@ def _assign(data: dict[str, Any], dotted: str, value: Any) -> None:
 
 __all__ = ["Config", "ConfigError", "load_config", "set_value",
            "user_config_path", "project_config_path",
-           "shared_config_path", "shared_key_allowed", "SHARED_KEYS", "DEFAULTS", "ENVIRONMENT"]
+           "shared_config_path", "shared_key_allowed", "SHARED_KEYS", "DEFAULTS", "ENVIRONMENT",
+           "exclude_patterns", "parse_pattern_list"]

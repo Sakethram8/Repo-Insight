@@ -19,7 +19,7 @@ import re
 from typing import Iterable, Optional
 
 from .model import AttrWrite, Edge, FunctionDef, ParsedFile, VariableRef
-from .resolve import SymbolTable, canonicalize_fqn, enclosing_local
+from .resolve import SymbolTable, canonicalize_fqn, enclosing_local, is_own_name
 
 # Identifier-ish pieces of a type annotation: Optional[User], list[User],
 # Promise<User>, User | None, dict[str, Session].
@@ -171,6 +171,8 @@ def _value_edges(
             continue
         # `on_commit(_do_schedule)`: a function defined in an enclosing one.
         nested = enclosing_local(head, qualname, table.module_fqn, known_fqns) if kind == "READS" else None
+        if nested is None and is_own_name(head, qualname, pf.bound):
+            continue                               # a parameter or variable that shares a function's name
         resolved_head = nested or table.resolve(head, qualname)
         if resolved_head is None:
             continue

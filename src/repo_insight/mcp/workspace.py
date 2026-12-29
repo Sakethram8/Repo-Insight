@@ -44,7 +44,7 @@ import anyio
 
 from ..indexer import IndexReport, index_repository
 from ..parse import iter_source_files
-from ..search import Searcher, embeddings_wanted
+from ..search import Searcher, embeddings_wanted, shared_backend
 from ..store import GraphStore, store_path
 from .service import RepoInsightService
 
@@ -292,6 +292,7 @@ class Workspace:
     def state(self, root: Path) -> RepoState:
         if root not in self._states:
             self._states[root] = RepoState(root, embed=self.embed)
+            shared_backend()          # starts loading the search model; the first question needs it
         return self._states[root]
 
     def agent_mode(self) -> bool:
@@ -322,9 +323,10 @@ class Workspace:
                    client: Optional[str] = None) -> Any:
         """Run one tool call against the right repository, indexing it if needed."""
         from . import SLOW_TOOLS, agent_tool_names, dispatch
+        from .workflow import OLD_NAMES
 
         allowed = agent_tool_names(self.agent_mode(), self.legacy_tools())
-        if name not in allowed:
+        if name not in allowed and name not in OLD_NAMES:
             return {"error": f"unknown tool: {name}", "available": sorted(allowed)}
         arguments = dict(arguments or {})
         try:

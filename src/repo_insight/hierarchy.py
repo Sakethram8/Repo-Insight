@@ -54,7 +54,9 @@ STALE_FRACTION = 0.2
 
 # Edges that make one folder depend on another.
 _DEPENDENCY_KINDS = ("IMPORTS", "CALLS", "READS", "MUTATES", "INHERITS")
-_LANGUAGE_NAMES = {"python": "Python", "javascript": "JavaScript", "typescript": "TypeScript"}
+_LANGUAGE_NAMES = {"python": "Python", "javascript": "JavaScript", "typescript": "TypeScript",
+                   "go": "Go", "c": "C", "cpp": "C++", "java": "Java", "csharp": "C#", "rust": "Rust", "php": "PHP",
+                   "ruby": "Ruby", "kotlin": "Kotlin", "swift": "Swift"}
 
 
 def dir_id(path: str) -> str:
@@ -413,10 +415,10 @@ def children_digest(store: GraphStore, node_id: str) -> tuple[str, dict[str, str
 
     Matches what build_hierarchy computes, so a roll-up written here is seen as
     current by the next index run."""
-    kids = sorted(row["dst"] for row in store.conn.execute(
-        "SELECT dst FROM edges WHERE src = ? AND kind = 'CONTAINS'", (node_id,)))
-    summaries = {row["id"]: row["summary"] for row in store.conn.execute(
-        f"SELECT id, summary FROM nodes WHERE id IN ({','.join('?' * len(kids))})", kids)} if kids else {}
+    summaries = {row["dst"]: row["summary"] for row in store.conn.execute(
+        "SELECT edges.dst, nodes.summary FROM edges LEFT JOIN nodes ON nodes.id = edges.dst "
+        "WHERE edges.src = ? AND edges.kind = 'CONTAINS'", (node_id,))}
+    kids = sorted(summaries)
     return _digest([(kid, summaries.get(kid) or "") for kid in kids]), summary_basis(kids, summaries)
 
 

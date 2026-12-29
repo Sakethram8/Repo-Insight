@@ -98,6 +98,15 @@ class TreeReport:
     implied_edges: dict[str, int] = field(default_factory=dict)
 
 
+def _linked_by_name(conn) -> set[tuple[str, str]]:
+    """The calls linked to a method because no other class has one of that name: the call
+    site is still as written (`store.save_session`), unresolved. A guess to the reader."""
+    return {(row["src"], row["dst"]) for row in conn.execute(
+        "SELECT e.src, e.dst, s.dst AS written FROM edges e JOIN flow_sites s ON s.src = e.src "
+        "WHERE e.kind = 'CALLS' AND e.external = 0 AND e.resolved = 0 AND s.kind = 'CALLS' AND s.resolved = 0")
+        if row["written"].rpartition(".")[2] == row["dst"].rpartition(".")[2]}
+
+
 def build_reading_tree(store: GraphStore, commit: bool = True) -> TreeReport:
     """Replace the stored reading tree."""
     report = TreeReport()
@@ -129,6 +138,8 @@ def build_reading_tree(store: GraphStore, commit: bool = True) -> TreeReport:
             how[(a, b)] = implied_as
         return True
 
+    implied: dict[str, int] = defaultdict(int)
+    guesses = _linked_by_name(conn)
     for row in conn.execute(
             "SELECT src, dst, kind, first_seq, line FROM edges "
             "WHERE kind IN ('CALLS', 'REFERS') AND external = 0"):
@@ -137,9 +148,12 @@ def build_reading_tree(store: GraphStore, commit: bool = True) -> TreeReport:
             continue
         # Calls in source order first; a callback named but not called after them.
         order = row["first_seq"] if row["first_seq"] is not None else 10_000 + (row["line"] or 0)
+        if row["kind"] == "CALLS" and (row["src"], row["dst"]) in guesses:
+            if link(a, b, 50_000 + order, "by name"):
+                implied["by name"] += 1
+            continue
         link(a, b, order if row["kind"] == "CALLS" else 20_000 + (row["line"] or 0))
 
-    implied: dict[str, int] = defaultdict(int)
     methods: dict[str, dict[str, str]] = defaultdict(dict)       # class → {name: method id}
     for node_id, row in info.items():
         if row["kind"] == "function" and row["parent"] in info and info[row["parent"]]["kind"] == "class":
@@ -547,7 +561,9 @@ def walk(store: GraphStore, start: str, max_nodes: int = 40, max_depth: int = 4,
             "SELECT e.dst, e.conditional, COALESCE(e.first_seq, 10000 + e.line) AS ord "
             "FROM edges e JOIN nodes n ON n.id = e.dst "
             "WHERE e.src = ? AND e.external = 0 AND n.is_test = 0 "
-            "AND (e.kind = 'CALLS' OR (e.kind = 'REFERS' AND n.kind = 'function'))", (node,))]
+            "AND (e.kind = 'CALLS' OR (e.kind = 'REFERS' AND n.kind = 'function')) "
+            "AND NOT EXISTS (SELECT 1 FROM tree_links t WHERE t.src = e.src AND t.dst = e.dst "
+            "AND t.how = 'by name')", (node,))]
         stated = {dst for _, dst, _, _ in steps}
         # A class's public methods are its story only when the walk starts at the
         # class; constructing one on the way does not run them all.

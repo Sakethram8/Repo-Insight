@@ -29,6 +29,9 @@ DEFAULT_TRAVERSAL_KINDS = ("CALLS",)
 # Looking for what depends on a function also follows a constructor call to __init__
 # (INITS), a call to a base method that an override may answer (DISPATCHES) and a
 # function used as a value (REFERS: a callback, a registered view).
+# A test that names a function in a string (text_links.py) is about that one, often cut out of
+# its file: it does not reach what the function calls. Followed one step, never further.
+IN_TEXT = "named in a string"
 CALLER_KINDS = ("CALLS", "INITS", "DISPATCHES", "REFERS")
 
 
@@ -180,7 +183,8 @@ class CodeGraph:
             nxt: dict[str, float] = defaultdict(float)
             for current, weight in frontier.items():
                 edges = [e for e in self.inc.get(current, [])
-                         if e.kind in CALLER_KINDS and not e.external and e.src != current]
+                         if e.kind in CALLER_KINDS and not e.external and e.src != current
+                         and (current == node_id or e.detail != IN_TEXT)]
                 for edge in edges:
                     share = weight / len(edges)
                     if edge.src not in paths:
@@ -251,7 +255,7 @@ class CodeGraph:
             if depth >= max_depth:
                 continue
             for edge in adjacency.get(current, []):
-                if edge.kind not in kinds or edge.external:
+                if edge.kind not in kinds or edge.external or (depth and edge.detail == IN_TEXT):
                     continue
                 nxt = edge.src if upstream else edge.dst
                 if nxt in seen:

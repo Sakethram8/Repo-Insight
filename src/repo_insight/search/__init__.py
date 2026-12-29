@@ -13,6 +13,15 @@ Three signals, fused with reciprocal rank fusion:
 
 RRF is used rather than score averaging because the two scales are not
 comparable — cosine sits in [-1, 1] while BM25 is unbounded.
+
+Vectors come in two ways (embeddings.enabled):
+
+  auto   the default: `Searcher.nearest` embeds only what a question's keywords,
+         names and calls propose, a few dozen functions, and keeps the vectors.
+         On 117 real fixes that ranked as well as a vector for every function,
+         without its wait (20,000 functions: 7 minutes on a CPU).
+  true   a vector for every node, made when indexing (`--embed`): it also finds
+         code that shares no word with the question.
 """
 
 from __future__ import annotations
@@ -26,12 +35,17 @@ import numpy as np
 
 from ..model import Node
 from ..store import GraphStore
-from .embeddings import CODE_CHARS, EmbeddingBackend, embedding_text, get_backend, text_hash
+from .embeddings import (
+    CODE_CHARS, EmbeddingBackend, closeness, embedding_text, get_backend, query_text, question_pieces,
+    shared_backend, text_hash,
+)
 
 logger = logging.getLogger(__name__)
 
 RRF_K = 60          # standard reciprocal-rank-fusion damping constant
 GRAPH_BOOST = 0.15  # weight of the centrality signal in the fused score
+MODEL_WAIT = 8.0    # seconds a question waits for the model to load (first use: it downloads)
+EMBED_BUDGET = 6.0  # seconds a question spends embedding; the rest is left for the next one
 
 
 @dataclass
@@ -78,6 +92,7 @@ class Searcher:
         self.ids: list[str] = []
         self.matrix: Optional[np.ndarray] = None
         self._tests: Optional[np.ndarray] = None
+        self._mode: Optional[str] = None
         if load_vectors:
             self.ids, self.matrix = store.load_embedding_matrix()
 
@@ -143,9 +158,10 @@ class Searcher:
         if scope:
             candidate_pool = max(candidate_pool, 400)   # most candidates will be out of scope
 
-        vector_ranked = self._vector_search(query, candidate_pool, include_tests)
         lexical_ranked = [node_id for node_id, _ in
                           self.store.search_lexical(query, candidate_pool, include_tests)]
+        vector_ranked = (self._vector_search(query, candidate_pool, include_tests) if self.matrix is not None
+                         else self.nearest(query, lexical_ranked[:60]))
 
         fused: dict[str, float] = {}
         vector_rank: dict[str, int] = {}
@@ -203,6 +219,18 @@ class Searcher:
             current = known[parent]
         return False
 
+    @property
+    def mode(self) -> str:
+        if self._mode is None:
+            self._mode = embedding_mode(self.store)
+        return self._mode
+
+    @property
+    def by_meaning(self) -> bool:
+        """Whether search compares meaning now, and not only words and names."""
+        return self.matrix is not None or (
+            self.mode == "auto" and (self.backend or shared_backend()) is not None)
+
     def _vector_search(self, query: str, limit: int, include_tests: bool = True) -> list[str]:
         if self.matrix is None or not self.ids:
             return []
@@ -211,24 +239,72 @@ class Searcher:
         if self.backend is None:
             return []
         try:
-            query_vec = self.backend.encode([query])[0]
+            question = self._question(self.backend, query)
         except Exception as exc:
             logger.warning("query embedding failed: %s", exc)
             return []
-        if query_vec.shape[0] != self.matrix.shape[1]:
+        if question.shape[1] != self.matrix.shape[1]:
             logger.warning(
                 "embedding dim %d does not match index dim %d — re-index to fix",
-                query_vec.shape[0], self.matrix.shape[1],
+                question.shape[1], self.matrix.shape[1],
             )
             return []
 
-        scores = self.matrix @ query_vec
+        scores = closeness(self.matrix, question)
         if not include_tests:
             scores = np.where(self._test_mask(), -np.inf, scores)   # out before the cut, not after
         limit = min(limit, len(self.ids))
         top = np.argpartition(-scores, limit - 1)[:limit]
         top = top[np.argsort(-scores[top])]
         return [self.ids[i] for i in top if np.isfinite(scores[i])]
+
+    @staticmethod
+    def _question(backend: EmbeddingBackend, query: str) -> np.ndarray:
+        return np.asarray(backend.encode([query_text(backend.name, piece) for piece in question_pieces(query)]))
+
+    def nearest(self, query: str, candidates: Iterable[str], limit: int = 80) -> list[str]:
+        """Ids by how close their code is in meaning to *query*, nearest first.
+
+        Every node is compared when the map holds a vector for each. Otherwise only
+        *candidates* are, likeliest first; the ones never embedded are embedded now.
+        [] when embeddings are off or no model is ready."""
+        if not query or not query.strip():
+            return []
+        if self.matrix is not None and self.ids:
+            return self._vector_search(query, limit, include_tests=False)
+        if self.mode == "off":
+            return []
+        backend = self.backend or shared_backend(MODEL_WAIT)
+        nodes = self.store.get_nodes(candidates) if backend is not None else {}
+        if not nodes:
+            return []
+        source, texts = _SourceReader(self.store.repo_root), {}
+        for node_id in candidates:
+            if node_id in nodes:
+                texts[node_id] = embedding_text(nodes[node_id], source.of(nodes[node_id]))
+        hashes = {node_id: text_hash(text) for node_id, text in texts.items()}
+        known = dict(self.store.cached_vectors(backend.name, hashes.values()))
+        missing = [node_id for node_id in texts if hashes[node_id] not in known]
+        started = time.monotonic()
+        try:
+            question = self._question(backend, query)
+            for start in range(0, len(missing), 32):
+                if time.monotonic() - started > EMBED_BUDGET:
+                    logger.info("embedded %d of %d candidates in time", start, len(missing))
+                    break
+                batch = missing[start:start + 32]
+                made = dict(zip((hashes[n] for n in batch), backend.encode([texts[n] for n in batch])))
+                self.store.cache_vectors(backend.name, made.items())
+                known.update(made)
+        except Exception as exc:              # a remote endpoint gone, a model that cannot run
+            logger.warning("search by meaning failed: %s", exc)
+            return []
+        ids = [node_id for node_id, digest in hashes.items()
+               if digest in known and known[digest].shape == question.shape[1:]]
+        if not ids:
+            return []
+        near = closeness(np.stack([known[hashes[node_id]] for node_id in ids]), question)
+        return [node_id for _, node_id in sorted(zip((-near).tolist(), ids))][:limit]
 
     def _test_mask(self) -> np.ndarray:
         """Which rows of the matrix are test code. Rebuilt when the vectors change."""
@@ -278,16 +354,25 @@ def truthy(value) -> bool:
     return value is True or str(value).strip().lower() in _TRUE
 
 
-def embeddings_wanted(store: GraphStore, root=None) -> bool:
-    """Embeddings are opt-in (`--embed`, or embeddings.enabled = true). A map that has
-    them already keeps them current, so search by meaning never goes stale."""
+def embedding_mode(store: GraphStore, root=None) -> str:
+    """"all", "auto" or "off": see the top of this file. A map that has a vector for
+    every node keeps them current, so search by meaning never goes stale."""
     if store.conn.execute("SELECT 1 FROM embeddings LIMIT 1").fetchone() is not None:
-        return True
+        return "all"
     from ..config import ConfigError, load_config
     try:
-        return truthy(load_config(root or store.repo_root).get("embeddings.enabled", False))
+        value = load_config(root or store.repo_root).get("embeddings.enabled")
     except ConfigError:
-        return False
+        value = None
+    if value is None or str(value).strip().lower() in ("", "auto"):
+        return "auto"
+    return "all" if truthy(value) else "off"
 
 
-__all__ = ["Searcher", "SearchHit", "get_backend", "embedding_text", "embeddings_wanted", "truthy"]
+def embeddings_wanted(store: GraphStore, root=None) -> bool:
+    """Whether indexing makes a vector for every node (`--embed`)."""
+    return embedding_mode(store, root) == "all"
+
+
+__all__ = ["Searcher", "SearchHit", "get_backend", "shared_backend", "embedding_text", "embedding_mode",
+           "embeddings_wanted", "truthy"]

@@ -200,3 +200,25 @@ class TestJSONParsing:
 
     def test_unparseable_output_yields_an_empty_result(self):
         assert _loads("no json here") == {}
+
+
+def test_a_js_skeleton_is_quick_on_minified_code():
+    """One unclosed quote before a run of escapes kept `init` busy for minutes on a real
+    repository with a bundled file: the string pattern could match a backslash two ways."""
+    import time
+
+    from repo_insight.summarize.skeleton import build_code_skeleton
+    started = time.monotonic()
+    build_code_skeleton("var a='" + "\\x" * 400 + "\n" + "it's " * 4000, "javascript")
+    build_code_skeleton("x" * 3_000_000, "javascript")
+    assert time.monotonic() - started < 5
+    kept = build_code_skeleton("f('" + "a" * 50 + "\\'b', \"short\") // why", "javascript")
+    assert kept == "f('...', \"short\")"
+
+
+def test_counting_what_is_unwritten_reads_no_source(indexed, monkeypatch):
+    import repo_insight.summarize as summarize
+    full = summarize.estimate_plan(indexed, indexed.repo_root, None)
+    monkeypatch.setattr(summarize, "extract_source", lambda *a, **k: pytest.fail("read a file"))
+    counted = summarize.estimate_plan(indexed, indexed.repo_root, None, sizes=False)
+    assert counted["items"] == full["items"] > 0

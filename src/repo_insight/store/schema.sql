@@ -103,7 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
 CREATE TABLE IF NOT EXISTS flow_sites (
     src        TEXT NOT NULL,       -- enclosing function
     dst        TEXT NOT NULL,       -- callee / mutated module / exception / returned expression
-    kind       TEXT NOT NULL,       -- CALLS | MUTATES | RAISES | RETURNS_EARLY
+    kind       TEXT NOT NULL,       -- CALLS | MUTATES | RAISES | RETURNS_EARLY | RECURSES
     line       INTEGER NOT NULL,
     col        INTEGER DEFAULT 0,
     seq        INTEGER NOT NULL,    -- source order among src's sites, from 0
@@ -135,6 +135,16 @@ CREATE TABLE IF NOT EXISTS embeddings (
     vec       BLOB NOT NULL,                 -- float32, L2-normalized
     text_hash TEXT                           -- skips re-embedding unchanged text
 );
+
+-- Vectors made while answering a question, when `embeddings` is empty: search embeds only
+-- the few dozen functions that keywords, names and calls propose. Keyed by the embedded
+-- text, so an edited function gets a new vector and an unchanged one is embedded once.
+CREATE TABLE IF NOT EXISTS vectors (
+    model     TEXT NOT NULL,
+    text_hash TEXT NOT NULL,
+    vec       BLOB NOT NULL,                 -- float32, L2-normalized
+    PRIMARY KEY (model, text_hash)
+) WITHOUT ROWID;
 
 -- Lexical half of hybrid retrieval. BM25 over names and prose; the vector half
 -- lives in embeddings. Each row's rowid is its node's rowid: an FTS table cannot
@@ -211,6 +221,50 @@ CREATE TABLE IF NOT EXISTS reexports (
 
 CREATE INDEX IF NOT EXISTS idx_reexports_path ON reexports(path);
 CREATE INDEX IF NOT EXISTS idx_reexports_star ON reexports(star);
+
+-- What fields, module variables and return values are made of (value_types.py), so a call
+-- in an edited file can be followed through files that did not change.
+CREATE TABLE IF NOT EXISTS value_facts (
+    path   TEXT NOT NULL,          -- the file that states it
+    owner  TEXT NOT NULL,          -- class, module or function id
+    name   TEXT NOT NULL,          -- attribute, variable, "return", "yield", "@property"
+    value  TEXT NOT NULL           -- a JSON list
+);
+
+CREATE INDEX IF NOT EXISTS idx_value_facts_owner ON value_facts(owner);
+CREATE INDEX IF NOT EXISTS idx_value_facts_path  ON value_facts(path);
+
+-- The names each file's links were found through: when a fact of that name changes, the
+-- file is read again.
+CREATE TABLE IF NOT EXISTS field_defs (      -- C and C++: struct fields and global variables
+    path   TEXT NOT NULL,
+    owner  TEXT NOT NULL,          -- the struct's id; for a variable, its file's module
+    name   TEXT NOT NULL,
+    line   INTEGER DEFAULT 0,
+    type   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_field_defs_name ON field_defs(name);
+CREATE INDEX IF NOT EXISTS idx_field_defs_path ON field_defs(path);
+
+CREATE TABLE IF NOT EXISTS field_uses (      -- who reads and writes them
+    path   TEXT NOT NULL,
+    owner  TEXT NOT NULL,          -- "" when the struct is not known; name "*" is the whole struct
+    name   TEXT NOT NULL,
+    src    TEXT NOT NULL,          -- the function, or the module for a table outside functions
+    line   INTEGER NOT NULL,
+    how    TEXT NOT NULL,          -- r read, w written, m changed in place, a address taken, c called
+    sure   INTEGER DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_field_uses_name ON field_uses(name, owner);
+CREATE INDEX IF NOT EXISTS idx_field_uses_src  ON field_uses(src);
+CREATE INDEX IF NOT EXISTS idx_field_uses_path ON field_uses(path);
+
+CREATE TABLE IF NOT EXISTS value_uses (
+    path   TEXT PRIMARY KEY,
+    names  TEXT NOT NULL           -- separated by spaces
+) WITHOUT ROWID;
 
 -- Calls seen running (`repo-insight observe -- <tests>`): caller -> callee by node id,
 -- including what static analysis cannot see (dispatch, getattr, operators, registries).

@@ -68,21 +68,35 @@ class ServerSpec:
     repo: Optional[str] = None
     env: dict[str, str] = field(default_factory=dict)
     name: str = SERVER_NAME
+    base_args: tuple[str, ...] = ("-m", "repo_insight.mcp")
+    python: Optional[str] = None
 
     @classmethod
     def local(cls, repo: Optional[str | Path] = None) -> "ServerSpec":
         """The server as installed in this interpreter."""
         return cls(command=sys.executable, repo=str(repo) if repo is not None else None)
 
+    @classmethod
+    def portable(cls, repo: Optional[str | Path] = None) -> "ServerSpec":
+        """A machine-independent entry (`repo-insight serve`) for shared configs."""
+        return cls(command="repo-insight", repo=str(repo) if repo is not None else None,
+                   base_args=("serve",), python=sys.executable)
+
+    @property
+    def hook_python(self) -> str:
+        """Interpreter for local-only hook files (`-m repo_insight.hooks`)."""
+        return self.python or self.command
+
     @property
     def args(self) -> list[str]:
-        args = ["-m", "repo_insight.mcp"]
+        args = list(self.base_args)
         if self.repo is not None:
             args += ["--repo", self.repo]
         return args
 
     def pinned(self, repo: str | Path) -> "ServerSpec":
-        return ServerSpec(command=self.command, repo=str(repo), env=dict(self.env), name=self.name)
+        return ServerSpec(command=self.command, repo=str(repo), env=dict(self.env),
+                          name=self.name, base_args=self.base_args, python=self.python)
 
     def entry(self, **extra: Any) -> dict[str, Any]:
         """The common `{command, args, env}` shape most agents use."""
@@ -346,7 +360,7 @@ class Connector:
         return spec, []
 
     def install(self, spec: ServerSpec, scope: str, repo_root: Path,
-                dry_run: bool = False, hooks: bool = False) -> Outcome:
+                dry_run: bool = False, hooks: bool = False, briefing: bool = True) -> Outcome:
         raise NotImplementedError
 
     def remove(self, scope: str, repo_root: Path, dry_run: bool = False,
@@ -376,7 +390,7 @@ class FileConnector(Connector):
         return spec.entry()
 
     def install(self, spec: ServerSpec, scope: str, repo_root: Path,
-                dry_run: bool = False, hooks: bool = False) -> Outcome:
+                dry_run: bool = False, hooks: bool = False, briefing: bool = True) -> Outcome:
         self._check_scope(scope)
         spec, notes = self.spec_for(spec, scope, repo_root)
         entry = self.render(spec, scope)
