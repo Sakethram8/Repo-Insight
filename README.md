@@ -31,6 +31,15 @@ Docker, no daemon, no vector database server, no GPU, no API keys. Search by mea
 uses a small embedding model (65 MB) that `init` downloads once and runs on your CPU;
 after that everything works offline. LLM summaries are an optional upgrade.
 
+## New in 0.8.1
+
+Fixes for Windows; if you use 0.8.0 there, update:
+
+- Files with Windows line ends give the same map as anywhere else. Links were missing, most of
+  them in C and C++.
+- After a function's parameters change, the calls still to edit are found in such files too.
+- The OpenCode plugin's code hints appear on Windows.
+
 ## New in 0.8.0
 
 - **Nine more languages**: C, C++, Java, C#, Rust, PHP, Ruby, Kotlin and Swift. Their
