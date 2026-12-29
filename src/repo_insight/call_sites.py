@@ -186,6 +186,16 @@ class Unfinished:
         return sum(map(len, self.left.values()))
 
 
+def _is_the_mapped(row, source: Optional[bytes]) -> bool:
+    """Whether the map read *source*. git keeps lines ended by \\n; on Windows the file it
+    checked out, which the map read, has \\r\\n."""
+    from .indexer import content_hash
+    if row is None or source is None:
+        return False
+    return row["content_hash"] == content_hash(source) or (
+        b"\r\n" not in source and row["content_hash"] == content_hash(source.replace(b"\n", b"\r\n")))
+
+
 def _hunks(root: Path, ref: str) -> dict[str, list[tuple[int, int, int, int]]]:
     """{file: [(old start, old length, new start, new length)]} of the working tree against *ref*."""
     from .git_impact import _git
@@ -268,7 +278,7 @@ def unfinished(service: "RepoInsightService", ref: str = "HEAD") -> list[Unfinis
                     continue
                 if row["content_hash"] == content_hash(now):              # the map has the file as it is
                     source, spans, place = now, [(s, n) for _, _, s, n in hunks], (lambda line, _h: line)
-                elif was is not None and row["content_hash"] == content_hash(was):
+                elif _is_the_mapped(row, was):
                     source, spans, place = was, [(s, n) for s, n, _, _ in hunks], _now
                 else:
                     item.unknown.append(file)
@@ -288,6 +298,7 @@ def _edited_elsewhere(service: "RepoInsightService", node: "Node", sites: dict[s
                       changes: dict[str, list[tuple[int, int, int, int]]], ref: str) -> dict[str, list[int]]:
     """Calls to something of the same name that an edit changed and the map does not link to *node*."""
     from .git_impact import _source_at
+    from .indexer import content_hash
     from .parse import language_of
     names, out = _names(node), {}
     word = re.compile(rf"(?<![\w$])(?:{'|'.join(map(re.escape, names))})\s*\(")
@@ -300,13 +311,12 @@ def _edited_elsewhere(service: "RepoInsightService", node: "Node", sites: dict[s
             continue
         known = set(sites.get(path, []))
         row = service.store.conn.execute("SELECT content_hash FROM files WHERE path = ?", (path,)).fetchone()
-        from .indexer import content_hash
-        if row is None or row["content_hash"] not in (content_hash(was), content_hash(now)):
+        fresh = row is not None and row["content_hash"] == content_hash(now)       # whose line numbers the map has
+        if not fresh and not _is_the_mapped(row, was):
             continue
-        fresh = row["content_hash"] == content_hash(now)              # whose line numbers the map has
         starts = {r["start_line"] for r in service.store.conn.execute(
             "SELECT start_line FROM nodes WHERE file_path = ? AND name = ?", (path, node.name))}
-        old, new = was.decode("utf-8", "replace").split("\n"), now.decode("utf-8", "replace").split("\n")
+        old, new = ([line.rstrip("\r") for line in raw.decode("utf-8", "replace").split("\n")] for raw in (was, now))
         for a, b, c, d in hunks:
             if b != d:                                                # lines added or removed: not told apart safely
                 continue

@@ -293,3 +293,12 @@ def test_the_opencode_plugin_outlines_long_reads_and_keeps_the_task(long_repo, t
     assert on["before"] == on["after"] == "A summary." and kept.startswith("A summary.\n\n## The user's request")
     assert '{"places": []}' in kept and "Answer now." in kept and "Continue if" not in kept and "hm" not in kept.splitlines()
     assert len(off["whole"]) == 30000 and off["summary"] == "A summary."
+
+
+def test_a_hook_reads_and_writes_utf8_whatever_the_system_prefers(repo):
+    """Windows prints in its own code page, which has no arrow: the OpenCode plugin got nothing."""
+    said = subprocess.run([sys.executable, "-m", "repo_insight.hooks", "brief", "--plain"], capture_output=True, timeout=60,
+                          input=json.dumps({"cwd": str(repo), "prompt": "The total shows float noise… fix basket_total"},
+                                           ensure_ascii=False).encode("utf-8"),
+                          env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"})
+    assert "basket_total" in said.stdout.decode("utf-8"), said.stderr

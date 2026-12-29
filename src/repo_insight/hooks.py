@@ -464,6 +464,9 @@ def test_command(root: Path, tests: list) -> Optional[str]:
 
 def main(argv: Optional[list[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    for stream in (sys.stdin, sys.stdout, sys.stderr):      # agents write and read UTF-8; Windows' own choice cannot print an arrow
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         plain = "--plain" in argv

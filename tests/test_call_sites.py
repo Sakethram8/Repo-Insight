@@ -197,3 +197,23 @@ def test_what_the_calls_are_made_on_is_said(repo):
     text = brief({"cwd": str(repo), "prompt": TASK})
     assert "In these calls `basket` is a Basket (or a subclass)" in text
     assert "In these calls `basket` is a Basket" in left(edit(repo, "shop/basket.py", "def add(self, item, count=1):", "def add(self, tag, item, count=1):"))
+
+
+def test_files_with_windows_line_ends_are_checked_too(repo):
+    """git keeps LF and checks out CRLF there: the file the map read is not the bytes git shows."""
+    git(repo, "config", "core.autocrlf", "true")
+    for rel in ("shop/basket.py", "shop/main.py"):
+        (repo / rel).write_bytes((repo / rel).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    with GraphStore.open(repo) as store:
+        index_repository(repo, store)
+
+    def change(rel, old, new):
+        raw = (repo / rel).read_bytes()
+        assert old in raw
+        (repo / rel).write_bytes(raw.replace(old, new, 1))
+        return left({"cwd": str(repo), "tool_input": {"filePath": str(repo / rel)}})
+
+    text = change("shop/basket.py", b"def add(self, item, count=1):", b"def add(self, tag, item, count=1):")
+    assert "3 of its 3 calls have not been edited" in text
+    text = change("shop/main.py", b'log.add("bought")', b'log.add("x", "bought")')
+    assert "also changed 1 call(s) that the map does not link to Basket.add: shop/main.py:10" in text

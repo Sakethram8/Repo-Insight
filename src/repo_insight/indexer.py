@@ -1270,7 +1270,7 @@ REEXPORTS_VERSION = "3"       # 2: JavaScript default exports and `export … fr
 # (summaries are kept, as for any unchanged body).
 FOLLOWED = JAVASCRIPT | {"python", "go"}   # languages whose values are followed (value_types.py)
 HANDS_ON = FOLLOWED                        # … and whose functions used as values are found by following too
-PARSE_VERSION = "19"           # 17: C, C++, Java, C#, Rust, PHP, Ruby, Kotlin, Swift; 15: calls of a function to itself; 8: what names, fields and returns are made of; 7: imports through namespace packages and project roots; 6: TypeScript interfaces, enums, type aliases, abstract classes, implements; 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
+PARSE_VERSION = "20"           # 17: C, C++, Java, C#, Rust, PHP, Ruby, Kotlin, Swift; 15: calls of a function to itself; 8: what names, fields and returns are made of; 7: imports through namespace packages and project roots; 6: TypeScript interfaces, enums, type aliases, abstract classes, implements; 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
                               # 4: one node per definition (~2 for repeats), function-local imports;
                               # 5: calls linked through an attribute or base class keep the call as written
 

@@ -220,3 +220,15 @@ def test_an_update_gives_the_map_a_fresh_build_gives(build, files, path, old, ne
     index_repository(root, store)
     _, fresh = build({**files, path: files[path].replace(old, new)}, "fresh")
     assert everything(store) == everything(fresh)
+
+
+def test_windows_line_ends_change_nothing(build):
+    files = {"core.h": "#define LIB_BEGIN_NAMESPACE namespace lib { \\\n  inline namespace v1 {\n#define LIB_END_NAMESPACE }}\n",
+             "fmt.h": '#include "core.h"\nLIB_BEGIN_NAMESPACE\ninline int show(int x) { return x; }\nLIB_END_NAMESPACE\n',
+             "main.cc": '#include "fmt.h"\nint main() { return lib::show(1); }\n'}
+    root, store = build(files)
+    assert ("main.main", "fmt.show") in links(store)
+    for name, text in files.items():
+        (root / name).write_bytes(text.replace("\n", "\r\n").encode())
+    index_repository(root, store)
+    assert ("main.main", "fmt.show") in links(store)

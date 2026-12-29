@@ -85,8 +85,15 @@ def parse_file(file_path: Path, repo_root: Path) -> ParsedFile:
     return parse_source(source_bytes, rel_path)
 
 
+def _plain_lines(source_bytes: bytes) -> bytes:
+    """Windows line ends as \\n: the same file must give the same map wherever it was checked
+    out. (Lines and columns stay as they are; nothing keeps byte offsets.)"""
+    return source_bytes.replace(b"\r\n", b"\n") if b"\r\n" in source_bytes else source_bytes
+
+
 def parse_source(source_bytes: bytes, rel_path: str) -> ParsedFile:
     """Parse source that is not (or not only) on disk, e.g. a file at a git revision."""
+    source_bytes = _plain_lines(source_bytes)
     label, parser = _parser_for(Path(rel_path).suffix)
     try:
         return _registry().for_path(rel_path).parse_file(rel_path, source_bytes, parser)
@@ -101,11 +108,13 @@ def read_declarations(source_bytes: bytes, rel_path: str) -> ParsedFile:
     """What a file declares, its function bodies left unread (languages/typed.py: the files
     around the ones that changed)."""
     _, parser = _parser_for(Path(rel_path).suffix)
+    source_bytes = _plain_lines(source_bytes)
     return _registry().for_path(rel_path).parse_file(rel_path, source_bytes, parser, bodies=False)
 
 
 def first_syntax_error(source_bytes: bytes, rel_path: str) -> Optional[int]:
     """The line (from 1) of the first thing the grammar could not read, or None."""
+    source_bytes = _plain_lines(source_bytes)
     _, parser = _parser_for(Path(rel_path).suffix)
     choose = getattr(_registry().for_path(rel_path), "parser_for", None)       # a .h file may be C++
     node = (choose(rel_path, source_bytes, parser) if choose else parser).parse(source_bytes).root_node
