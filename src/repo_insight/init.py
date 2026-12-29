@@ -27,6 +27,7 @@ from .indexer import index_repository
 from .parse import iter_source_files
 from .search import Searcher, embedding_mode, shared_backend, truthy
 from .search.embeddings import model_downloaded
+from .languages import registry
 from .store import GraphStore, StoreError, store_path
 from .summarize import LEVELS, estimate_plan
 from .summarize.llm import DEFAULT_ANTHROPIC_MODEL
@@ -288,6 +289,10 @@ def diagnose(root: Path) -> list[Check]:
     """Everything worth checking about one repository's setup."""
     checks: list[Check] = []
     checks.append(_check_index(root))
+    missing = registry.missing_extensions()
+    if missing:
+        checks.append(Check(False, "languages", "grammar not installed: " + ", ".join(sorted(set(missing.values()))),
+                            "reinstall repo-insight-mcp (uv tool install --reinstall repo-insight-mcp); files in these are skipped"))
     checks.extend(_check_agents(root))
     checks.append(_check_search(root))
     checks.append(_check_summaries(root))

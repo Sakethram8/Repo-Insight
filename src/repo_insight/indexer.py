@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterable, Optional
 from .dataflow import build_dataflow_edges, resolve_call_via_param_type, resolve_type_name
 from .hierarchy import REPO_ID, adopt_orphans, build_hierarchy
 from .logic_flow import aggregate_onto_edges, make_site, number_sites, outline
+from .text_links import derive_text_links
 from .model import OUTSIDE_CALL, Edge, FlowSite, Node, ParsedFile
 from .parse import iter_source_files, language_of, parse_file
 from .resolve import (
@@ -657,7 +658,7 @@ def index_repository(
         store.put_value_facts(value_facts, value_uses)
         store.put_fields([pf.file_path for pf in parsed if pf.typed is not None], field_defs, field_uses)
         report.edges = store.upsert_edges(edges.values())
-        report.derived_links = derive_dispatch_links(store)
+        report.derived_links = derive_dispatch_links(store) + derive_text_links(store, repo_root)
         store.put_flow_sites(sites)
         _write_outlines(store, nodes, sites, flow_snapshot)
         report.summaries_kept = store.restore_summaries(summary_snapshot)
@@ -704,6 +705,7 @@ def index_repository(
         stage("search rows")
         store.set_meta("indexed_at", str(time.time()))
         store.set_meta("parse_version", PARSE_VERSION)
+        store.set_meta("missing_languages", json.dumps(report.missing_languages))
         store.commit()
         stage("commit")
 
@@ -1268,7 +1270,7 @@ REEXPORTS_VERSION = "3"       # 2: JavaScript default exports and `export … fr
 # (summaries are kept, as for any unchanged body).
 FOLLOWED = JAVASCRIPT | {"python", "go"}   # languages whose values are followed (value_types.py)
 HANDS_ON = FOLLOWED                        # … and whose functions used as values are found by following too
-PARSE_VERSION = "18"           # 17: C, C++, Java, C#, Rust, PHP, Ruby, Kotlin, Swift; 15: calls of a function to itself; 8: what names, fields and returns are made of; 7: imports through namespace packages and project roots; 6: TypeScript interfaces, enums, type aliases, abstract classes, implements; 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
+PARSE_VERSION = "19"           # 17: C, C++, Java, C#, Rust, PHP, Ruby, Kotlin, Swift; 15: calls of a function to itself; 8: what names, fields and returns are made of; 7: imports through namespace packages and project roots; 6: TypeScript interfaces, enums, type aliases, abstract classes, implements; 2: nested JS scopes, `new`, `import()`, default exports; 3: attribute types;
                               # 4: one node per definition (~2 for repeats), function-local imports;
                               # 5: calls linked through an attribute or base class keep the call as written
 

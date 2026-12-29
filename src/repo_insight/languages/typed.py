@@ -28,7 +28,7 @@ from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from ..model import CallEdge, FunctionDef, ParsedFile
-from ..value_types import COMMON_METHODS, JS_COMMON_METHODS
+from ..common_names import COMMON_METHODS, JS_COMMON_METHODS
 
 EXTENSIONS = {
     "c": (".c", ".h"),
@@ -607,6 +607,8 @@ class Resolver:
                 seen = self._includes(file)
                 if one.file.rel in seen:
                     return 3
+                if one.file.test and not file.test:                    # a mock header the tests are built with
+                    return 9
                 if isinstance(one, Fn):
                     stem = one.file.rel.rpartition(".")[0]
                     if any(f"{stem}{e}" in seen for e in (".h", ".hh", ".hpp", ".hxx")):

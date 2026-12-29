@@ -187,6 +187,8 @@ def codebase_search(service: "RepoInsightService", query: str, max_results: int 
     answer = _suspects(service, lines, ordered, sources, {}, max_results, outlines=True, query=query)
     if named := named_in(service, query):
         answer += f"\nstruct fields the text names: {', '.join(named)}; {_tool(service, 'blast_radius')} on one shows who writes and reads it"
+    if left := not_mapped(service):
+        answer += f"\n{left}"
     return answer
 
 
@@ -699,8 +701,19 @@ def _file_named(service: "RepoInsightService", path: str) -> Optional[str]:
     return path if path in rows else next(iter(rows)) if len(rows) == 1 else None
 
 
+def not_mapped(service: "RepoInsightService") -> str:
+    """Said when files were left out because their language's grammar is not installed."""
+    left = json.loads(service.store.get_meta("missing_languages") or "{}")
+    if not left:
+        return ""
+    return ("warning: not in the map: " + ", ".join(f"{n} {lang} file(s)" for lang, n in sorted(left.items()))
+            + "; their grammar packages are missing where Repo-Insight is installed (reinstall repo-insight-mcp). Use grep for those")
+
+
 def _not_in_map(service: "RepoInsightService", symbol: str, error: Optional[dict]) -> str:
     did = (error or {}).get("did_you_mean")
+    if left := not_mapped(service):
+        return f"error: '{symbol}' is not in the map" + (f"; did you mean: {', '.join(did)}" if did else "") + f"\n{left}"
     return (f"error: '{symbol}' is not in the map; "
             + (f"did you mean: {', '.join(did)}" if did else
                f"call {_tool(service, 'codebase_search')} with words from the task to find it"))
@@ -1060,6 +1073,17 @@ def _deleted_lines(service: "RepoInsightService", deleted: list, limit: int) -> 
     return lines
 
 
+def _by_file(service: "RepoInsightService", ids: list[str], most: int = 60) -> list[str]:
+    """Names and lines only, one line a file: nothing a change touched goes unsaid."""
+    by_file: dict[str, list[str]] = {}
+    for node_id in ids[:most]:
+        node = _node(service, node_id)
+        if node is not None:
+            by_file.setdefault(node.file_path or "?", []).append(f"{node.qualname or node.name}:{node.start_line}")
+    return [f"- {path} | " + ", ".join(names) for path, names in by_file.items()] + (
+        [f"… +{len(ids) - most} more"] if len(ids) > most else [])
+
+
 def check_changes(service: "RepoInsightService", base_ref: str = "HEAD",
                   max_results: int = 5) -> str:
     """Review working-tree or commit-range changes: logic diffs, callers and tests."""
@@ -1096,7 +1120,8 @@ def check_changes(service: "RepoInsightService", base_ref: str = "HEAD",
             if callers:
                 lines.append("   callers: " + ", ".join(callers))
         if len(changed_items) > max_results:
-            lines.append(f"… +{len(changed_items) - max_results} more changed definitions")
+            lines.append(f"# also changed ({len(changed_items) - max_results}):")
+            lines += _by_file(service, [entry["fqn"] for entry in changed_items[max_results:]])
         test_ids = impact.get("tests_affected") or []
         if test_ids:
             lines.append(f"# affected tests ({len(test_ids)}):")
@@ -1133,7 +1158,8 @@ def check_changes(service: "RepoInsightService", base_ref: str = "HEAD",
             if callers:
                 lines.append("   callers: " + ", ".join(callers))
         if len(selection.changed) > max_results:
-            lines.append(f"… +{len(selection.changed) - max_results} more changed definitions")
+            lines.append(f"# also changed ({len(selection.changed) - max_results}):")
+            lines += _by_file(service, selection.changed[max_results:])
 
     from ..call_sites import broken, said, unfinished
     try:

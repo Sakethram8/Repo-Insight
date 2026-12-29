@@ -60,9 +60,9 @@ def _of(found: dict[str, list[int]], kinds) -> list[int]:
     return [line for how, lines in found.items() if how.rstrip("?") in kinds for line in lines]
 
 
-def too_early(service: "RepoInsightService", owner: str, name: str, uses=None) -> list[str]:
+def too_early(service: "RepoInsightService", owner: str, name: str, uses=None) -> list[tuple[str, int, int, str]]:
     """Functions that call something that reads the field, before the line where they write it:
-    that call saw the old value. (Reading it oneself first, `if (!x) x = 1`, is what code does.)"""
+    that call saw the old value: (function, line of the call, line of the write, in words). (Reading it oneself first, `if (!x) x = 1`, is what code does.)"""
     conn, uses, out = service.store.conn, uses or _uses(service, owner, name), []
     readers = {src for src, found in uses.items() if _of(found, ("r", "c"))}
     through: dict[str, str] = {src: src for src in readers}
@@ -78,8 +78,8 @@ def too_early(service: "RepoInsightService", owner: str, name: str, uses=None) -
             if row["dst"] in through and row["dst"] != src and not _of(uses.get(row["dst"], {}), _WRITES):
                 by = through[row["dst"]]
                 later = min(line for line in written if line > row["line"])
-                out.append(f"{_short(src)} ({node.file_path if node else '?'}): line {row['line']} calls {_short(row['dst'])}, which reads it"
-                           + (f" through {_short(by)}" if by != row["dst"] else "") + f"; line {later} writes it afterwards")
+                out.append((src, row["line"], later, f"{_short(src)} ({node.file_path if node else '?'}): line {row['line']} calls {_short(row['dst'])}, which reads it"
+                           + (f" through {_short(by)}" if by != row["dst"] else "") + f"; line {later} writes it afterwards"))
                 break
     return out
 
@@ -121,7 +121,7 @@ def about_field(service: "RepoInsightService", owner: str, name: str, others: li
     listed("# read by (each sees what the writers above left):", readers, ("r", "c"))
     if early := too_early(service, owner, name, uses):
         lines.append("# used through a call before it is written, in the same function (is the old value meant?):")
-        lines += [f"- {one}" for one in early[:8]] + ([f"… +{len(early) - 8} more"] if len(early) > 8 else [])
+        lines += [f"- {one[3]}" for one in early[:8]] + ([f"… +{len(early) - 8} more"] if len(early) > 8 else [])
     unknown: dict[str, list[int]] = defaultdict(list)
     for row in conn.execute("SELECT path, line FROM field_uses WHERE owner = '' AND name = ? ORDER BY path, line", (name,)):
         unknown[row["path"]].append(row["line"])
@@ -171,16 +171,28 @@ def through_fields(service: "RepoInsightService", node_id: str, limit: int = 6) 
 def written_in(service: "RepoInsightService", ranges: dict[str, list[tuple[int, int]]], limit: int = 6) -> list[str]:
     """For a change: the fields its lines write, who reads them, and reads that come too early."""
     fields: dict[tuple[str, str], set[str]] = defaultdict(set)
+    near: dict[tuple[str, str], set[str]] = defaultdict(set)
+    touched = lambda src, *at: (node := service.graph.node(src)) is not None and any(
+        first <= line <= last for first, last in ranges.get(node.file_path, ()) for line in at)
     for path, spans in ranges.items():
         for row in service.store.conn.execute(
                 "SELECT owner, name, src, line FROM field_uses WHERE path = ? AND owner != '' AND name != '*' AND how IN ('w', 'm')", (path,)):
             if any(first <= row["line"] <= last for first, last in spans):
                 fields[(row["owner"], row["name"])].add(row["src"])
+        # A call added before the line that sets what it reads: the write itself is an old line.
+        if service.store.conn.execute("SELECT 1 FROM field_uses WHERE path = ? LIMIT 1", (path,)).fetchone():
+            for node in service.store.conn.execute("SELECT id, start_line, end_line FROM nodes WHERE file_path = ? AND kind = 'function'", (path,)):
+                if any(first <= node["end_line"] and last >= node["start_line"] for first, last in spans):
+                    for row in service.store.conn.execute("SELECT DISTINCT owner, name FROM field_uses WHERE src = ? AND owner != '' "
+                                                          "AND name != '*' AND how IN ('w', 'm')", (node["id"],)):
+                        near[(row["owner"], row["name"])].add(node["id"])
     rows, early = [], []
     for (owner, name), by in fields.items():
         if found := _others(service, owner, name, by, ("r", "c")):
             rows.append((len(found), owner, name, f"- {_short(owner)}.{name}: read by {_named(service, found, 6)}"))
-        early += [f"- {_short(owner)}.{name}: {one}" for one in too_early(service, owner, name) if one.split(" (")[0] in {_short(b) for b in by}]
+    for (owner, name), by in near.items():
+        early += [f"- {_short(owner)}.{name}: {said}" for src, call, write, said in too_early(service, owner, name)
+                  if src in by and touched(src, call, write)]
     rows.sort()
     lines = []
     if rows:

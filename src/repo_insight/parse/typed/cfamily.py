@@ -24,7 +24,7 @@ def looks_like_cpp(source: bytes) -> bool:
     return bool(_CPP.search(bare))
 
 
-_CAPS = rb"[A-Z][A-Z0-9_]*[A-Z0-9]|[A-Z_]+[A-Z0-9_]*_[A-Z0-9_]*"
+_CAPS = rb"(?:[A-Z][A-Z0-9_]*[A-Z0-9]|[A-Z_]+[A-Z0-9_]*_[A-Z0-9_]*)\b"
 _KEEP = rb"(?<![\w#])(?<!struct )(?<!enum )(?<!union )(?<!return )(?<!case )(?<!goto )(?<!define )(?<!typedef )(?<!ifdef )(?<!ifndef )(?<!else )"
 _MARKS = [
     # LEVELDB_EXPORT class X / static UNUSED int f / API void *f
@@ -35,9 +35,9 @@ _MARKS = [
     re.compile(rb"(?<=\bif )(" + _CAPS + rb")(?= ?\()"),                       # if UNLIKELY (x)
     re.compile(rb"(?<=class )(" + _CAPS + rb")(?=\s+\w)|(?<=struct )(" + _CAPS + rb")(?=\s+\w+\s*[:{])"),
     # PyObject UNUSED *self, int x UNUSED, … ) NOEXCEPT {
-    re.compile(rb"(?<=[\w*)] )(" + _CAPS + rb")(?=\s*[*,){])"),
+    re.compile(rb"(?<=[\w*)] )(?<!return )(?<!case )(?<!sizeof )(" + _CAPS + rb")(?=\s*[*,){])"),
     # printf-like and thread-safety marks: int f(…) PRINTF(1, 2);  Mutex m GUARDED_BY(x);
-    re.compile(rb"(?<=[\w)] )(" + _CAPS + rb"\s*\((?:[^()]|\([^()]*\))*\))(?=\s*(?:[;{=]|[A-Z_]{3,}))"),
+    re.compile(rb"(?<=[\w)] )(?<!return )(?<!else )(?<!case )(?<!goto )(?<!do )(?<!sizeof )(" + _CAPS + rb"\s*\((?:[^()]|\([^()]*\))*\))(?=\s*(?:[;{=]|[A-Z_]{3,}))"),
     # EXPORT(int) at the start of a definition, or a whole line of its own: MACRO(x)
     re.compile(rb"(?m)^((?:" + _CAPS + rb")\s*\([^()\n;]*\))(?=[ \t]*$(?!\s*\{)|[ \t]+(?:static|inline|class|struct|void|int|bool|const)\b)"),
 ]
@@ -69,6 +69,13 @@ _FILLS = frozenset("memset memcpy memmove bzero memzero_explicit strcpy strncpy 
                    "atomic_store atomic_store_explicit copy_from_user".split())
 _FILLS_SECOND = frozenset("assign_bit __assign_bit set_bit clear_bit __set_bit __clear_bit change_bit test_and_set_bit test_and_clear_bit atomic_or atomic_andnot atomic_add "
                           "atomic_sub atomic_and list_add list_add_tail".split())
+# Those whose result is the old or new value, and those that only look.
+_ALSO_READS = re.compile(r"^(?:__)?(?:test_and_\w+|a?try_cmpxchg\w*|cmpxchg\w*|a?xchg\w*|atomic\w*_(?:x?chg|cmpxchg|return|fetch\w*|and_test)\w*|"
+                         r"atomic\w*fetch\w*|refcount_dec_and\w*|kref_put\w*)$")
+_LOOKS = re.compile(r"^(?:atomic\w*_read(?:_acquire)?|refcount_read|kref_read|smp_load_acquire|list_empty(?:_careful)?|completion_done|"
+                    r"mutex_is_locked|spin_is_locked|memcmp|strcmp|strncmp|strlen|strnlen|copy_to_user)$")
+_LOOKS_SECOND = re.compile(r"^(?:test_bit(?:_acquire)?|memcpy|memmove|strcpy|strscpy|strlcpy|strncpy|memcmp|strcmp|strncmp|copy_to_user|"
+                           r"find_(?:first|next)_\w*bit)$")
 _WHOLE = frozenset("memset memcpy memmove bzero memzero_explicit copy_from_user".split())
 _HOLDER = re.compile(r"^(?:container_of\w*|\w*list_(?:first_|last_)?entry(?:_or_null)?|\w*rb_entry\w*|from_timer|timer_container_of|rb_to_\w+)$")
 _ANALYSIS = re.compile(rb"\b\w*(?:GUARDED_BY|LOCKS?_REQUIRED|LOCKS_EXCLUDED|LOCK_FUNCTION|LOCK_RETURNED|ACQUIRED_BEFORE|ACQUIRED_AFTER|"
@@ -265,18 +272,20 @@ class CReader(Reader):
             chain = self.value(node)
             if chain == UNKNOWN:
                 chain = UNKNOWN + ("." + (self.path_of(node.child_by_field_name("field")) or [""])[-1],)
-            self.facts.accesses.append((self.caller, chain, line(node.child_by_field_name("field")), how))
+            self.facts.accesses += [(self.caller, chain, line(node.child_by_field_name("field")), one) for one in how.split("+")]
         self.walk(node.child_by_field_name("argument"))
 
     def w_name(self, node) -> None:
         """A name that is no local: perhaps a global variable, or in C++ a field."""
         if self.caller != "<module>" and self.bodies and self.lookup(text(node)) is None and (how := self.used(node)):
-            self.facts.accesses.append((self.caller, (text(node),), line(node), how))
+            self.facts.accesses += [(self.caller, (text(node),), line(node), one) for one in how.split("+")]
 
     @staticmethod
     def used(node) -> str:
-        """What is done to a variable where it stands: r(ead), w(ritten), m(odified), c(alled), a(ddress taken)."""
+        """What is done to a variable where it stands: r(ead), w(ritten), m(odified), c(alled), a(ddress taken);
+        "m+r" when it is changed and its value used: `if (dev->users++)`."""
         address = False
+        used_too = lambda one: "" if one.parent is None or one.parent.type in ("expression_statement", "comma_expression", "for_statement") else "+r"
         while (above := node.parent) is not None:
             kind = above.type
             first = lambda name: (one := above.child_by_field_name(name)) is not None and one.id == node.id
@@ -293,16 +302,19 @@ class CReader(Reader):
                         above.parent.parent.child_by_field_name("function").id == above.parent.id else "r"
                 address = True
             elif kind == "assignment_expression" and first("left") and not address:
-                return "w" if text(above.child_by_field_name("operator")) == "=" else "m"
+                return "w" if text(above.child_by_field_name("operator")) == "=" else "m" + used_too(above)
             elif kind == "update_expression":
-                return "m"
+                return "m" + used_too(above)
             elif kind == "call_expression" and first("function"):
                 return "c"
             elif kind == "argument_list" and above.parent is not None and above.parent.type == "call_expression":
                 called = text(above.parent.child_by_field_name("function"))
                 place = next((i for i, one in enumerate(above.named_children) if one.id == node.id), -1)
-                if (place == 0 and called in _FILLS) or (place == 1 and called in _FILLS_SECOND):
-                    return "w"
+                if (place == 0 and called in _FILLS) or (place == 1 and called in _FILLS_SECOND) or (
+                        address and place in (0, 1) and _ALSO_READS.match(called)):
+                    return "m+r" if _ALSO_READS.match(called) else "w"
+                if address and ((place == 0 and _LOOKS.match(called)) or (place == 1 and _LOOKS_SECOND.match(called))):
+                    return "r"
                 return ("a" if address else "r") + (f" {called} {place}" if called.isidentifier() else "")
             elif kind == "sizeof_expression":
                 return ""

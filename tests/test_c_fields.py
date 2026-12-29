@@ -78,7 +78,7 @@ def test_fields_are_read_written_and_filled_whole(repo):
     assert uses(store, ".dev.ready") == {("is_ready", "r"), ("probe", "w"), ("run", "r"), ("hand_out", "w"), ("other", "r")}
     assert uses(store, ".holder.ready") == {("other", "r")}
     assert uses(store, "queue.depth") == {("probe", "m"), ("run", "r")}
-    assert uses(store, ".dev.flags") == {("probe", "w"), ("run", "a")}
+    assert uses(store, ".dev.flags") == {("probe", "w"), ("run", "r")}
     assert uses(store, ".dev.*") == {("clear", "w")}                # *out = d stores a pointer
     assert uses(store, "main.g_count") == {("probe", "m"), ("run", "r")}
 
@@ -148,3 +148,79 @@ def test_the_tools_answer_about_a_field(repo):
         assert "error" in workflow.blast_radius(service, "dev.nothing_here")
     finally:
         service.close() if hasattr(service, "close") else None
+
+
+def test_bit_operations_and_counters_that_give_their_value_also_read(tmp_path):
+    (tmp_path / "a.c").write_text("struct d { unsigned long f; int n; int m; };\nint a(struct d *d) { return test_and_clear_bit(1, &d->f); }\n"
+                                  "int b(struct d *d) { if (d->n++) return 1; d->m++; return 0; }\n")
+    with GraphStore.open(tmp_path) as store:
+        index_repository(tmp_path, store)
+        assert uses(store, "d.f") == {("a", "m"), ("a", "r")}
+        assert uses(store, "d.n") == {("b", "m"), ("b", "r")}
+        assert uses(store, "d.m") == {("b", "m")}
+
+
+def test_a_python_test_that_names_a_c_function_in_a_string_is_its_test(tmp_path):
+    (tmp_path / "drv.c").write_text("static int dev_probe(int x) { return x; }\nstatic int dev_reset(int x) { return x; }\nint plain(void) { return 1; }\n")
+    (tmp_path / "tests").mkdir()
+    test = tmp_path / "tests" / "test_drv.py"
+    test.write_text('FIXTURE = """\nstatic int dev_reset(int x) { return 0; }\n"""\n\n\ndef cut(text, name):\n    return text[text.index(name):]\n\n\n'
+                    'def test_probe():\n    # not "dev_reset"\n    assert cut(open("drv.c").read(), "int dev_probe(")\n    assert "plain"\n')
+    named = lambda s: {(r["src"], r["dst"]) for r in s.conn.execute("SELECT * FROM edges WHERE detail = 'named in a string'")}
+    with GraphStore.open(tmp_path) as store:
+        index_repository(tmp_path, store)
+        assert named(store) == {("tests.test_drv.test_probe", "drv.dev_probe")}
+        store.commit()
+        assert "test_probe" in workflow.blast_radius(RepoInsightService(tmp_path), "dev_probe")
+        (tmp_path / "drv.c").write_text("int other_thing(void) { return 1; }\n")         # the test file is not read again
+        index_repository(tmp_path, store)
+        assert named(store) == set()
+
+
+def test_files_whose_grammar_is_missing_are_named_in_the_answers(tmp_path, monkeypatch):
+    from repo_insight.languages import registry
+    (tmp_path / "a.py").write_text("def alpha():\n    return 1\n")
+    (tmp_path / "b.rs").write_text("fn beta() {}\n")
+    monkeypatch.setitem(registry._grammars, ".rs", None)
+    with GraphStore.open(tmp_path) as store:
+        index_repository(tmp_path, store)
+    said = workflow.blast_radius(RepoInsightService(tmp_path), "beta")
+    assert "1 rust file(s)" in said and "warning" in workflow.codebase_search(RepoInsightService(tmp_path), "alpha")
+
+
+@pytest.mark.parametrize("module", ["languages.typed", "languages", "value_types", "parse", "indexer", "mcp"])
+def test_any_module_can_be_imported_first(module):
+    import sys
+    subprocess.run([sys.executable, "-c", f"import repo_insight.{module}"], check=True)
+
+
+def test_a_capitalised_macro_after_return_keeps_its_name(tmp_path):
+    (tmp_path / "a.c").write_text("struct d { int a; };\nint UNUSED_MARK f(struct d *d) PRINTF(1, 2);\nint g(struct d *d) { return READ_ONCE(d->a) || READ_ONCE(d->a); }\n"
+                                  "int h(struct d *d) { return READ_ONCE(d->a); }\nEXPORT int BROKEN i(void) { return 1; }\n")
+    with GraphStore.open(tmp_path) as store:
+        index_repository(tmp_path, store)
+        assert {(r["src"], r["dst"]) for r in store.conn.execute("SELECT src, dst FROM edges WHERE kind = 'CALLS'")} == {
+            ("a.g", "READ_ONCE"), ("a.h", "READ_ONCE")}
+        assert uses(store, "d.a") == {("g", "r"), ("h", "r")}
+
+
+def test_a_changed_line_that_uses_a_field_too_early_is_said(repo):
+    root, _ = repo
+    git = lambda *a: subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True)
+    old = MAIN.replace("int old = is_ready(d);", "int old = 0;")
+    (root / "main.c").write_text(old)
+    git("init", "-q"), git("add", "-A"), git("commit", "-qm", "a")
+    (root / "main.c").write_text(MAIN)                               # only the call is new
+    with GraphStore.open(root) as store:
+        index_repository(root, store)
+    said = workflow.check_changes(RepoInsightService(root))
+    assert "calls is_ready, which reads it" in said
+
+
+def test_a_test_naming_the_caller_is_not_the_callees(tmp_path):
+    (tmp_path / "d.c").write_text("static int low_level(int x) { return x; }\nint top_level(int x) { return low_level(x); }\n")
+    (tmp_path / "test_d.py").write_text("def test_top():\n    assert cut('int top_level(')\n")
+    with GraphStore.open(tmp_path) as store:
+        index_repository(tmp_path, store)
+    service = RepoInsightService(tmp_path)
+    assert "test_top" in workflow.blast_radius(service, "top_level") and "test_top" not in workflow.blast_radius(service, "low_level")

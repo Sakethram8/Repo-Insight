@@ -521,8 +521,15 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _meant(service: RepoInsightService, name: str) -> str:
+    """A symbol written any way the MCP tools take it (`file.c::name`, `name()`, `file.py:12`), as its id."""
+    from .mcp.workflow import _resolve_target
+    return _resolve_target(service, name)[0] or name
+
+
 def cmd_show(args: argparse.Namespace) -> int:
     service = RepoInsightService(_repo(args))
+    args.fqn = _meant(service, args.fqn)
     if args.source:
         result = dispatch("get_source", {"fqn": args.fqn}, service)
         if "error" in result:
@@ -613,8 +620,8 @@ def cmd_locate(args: argparse.Namespace) -> int:
 
 
 def cmd_walk(args: argparse.Namespace) -> int:
-    result = dispatch("walk", {"fqn": args.fqn, "depth": args.depth, "limit": args.limit},
-                      RepoInsightService(_repo(args)))
+    service = RepoInsightService(_repo(args))
+    result = dispatch("walk", {"fqn": _meant(service, args.fqn), "depth": args.depth, "limit": args.limit}, service)
     if _tool_error(result):
         return 1
     if result.get("you_are_here"):
@@ -664,7 +671,7 @@ def cmd_browse(args: argparse.Namespace) -> int:
 
 def cmd_flow(args: argparse.Namespace) -> int:
     service = RepoInsightService(_repo(args))
-    result = dispatch("data_flow", {"fqn": args.fqn}, service)
+    result = dispatch("data_flow", {"fqn": _meant(service, args.fqn)}, service)
     if "error" in result:
         print(yellow(result["error"]))
         return 1
